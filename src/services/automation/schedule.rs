@@ -246,14 +246,7 @@ impl HeatingScheduleRule {
             return;
         }
         if self.active_slot_by_ain.get(&norm).map(String::as_str) == Some(slot_id) {
-            if device.device_type == device_types::SWITCH {
-                let desired = !slot_id.contains(":eco:") && target_temp > 0.0;
-                if device.as_switch().is_some_and(|s| s.state != desired) {
-                    self.manual_override_by_ain.insert(norm, true);
-                }
-            } else if cur_target > 0.0 && (cur_target - target_temp).abs() >= RULE_TEMP_EPSILON {
-                self.manual_override_by_ain.insert(norm, true);
-            }
+            self.latch_intra_slot_override(device, norm, slot_id, target_temp, cur_target);
             return;
         }
         self.manual_override_by_ain.insert(norm.clone(), false);
@@ -263,6 +256,49 @@ impl HeatingScheduleRule {
             self.active_slot_by_ain.insert(norm, slot_id.to_owned());
             return;
         }
+        self.apply_thermostat_slot(
+            device,
+            norm,
+            slot_id,
+            target_temp,
+            cur_target,
+            registry,
+            aha,
+        )
+        .await;
+    }
+
+    /// Detects manual physical dial or switch changes while remaining inside the same `slot_id`.
+    fn latch_intra_slot_override(
+        &mut self,
+        device: &DeviceState,
+        norm: String,
+        slot_id: &str,
+        target_temp: f64,
+        cur_target: f64,
+    ) {
+        if device.device_type == device_types::SWITCH {
+            let desired = !slot_id.contains(":eco:") && target_temp > 0.0;
+            if device.as_switch().is_some_and(|s| s.state != desired) {
+                self.manual_override_by_ain.insert(norm, true);
+            }
+        } else if cur_target > 0.0 && (cur_target - target_temp).abs() >= RULE_TEMP_EPSILON {
+            self.manual_override_by_ain.insert(norm, true);
+        }
+    }
+
+    /// Dispatches a new thermostat schedule slot setpoint or refreshes `target_hold_until`.
+    #[allow(clippy::too_many_arguments)]
+    async fn apply_thermostat_slot(
+        &mut self,
+        device: &DeviceState,
+        norm: String,
+        slot_id: &str,
+        target_temp: f64,
+        cur_target: f64,
+        registry: &StateRegistry,
+        aha: &FritzAhaClient,
+    ) {
         let hw_diff = device.as_thermostat().is_some_and(|t| {
             !t.offset_control_active
                 && t.hardware_target_temperature

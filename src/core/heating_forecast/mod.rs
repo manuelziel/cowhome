@@ -212,57 +212,22 @@ pub fn aggregate_forecasts(forecasts: &[HeatingForecast]) -> Option<HeatingForec
     if forecasts.is_empty() {
         return None;
     }
-    let n = forecasts.len() as f64;
-    let proj_min = round_decimals(
-        forecasts
-            .iter()
-            .map(|f| f.projected_daily_heating_minutes)
-            .sum::<f64>()
-            / n,
-        1,
-    );
-    let base_min = round_decimals(
-        forecasts
-            .iter()
-            .map(|f| f.baseline_daily_heating_minutes)
-            .sum::<f64>()
-            / n,
-        1,
-    );
-    let pot_sav = round_decimals(
-        forecasts
-            .iter()
-            .map(|f| f.potential_schedule_savings_percent)
-            .sum::<f64>()
-            / n,
-        1,
-    );
-    let avg_out = round_decimals(
-        forecasts
-            .iter()
-            .map(|f| f.avg_forecast_outdoor_temp)
-            .sum::<f64>()
-            / n,
-        1,
-    );
-    let avg_tgt = round_decimals(
-        forecasts
-            .iter()
-            .map(|f| f.avg_scheduled_target_temp)
-            .sum::<f64>()
-            / n,
-        1,
-    );
+    let avg_by = |f: fn(&HeatingForecast) -> f64| -> f64 {
+        let sum: f64 = forecasts.iter().map(f).sum();
+        round_decimals(sum / (forecasts.len() as f64), 1)
+    };
+    let proj_min = avg_by(|f| f.projected_daily_heating_minutes);
+    let base_min = avg_by(|f| f.baseline_daily_heating_minutes);
     let (trend_dir, trend_pct) = compute_heating_trend(proj_min, base_min);
 
     Some(HeatingForecast {
         trend_direction: trend_dir.to_owned(),
         trend_delta_percent: trend_pct,
         projected_daily_heating_minutes: proj_min,
-        potential_schedule_savings_percent: pot_sav,
+        potential_schedule_savings_percent: avg_by(|f| f.potential_schedule_savings_percent),
         baseline_daily_heating_minutes: base_min,
-        avg_forecast_outdoor_temp: avg_out,
-        avg_scheduled_target_temp: avg_tgt,
+        avg_forecast_outdoor_temp: avg_by(|f| f.avg_forecast_outdoor_temp),
+        avg_scheduled_target_temp: avg_by(|f| f.avg_scheduled_target_temp),
         forecast_days: forecasts
             .first()
             .map_or(FORECAST_DAYS_DEFAULT, |f| f.forecast_days),

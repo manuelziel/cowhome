@@ -90,51 +90,65 @@ pub(super) fn integrate_thermostat_samples(
     };
     let max_idle = DEAD_TIME_THRESHOLD_MINUTES * SECONDS_PER_MINUTE;
     let mut prev_in: Option<f64> = None;
-
     for (idx, (ts, state)) in samples.iter().enumerate() {
-        let t_in = state
-            .get("temperature_current")
-            .and_then(Value::as_f64)
-            .unwrap_or(0.0);
-        if state.get("present") == Some(&Value::Bool(false)) || t_in <= 0.0 {
-            continue;
-        }
-        let t_tgt = state
-            .get("temperature_target")
-            .and_then(Value::as_f64)
-            .unwrap_or(0.0);
-        let win_open = state
-            .get("window_open")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
         let (next_ts, next_state) = samples
             .get(idx + 1)
             .map_or((end_ts, state), |(nts, ns)| (*nts, ns));
         let dt = (next_ts - *ts).max(FALLBACK_STEP_SECS);
-        acc.dt += dt;
-        acc.w_in += t_in * dt;
-        acc.w_tgt += t_tgt * dt;
-        acc.min_in = acc.min_in.min(t_in);
-
-        let has_dem = !win_open && (t_tgt - t_in) >= DEMAND_DELTA_THRESHOLD_C;
-        accumulate_demand_step(&mut acc, state, next_state, dt, has_dem, max_idle);
-        if win_open && t_tgt > FROST_PROTECTION_TEMP {
-            acc.win += dt;
-        }
-        let cooldown = t_tgt < comfort_temp && prev_in.is_some_and(|p| t_in < p);
-        if !win_open
-            && !cooldown
-            && t_tgt > eco_temp
-            && (t_in - t_tgt) > OVERSHOOT_DELTA_THRESHOLD_C
-        {
-            acc.over += dt;
-        }
-        prev_in = Some(t_in);
+        integrate_single_sample(
+            &mut acc,
+            state,
+            next_state,
+            dt,
+            (comfort_temp, eco_temp, max_idle),
+            &mut prev_in,
+        );
     }
     if acc.idle > 0.0 && acc.idle <= max_idle {
         acc.dem += acc.idle;
     }
     (acc.dt > 0.0).then_some(acc)
+}
+
+// =============================================================================
+/// Integrates a single online thermostat step into `acc` and updates `prev_in`.
+fn integrate_single_sample(
+    acc: &mut IntegratedMetrics,
+    state: &Map<String, Value>,
+    next_state: &Map<String, Value>,
+    dt: f64,
+    (comfort_temp, eco_temp, max_idle): (f64, f64, f64),
+    prev_in: &mut Option<f64>,
+) {
+    let t_in = state
+        .get("temperature_current")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
+    if state.get("present") == Some(&Value::Bool(false)) || t_in <= 0.0 {
+        return;
+    }
+    let t_tgt = state
+        .get("temperature_target")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
+    let win_open = state
+        .get("window_open")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    acc.dt += dt;
+    acc.w_in += t_in * dt;
+    acc.w_tgt += t_tgt * dt;
+    acc.min_in = acc.min_in.min(t_in);
+    let has_dem = !win_open && (t_tgt - t_in) >= DEMAND_DELTA_THRESHOLD_C;
+    accumulate_demand_step(acc, state, next_state, dt, has_dem, max_idle);
+    if win_open && t_tgt > FROST_PROTECTION_TEMP {
+        acc.win += dt;
+    }
+    let cooldown = t_tgt < comfort_temp && prev_in.is_some_and(|p| t_in < p);
+    if !win_open && !cooldown && t_tgt > eco_temp && (t_in - t_tgt) > OVERSHOOT_DELTA_THRESHOLD_C {
+        acc.over += dt;
+    }
+    *prev_in = Some(t_in);
 }
 
 // =============================================================================

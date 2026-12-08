@@ -1,8 +1,8 @@
 //! Core diagnostics primitives: process clock, range validation, JSON redaction,
 //! POSIX `statvfs` disk-space probing, and `journalctl` / ring-buffer log collection.
 //!
-//! Shared across [`crate::services::diagnostics::DiagnosticsService`], CLI status views,
-//! and SQLite storage diagnostics without upward service dependencies.
+//! Shared across upper diagnostics collectors, CLI status views, and SQLite
+//! storage diagnostics without upward service dependencies.
 
 use std::ffi::CString;
 use std::path::Path;
@@ -20,7 +20,6 @@ use crate::core::error::{AppError, AppResult};
 use crate::core::logger::{LogRecord, Logger};
 use crate::core::process::run_command_captured;
 use crate::core::time_util::{format_epoch_utc_iso8601, now_utc_iso8601};
-use crate::core::validation::sanitize_log_uri;
 
 /// Monotonic process start instant initialized on first access.
 static PROCESS_START: OnceLock<Instant> = OnceLock::new();
@@ -38,7 +37,7 @@ pub struct DiagnosticsQuery {
 }
 
 // =============================================================================
-/// Initializes [`PROCESS_START`] early during `main()` startup.
+/// Initializes `PROCESS_START` early during `main()` startup.
 pub fn init_process_clock() {
     PROCESS_START.get_or_init(Instant::now);
 }
@@ -114,8 +113,30 @@ fn is_sensitive_json_key(key: &str) -> bool {
 pub struct DiskSpaceStats {
     /// Free bytes available to non-privileged users (`f_bavail * f_frsize`).
     pub free_bytes: u64,
+    /// Total filesystem capacity in bytes (`f_blocks * f_frsize`).
+    pub total_bytes: u64,
     /// Percentage of total filesystem blocks currently in use (`0.0`..=`100.0`).
     pub used_percent: f64,
+}
+
+// =============================================================================
+/// Resolves the nearest existing ancestor directory of `db_path` for `statvfs` probing.
+#[must_use]
+pub fn resolve_storage_probe_dir(db_path: &Path) -> &Path {
+    if db_path.as_os_str() == ":memory:" {
+        return Path::new(".");
+    }
+    for ancestor in db_path.ancestors().skip(1) {
+        let candidate = if ancestor.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            ancestor
+        };
+        if candidate.exists() {
+            return candidate;
+        }
+    }
+    Path::new(".")
 }
 
 // =============================================================================
@@ -138,6 +159,7 @@ pub fn query_disk_space(path: &Path) -> Option<DiskSpaceStats> {
     let pct = ((used as f64 / total as f64) * 1000.0).round() / 10.0;
     Some(DiskSpaceStats {
         free_bytes: avail,
+        total_bytes: total,
         used_percent: pct,
     })
 }
@@ -163,7 +185,7 @@ pub fn collect_recent_logs(logger: &Logger, limit: usize, errors_only: bool) -> 
         let parsed: Vec<LogRecord> = out
             .stdout
             .lines()
-            .filter_map(parse_journal_json_line)
+            .filter_map(|line| parse_journal_json_line(line, logger))
             .collect();
         if !parsed.is_empty() {
             return parsed;
@@ -177,8 +199,8 @@ pub fn collect_recent_logs(logger: &Logger, limit: usize, errors_only: bool) -> 
 }
 
 // =============================================================================
-/// Parses one `journalctl -o json` line into a sanitized [`LogRecord`].
-fn parse_journal_json_line(line: &str) -> Option<LogRecord> {
+/// Parses one `journalctl -o json` line into a URI- and secret-sanitized [`LogRecord`].
+fn parse_journal_json_line(line: &str, logger: &Logger) -> Option<LogRecord> {
     let Ok(entry) = serde_json::from_str::<Value>(line.trim()) else {
         return None;
     };
@@ -202,6 +224,6 @@ fn parse_journal_json_line(line: &str) -> Option<LogRecord> {
     Some(LogRecord {
         timestamp,
         priority: priority.to_owned(),
-        message: sanitize_log_uri(msg),
+        message: logger.sanitize_message(msg),
     })
 }

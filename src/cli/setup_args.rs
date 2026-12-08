@@ -1,39 +1,104 @@
-//! Setup subcommand model (`SetupAction`) and CLI flag parser (`<app> setup ...`).
+//! Declarative `clap` model (`SetupCliArgs`, `SetupAction`) for `cowhome setup` and `./setup.sh`.
 //!
-//! Leaf parser inside `src/cli/` depending solely on `crate::core::error`, keeping
-//! [`crate::cli::args`] and [`crate::cli::setup_menu`] compact with zero sibling cycles.
+//! Leaf subcommand module inside `src/cli/` supporting both canonical subcommands (`install`,
+//! `update`, `reinstall`, `uninstall`, `purge`, `status`, `requirements`, `version`) and
+//! legacy `./setup.sh` flags (`--upgrade`, `--reinstall`, `--remove`, `--purge`, `--info`).
+
+use clap::{Args, Subcommand};
 
 use crate::core::error::{AppError, AppResult};
 
 // =============================================================================
-/// Parsed `<app> setup ...` invocation combining [`SetupAction`] with global flags.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ParsedSetupArgs {
-    /// Selected setup subcommand.
-    pub action: SetupAction,
-    /// Override log threshold to `DEBUG` (`--debug`).
-    pub debug: bool,
-    /// Suppress non-error status output (`--quiet` / `-q`).
-    pub quiet: bool,
+/// Declarative `clap` arguments for `<name> setup [COMMAND] [OPTIONS]`.
+#[derive(Debug, Clone, Args)]
+#[command(
+    disable_version_flag = true,
+    after_help = "\
+Examples:
+  ./setup.sh                  Interactive setup menu (elevates via sudo if needed)
+  sudo ./setup.sh install     Install binary, config.toml, and system files
+  ./setup.sh status           Check installation, dependencies, and network
+  ./setup.sh --upgrade        Update binary and system files keeping config.toml
+  sudo ./setup.sh uninstall   Remove binary & unit keeping /etc and /var/lib
+  sudo ./setup.sh purge --yes Non-interactive full removal including config & data"
+)]
+pub struct SetupCliArgs {
+    /// Optional explicit setup subcommand (defaults to interactive Setup TUI).
+    #[command(subcommand)]
+    pub command: Option<SetupSubcommand>,
+    /// Skip interactive confirmation prompts (`--force` / `-f` / `--yes` / `-y`).
+    #[arg(
+        short = 'f',
+        short_alias = 'y',
+        long = "force",
+        alias = "yes",
+        global = true
+    )]
+    pub force: bool,
+    /// Skip host package dependency checks (`--no-deps`).
+    #[arg(long = "no-deps", global = true)]
+    pub no_deps: bool,
+    /// Alias for `setup update` (`./setup.sh --upgrade`).
+    #[arg(long = "upgrade", conflicts_with_all = ["reinstall_flag", "remove_flag", "info_flag"])]
+    pub upgrade_flag: bool,
+    /// Alias for `setup reinstall` (`./setup.sh --reinstall`).
+    #[arg(long = "reinstall", conflicts_with_all = ["upgrade_flag", "remove_flag", "info_flag"])]
+    pub reinstall_flag: bool,
+    /// Alias for `setup uninstall` (`./setup.sh --remove`).
+    #[arg(long = "remove", conflicts_with_all = ["upgrade_flag", "reinstall_flag", "info_flag"])]
+    pub remove_flag: bool,
+    /// Complete teardown including `/etc/<name>` and `/var/lib/<name>` (`--purge`).
+    #[arg(long = "purge", global = true)]
+    pub purge_flag: bool,
+    /// Alias for `setup status` (`./setup.sh --info`).
+    #[arg(long = "info", conflicts_with_all = ["upgrade_flag", "reinstall_flag", "remove_flag"])]
+    pub info_flag: bool,
+    /// Show detailed version information (`./setup.sh --version` / `-V`).
+    #[arg(short = 'V', long = "version")]
+    pub version_flag: bool,
 }
 
 // =============================================================================
-/// Parsed sub-actions and flags supported under `<name> setup` / `./setup.sh`.
+/// Subcommands accepted under `<name> setup <COMMAND>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Subcommand)]
+pub enum SetupSubcommand {
+    /// Install binary, default config, systemd unit, and optional desktop starter.
+    Install,
+    /// Update binary and unit while preserving `/etc/<name>` and `/var/lib/<name>`.
+    #[command(visible_alias = "upgrade")]
+    Update,
+    /// Reinstall all system files while preserving configuration and state.
+    Reinstall,
+    /// Remove binary and unit while preserving `/etc/<name>` and `/var/lib/<name>`.
+    #[command(visible_alias = "remove")]
+    Uninstall,
+    /// Remove all installed files including `/etc/<name>`, `/var/lib/<name>`, and service user.
+    Purge,
+    /// Display detailed FHS, dependency, network, and service status.
+    Status,
+    /// Check operating system and host package requirements.
+    Requirements,
+    /// Show detailed software version and license metadata.
+    Version,
+}
+
+// =============================================================================
+/// Normalized setup action dispatched by [`crate::cli::setup_menu::execute_setup_action`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SetupAction {
-    /// Launch the interactive context-sensitive setup menu.
+    /// Launch the interactive context-sensitive Setup TUI menu.
     Interactive {
         /// Skip dependency installation (`--no-deps`).
         skip_deps: bool,
     },
     /// Install binary, default config, systemd unit, and optional desktop starter.
     Install {
-        /// Overwrite an existing installation without aborting (`--force` / `-f`).
+        /// Overwrite an existing installation without aborting (`--force` / `--yes`).
         force: bool,
         /// Skip dependency installation (`--no-deps`).
         skip_deps: bool,
     },
-    /// Update binary and units while preserving `config.toml` and `/var/lib/<name>`.
+    /// Update binary and unit while preserving `config.toml` and `/var/lib/<name>`.
     Update {
         /// Skip dependency installation (`--no-deps`).
         skip_deps: bool,
@@ -43,14 +108,14 @@ pub enum SetupAction {
         /// Skip dependency installation (`--no-deps`).
         skip_deps: bool,
     },
-    /// Remove binary and units while keeping `/etc/<name>` and `/var/lib/<name>`.
+    /// Remove binary and unit while keeping `/etc/<name>` and `/var/lib/<name>`.
     Uninstall {
-        /// Skip interactive `[y/N]` confirmation (`--force` / `-f` / `-y`).
+        /// Skip interactive confirmation (`--force` / `--yes`).
         force: bool,
     },
     /// Remove all installed files including `/etc/<name>` and `/var/lib/<name>`.
     Purge {
-        /// Skip interactive `[y/N]` confirmation (`--force` / `-f` / `-y`).
+        /// Skip interactive confirmation (`--force` / `--yes`).
         force: bool,
     },
     /// Show installation status (`status` / `--info`).
@@ -60,90 +125,81 @@ pub enum SetupAction {
     },
     /// Show OS and package requirements (`requirements`).
     Requirements,
-    /// Show multi-line software version block (`version` / `--version` / `-v`).
+    /// Show multi-line software version block (`version` / `-V` / `--version`).
     Version,
-    /// Print setup subcommand usage help (`help` / `--help` / `-h`).
-    Help,
 }
 
-// =============================================================================
-/// Parses `<name> setup [ACTION] [OPTIONS]` with full `02_linux/_project_template` parity.
-///
-/// # Errors
-/// Returns [`AppError::Usage`] on conflicting actions or unrecognized setup flags.
-pub fn parse_setup_invocation(args: &[String]) -> AppResult<ParsedSetupArgs> {
-    let (mut debug, mut quiet, mut force, mut skip_deps, mut purge_flag, mut help_req) =
-        (false, false, false, false, false, false);
-    let mut slot: Option<&str> = None;
-
-    for token in args {
-        match token.as_str() {
-            "--debug" => debug = true,
-            "--quiet" | "-q" => quiet = true,
-            "--force" | "-f" | "-y" => force = true,
-            "--no-deps" => skip_deps = true,
-            "--interactive" | "-i" => {}
-            "--purge" => purge_flag = true,
-            "help" | "--help" | "-h" => help_req = true,
-            "install" => set_action(&mut slot, "install", token)?,
-            "update" | "--upgrade" => set_action(&mut slot, "update", token)?,
-            "reinstall" | "--reinstall" => set_action(&mut slot, "reinstall", token)?,
-            "uninstall" | "--remove" => set_action(&mut slot, "uninstall", token)?,
-            "purge" => set_action(&mut slot, "purge", token)?,
-            "status" | "--info" => set_action(&mut slot, "status", token)?,
-            "requirements" => set_action(&mut slot, "requirements", token)?,
-            "version" | "--version" | "-v" | "-V" => set_action(&mut slot, "version", token)?,
-            other => return Err(AppError::Usage(format!("Unknown setup option '{other}'"))),
+impl SetupCliArgs {
+    /// Resolves `clap`-parsed setup arguments into a normalized [`SetupAction`].
+    ///
+    /// # Errors
+    /// Returns [`AppError::Usage`] if legacy action flags conflict with an explicit subcommand.
+    pub fn into_action(self) -> AppResult<SetupAction> {
+        let has_legacy_flag =
+            self.upgrade_flag || self.reinstall_flag || self.remove_flag || self.info_flag;
+        if self.command.is_some() && has_legacy_flag {
+            return Err(AppError::Usage(
+                "Cannot combine a setup subcommand with '--upgrade'/'--reinstall'/'--remove'/'--info'"
+                    .into(),
+            ));
         }
+        if let Some(sub) = self.command {
+            return Ok(map_subcommand(
+                sub,
+                self.force,
+                self.no_deps,
+                self.purge_flag,
+            ));
+        }
+        Ok(map_flag_action(&self))
     }
-    let action = if help_req {
-        SetupAction::Help
-    } else {
-        build_setup_action(slot, force, skip_deps, purge_flag)
-    };
-    Ok(ParsedSetupArgs {
-        action,
-        debug,
-        quiet,
-    })
 }
 
 // =============================================================================
-/// Ensures at most one primary setup action is specified per invocation.
-///
-/// # Errors
-/// Returns [`AppError::Usage`] if a setup action was already set.
-fn set_action<'a>(slot: &mut Option<&'a str>, canonical: &'a str, raw: &str) -> AppResult<()> {
-    if let Some(prev) = *slot {
-        return Err(AppError::Usage(format!(
-            "Multiple setup actions specified: '{prev}' and '{raw}'"
-        )));
-    }
-    *slot = Some(canonical);
-    Ok(())
-}
-
-// =============================================================================
-/// Maps parsed setup action tokens and flags into a typed [`SetupAction`].
-fn build_setup_action(
-    action_key: Option<&str>,
+/// Maps an explicit [`SetupSubcommand`] to its [`SetupAction`].
+const fn map_subcommand(
+    sub: SetupSubcommand,
     force: bool,
     skip_deps: bool,
     purge_flag: bool,
 ) -> SetupAction {
-    match action_key {
-        None if purge_flag => SetupAction::Purge { force },
-        None => SetupAction::Interactive { skip_deps },
-        Some("install") => SetupAction::Install { force, skip_deps },
-        Some("update") => SetupAction::Update { skip_deps },
-        Some("reinstall") => SetupAction::Reinstall { skip_deps },
-        Some("uninstall") if purge_flag => SetupAction::Purge { force },
-        Some("uninstall") => SetupAction::Uninstall { force },
-        Some("purge") => SetupAction::Purge { force },
-        Some("status") => SetupAction::Status { skip_deps },
-        Some("requirements") => SetupAction::Requirements,
-        Some("version") => SetupAction::Version,
-        Some("help") => SetupAction::Help,
-        Some(_) => SetupAction::Interactive { skip_deps },
+    match sub {
+        SetupSubcommand::Install => SetupAction::Install { force, skip_deps },
+        SetupSubcommand::Update => SetupAction::Update { skip_deps },
+        SetupSubcommand::Reinstall => SetupAction::Reinstall { skip_deps },
+        SetupSubcommand::Uninstall if purge_flag => SetupAction::Purge { force },
+        SetupSubcommand::Uninstall => SetupAction::Uninstall { force },
+        SetupSubcommand::Purge => SetupAction::Purge { force },
+        SetupSubcommand::Status => SetupAction::Status { skip_deps },
+        SetupSubcommand::Requirements => SetupAction::Requirements,
+        SetupSubcommand::Version => SetupAction::Version,
+    }
+}
+
+// =============================================================================
+/// Maps legacy `./setup.sh` flags (or empty interactive invocation) to [`SetupAction`].
+const fn map_flag_action(args: &SetupCliArgs) -> SetupAction {
+    if args.version_flag {
+        SetupAction::Version
+    } else if args.upgrade_flag {
+        SetupAction::Update {
+            skip_deps: args.no_deps,
+        }
+    } else if args.reinstall_flag {
+        SetupAction::Reinstall {
+            skip_deps: args.no_deps,
+        }
+    } else if args.purge_flag {
+        SetupAction::Purge { force: args.force }
+    } else if args.remove_flag {
+        SetupAction::Uninstall { force: args.force }
+    } else if args.info_flag {
+        SetupAction::Status {
+            skip_deps: args.no_deps,
+        }
+    } else {
+        SetupAction::Interactive {
+            skip_deps: args.no_deps,
+        }
     }
 }

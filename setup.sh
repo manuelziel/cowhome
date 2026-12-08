@@ -44,21 +44,24 @@ find_manifest_binary() {
 }
 
 find_bundle_binary() {
-    local entry base
-    for entry in "${SCRIPT_DIR}"/*; do
-        [[ -f "${entry}" && -x "${entry}" && ! -L "${entry}" ]] || continue
-        base="$(basename -- "${entry}")"
-        case "${base}" in
-            *.sh|*.md|*.toml|*.yaml|*.yml|*.json|LICENSE)
-                continue
-                ;;
-            *)
-                printf '%s\n' "${entry}"
-                return 0
-                ;;
-        esac
-    done
-    return 1
+    (
+        shopt -s nullglob
+        local entry base
+        for entry in "${SCRIPT_DIR}"/*; do
+            [[ -f "${entry}" && -x "${entry}" && ! -L "${entry}" ]] || continue
+            base="$(basename -- "${entry}")"
+            case "${base}" in
+                *.sh|*.md|*.toml|*.yaml|*.yml|*.json|LICENSE)
+                    continue
+                    ;;
+                *)
+                    printf '%s\n' "${entry}"
+                    exit 0
+                    ;;
+            esac
+        done
+        exit 1
+    )
 }
 
 resolve_binary() {
@@ -74,15 +77,29 @@ resolve_binary() {
 ################################################################################
 
 requires_root() {
-    local arg
+    local arg action=""
     for arg in "$@"; do
         case "${arg}" in
-            status|--info|requirements|help|--help|-h|version|--version|-V|-v)
+            --)
+                break
+                ;;
+            help|--help|-h|version|--version|-V|-[yfqdviVh]*[Vh]*)
                 return 1
+                ;;
+            install|update|--upgrade|reinstall|--reinstall|uninstall|--remove|purge|--purge)
+                [[ -z "${action}" ]] && action="mutate"
+                ;;
+            status|--info|requirements)
+                [[ -z "${action}" ]] && action="readonly"
+                ;;
+            -y|--yes|-f|--force|-q|--quiet|-d|--debug|-v|--verbose|-i|--interactive|--no-deps|--color|--color=*|auto|always|never)
+                ;;
+            *)
+                [[ "${arg}" =~ ^-[yfqdvi]+$ ]] || return 1
                 ;;
         esac
     done
-    return 0
+    [[ "${action}" != "readonly" ]]
 }
 
 main() {

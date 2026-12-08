@@ -220,78 +220,80 @@ fn extract_short_service_name(service_type: &str) -> Option<String> {
     (!name.is_empty() && !ver.is_empty()).then(|| format!("{name}:{ver}"))
 }
 
+/// Static AVM FRITZ!OS `(short_name, service_type, control_url)` fallback table.
+const DEFAULT_AVM_SERVICES: &[(&str, &str, &str)] = &[
+    (
+        "DeviceInfo:1",
+        "urn:dslforum-org:service:DeviceInfo:1",
+        "/upnp/control/deviceinfo",
+    ),
+    (
+        "DeviceConfig:1",
+        "urn:dslforum-org:service:DeviceConfig:1",
+        "/upnp/control/deviceconfig",
+    ),
+    (
+        "WLANConfiguration:1",
+        "urn:dslforum-org:service:WLANConfiguration:1",
+        "/upnp/control/wlanconfig1",
+    ),
+    (
+        "WLANConfiguration:2",
+        "urn:dslforum-org:service:WLANConfiguration:2",
+        "/upnp/control/wlanconfig2",
+    ),
+    (
+        "WLANConfiguration:3",
+        "urn:dslforum-org:service:WLANConfiguration:3",
+        "/upnp/control/wlanconfig3",
+    ),
+    (
+        "Hosts:1",
+        "urn:dslforum-org:service:Hosts:1",
+        "/upnp/control/hosts",
+    ),
+    (
+        "X_AVM-DE_TAM:1",
+        "urn:dslforum-org:service:X_AVM-DE_TAM:1",
+        "/upnp/control/x_tam",
+    ),
+    (
+        "X_AVM-DE_OnTel:1",
+        "urn:dslforum-org:service:X_AVM-DE_OnTel:1",
+        "/upnp/control/x_contact",
+    ),
+    (
+        "WANIPConnection:1",
+        "urn:dslforum-org:service:WANIPConnection:1",
+        "/upnp/control/wanipconnection1",
+    ),
+    (
+        "WANPPPConnection:1",
+        "urn:dslforum-org:service:WANPPPConnection:1",
+        "/upnp/control/wanpppconnection1",
+    ),
+    (
+        "WANIPConn:1",
+        "urn:schemas-upnp-org:service:WANIPConnection:1",
+        "/igdupnp/control/WANIPConn1",
+    ),
+    (
+        "WANCommonIFC:1",
+        "urn:schemas-upnp-org:service:WANCommonInterfaceConfig:1",
+        "/igdupnp/control/WANCommonIFC1",
+    ),
+    (
+        "WANCommonInterfaceConfig:1",
+        "urn:dslforum-org:service:WANCommonInterfaceConfig:1",
+        "/upnp/control/wancommonifconfig1",
+    ),
+];
+
 // =============================================================================
 /// Static AVM FRITZ!OS fallback service table when SCPD XML omits individual nodes.
 #[must_use]
 pub(super) fn default_avm_service_map() -> HashMap<String, Tr064ServiceDesc> {
-    const TABLE: &[(&str, &str, &str)] = &[
-        (
-            "DeviceInfo:1",
-            "urn:dslforum-org:service:DeviceInfo:1",
-            "/upnp/control/deviceinfo",
-        ),
-        (
-            "DeviceConfig:1",
-            "urn:dslforum-org:service:DeviceConfig:1",
-            "/upnp/control/deviceconfig",
-        ),
-        (
-            "WLANConfiguration:1",
-            "urn:dslforum-org:service:WLANConfiguration:1",
-            "/upnp/control/wlanconfig1",
-        ),
-        (
-            "WLANConfiguration:2",
-            "urn:dslforum-org:service:WLANConfiguration:2",
-            "/upnp/control/wlanconfig2",
-        ),
-        (
-            "WLANConfiguration:3",
-            "urn:dslforum-org:service:WLANConfiguration:3",
-            "/upnp/control/wlanconfig3",
-        ),
-        (
-            "Hosts:1",
-            "urn:dslforum-org:service:Hosts:1",
-            "/upnp/control/hosts",
-        ),
-        (
-            "X_AVM-DE_TAM:1",
-            "urn:dslforum-org:service:X_AVM-DE_TAM:1",
-            "/upnp/control/x_tam",
-        ),
-        (
-            "X_AVM-DE_OnTel:1",
-            "urn:dslforum-org:service:X_AVM-DE_OnTel:1",
-            "/upnp/control/x_contact",
-        ),
-        (
-            "WANIPConnection:1",
-            "urn:dslforum-org:service:WANIPConnection:1",
-            "/upnp/control/wanipconnection1",
-        ),
-        (
-            "WANPPPConnection:1",
-            "urn:dslforum-org:service:WANPPPConnection:1",
-            "/upnp/control/wanpppconnection1",
-        ),
-        (
-            "WANIPConn:1",
-            "urn:schemas-upnp-org:service:WANIPConnection:1",
-            "/igdupnp/control/WANIPConn1",
-        ),
-        (
-            "WANCommonIFC:1",
-            "urn:schemas-upnp-org:service:WANCommonInterfaceConfig:1",
-            "/igdupnp/control/WANCommonIFC1",
-        ),
-        (
-            "WANCommonInterfaceConfig:1",
-            "urn:dslforum-org:service:WANCommonInterfaceConfig:1",
-            "/upnp/control/wancommonifconfig1",
-        ),
-    ];
-    TABLE
+    DEFAULT_AVM_SERVICES
         .iter()
         .map(|&(k, st, url)| {
             (

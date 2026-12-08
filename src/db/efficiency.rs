@@ -2,7 +2,7 @@
 //!
 //! Orchestrates `state_history` window reads, `WEATHER_01` outdoor temperature averaging,
 //! 7–14d learned building signatures, and device/group/house aggregation via
-//! [`super::efficiency_math`].
+//! `super::efficiency_math`.
 
 use std::collections::HashMap;
 
@@ -75,7 +75,10 @@ impl Database {
         if let Some(t) = live_outdoor_temp.filter(|v| v.is_finite()) {
             return Some(round_decimals(t, 1));
         }
-        let (snap, _) = self.get_latest_state_snapshot(WEATHER_AIN).ok()??;
+        let (snap, _) = self.log_db_opt(
+            "outdoor_temp_snapshot",
+            self.get_latest_state_snapshot(WEATHER_AIN),
+        )??;
         snap.get("temperature")
             .and_then(Value::as_f64)
             .map(|t| round_decimals(t, 1))
@@ -102,20 +105,7 @@ impl Database {
             round_decimals(sum / (resolved.len() as f64), 1)
         };
         let cur_out = self.resolve_current_outdoor_temp(live_outdoor_temp);
-        let mut ref_out = PREHEAT_REF_OUTDOOR_TEMP_C;
-        if !resolved.is_empty() {
-            let start_ts = resolved.iter().map(|r| r.1).fold(f64::INFINITY, f64::min);
-            let end_ts = resolved.iter().map(|r| r.2).fold(0.0_f64, f64::max);
-            if let Ok(w_ent) = self.resolve_entity(WEATHER_AIN)
-                && let Ok(samples) =
-                    self.fetch_bounded_history_rows(w_ent.entity_id, start_ts, end_ts)
-                && samples
-                    .first()
-                    .is_some_and(|&(ts, _)| (end_ts - ts) >= FALLBACK_STEP_SECS)
-            {
-                ref_out = self.average_outdoor_from_samples(end_ts, &samples);
-            }
-        }
+        let ref_out = self.resolve_reference_outdoor_temp(&resolved);
         let (eff_rate, c_per_h, f_out) =
             compute_weather_compensated_heating_rate(base_rate, cur_out, ref_out);
         ScopeHeatingMetrics {
@@ -127,22 +117,35 @@ impl Database {
         }
     }
 
+    /// Resolves historical reference outdoor temperature (`°C`) for learned heating-rate windows.
+    fn resolve_reference_outdoor_temp(&self, resolved: &[(f64, f64, f64)]) -> f64 {
+        if resolved.is_empty() {
+            return PREHEAT_REF_OUTDOOR_TEMP_C;
+        }
+        let start_ts = resolved.iter().map(|r| r.1).fold(f64::INFINITY, f64::min);
+        let end_ts = resolved.iter().map(|r| r.2).fold(0.0_f64, f64::max);
+        if let Some(w_ent) = self.log_db_opt("weather_entity", self.resolve_entity(WEATHER_AIN))
+            && let Some(samples) = self.log_db_opt(
+                "weather_ref_history",
+                self.fetch_bounded_history_rows(w_ent.entity_id, start_ts, end_ts),
+            )
+            && samples
+                .first()
+                .is_some_and(|&(ts, _)| (end_ts - ts) >= FALLBACK_STEP_SECS)
+        {
+            return self.average_outdoor_from_samples(end_ts, &samples);
+        }
+        PREHEAT_REF_OUTDOOR_TEMP_C
+    }
+
     /// Computes the 4-factor Thermal Heating Efficiency + 5-day forecast for a device or group.
     #[must_use]
     pub fn get_heating_efficiency(&self, ain: &str, ctx: &AnalyticsContext<'_>) -> Option<Value> {
         let trimmed = ain.trim();
         if trimmed.starts_with(GROUP_ID_PREFIX) {
-            let grp = self.get_software_group(trimmed).ok()??;
-            let members: Vec<String> = grp
-                .get("members")?
-                .as_array()?
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect();
-            return self.aggregate_efficiency_for_ains(&members, ctx);
+            return self.get_group_heating_efficiency(trimmed, ctx);
         }
-        let entity = self.resolve_entity(trimmed).ok()?;
+        let entity = self.log_db_opt("efficiency_entity", self.resolve_entity(trimmed))?;
         if !matches!(
             entity.device_type.as_str(),
             device_types::THERMOSTAT | device_types::THERMOSTAT_GROUP
@@ -150,9 +153,10 @@ impl Database {
             return None;
         }
         let (start_ts, end_ts) = resolve_efficiency_window(ctx.since, ctx.range_str);
-        let samples = self
-            .fetch_bounded_history_rows(entity.entity_id, start_ts, end_ts)
-            .ok()?;
+        let samples = self.log_db_opt(
+            "efficiency_history",
+            self.fetch_bounded_history_rows(entity.entity_id, start_ts, end_ts),
+        )?;
         let (comfort, eco) = self.get_thermostat_presets(trimmed);
         let acc = integrate_thermostat_samples(&samples, end_ts, comfort, eco)?;
         let avg_out = self.resolve_average_outdoor_temp(start_ts, end_ts);
@@ -182,6 +186,23 @@ impl Database {
         ))
     }
 
+    /// Resolves members of `group_id` and aggregates their heating efficiency payloads.
+    fn get_group_heating_efficiency(
+        &self,
+        group_id: &str,
+        ctx: &AnalyticsContext<'_>,
+    ) -> Option<Value> {
+        let grp = self.log_db_opt("efficiency_group", self.get_software_group(group_id))??;
+        let members: Vec<String> = grp
+            .get("members")?
+            .as_array()?
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect();
+        self.aggregate_efficiency_for_ains(&members, ctx)
+    }
+
     /// Averages `HeatingEfficiency` and `HeatingForecast` payloads across `ains`.
     #[must_use]
     pub fn aggregate_efficiency_for_ains(
@@ -196,51 +217,12 @@ impl Database {
         if items.is_empty() {
             return None;
         }
-        let n = items.len() as f64;
-        let avg_field = |key: &str, dec: i32| -> f64 {
-            let sum: f64 = items
-                .iter()
-                .filter_map(|it| it.get(key).and_then(Value::as_f64))
-                .sum();
-            round_decimals(sum / n, dec)
-        };
-        let avg_factor = |key: &str| -> f64 {
-            let sum: f64 = items
-                .iter()
-                .filter_map(|it| it.get("factors")?.get(key)?.as_f64())
-                .sum();
-            round_decimals(sum / n, 2)
-        };
         let forecasts: Vec<HeatingForecast> = items
             .iter()
             .filter_map(|it| serde_json::from_value(it.get("heating_forecast")?.clone()).ok())
             .collect();
         let agg_fc = aggregate_forecasts(&forecasts);
-        let score = avg_field("score", 2);
-        let r_base = avg_field("heating_rate_min_per_c", 1);
-        let r_eff = avg_field("effective_heating_rate_min_per_c", 1).max(0.1);
-        let mut payload = json!({
-            "score": score,
-            "score_percent": (score * 100.0).round() as i64,
-            "heating_demand_minutes": avg_field("heating_demand_minutes", 1),
-            "daily_heating_minutes": avg_field("daily_heating_minutes", 1),
-            "observed_days": avg_field("observed_days", 2),
-            "avg_indoor_temp": avg_field("avg_indoor_temp", 1),
-            "avg_target_temp": avg_field("avg_target_temp", 1),
-            "avg_outdoor_temp": items[0].get("avg_outdoor_temp").and_then(Value::as_f64).unwrap_or(10.0),
-            "estimated_savings_percent": avg_field("estimated_savings_percent", 1),
-            "heating_rate_min_per_c": r_base,
-            "effective_heating_rate_min_per_c": r_eff,
-            "heating_rate_c_per_hour": round_decimals(MINUTES_PER_HOUR / r_eff, 1),
-            "overshoot_minutes": avg_field("overshoot_minutes", 1),
-            "window_open_minutes": avg_field("window_open_minutes", 1),
-            "factors": {
-                "demand_score": avg_factor("demand_score"),
-                "setback_score": avg_factor("setback_score"),
-                "recovery_score": avg_factor("recovery_score"),
-                "precision_score": avg_factor("precision_score"),
-            },
-        });
+        let mut payload = build_aggregated_efficiency_json(&items);
         attach_forecast_fields(&mut payload, agg_fc.as_ref());
         Some(payload)
     }
@@ -248,8 +230,9 @@ impl Database {
     /// Computes the house-wide `HeatingEfficiency` across all registered thermostats.
     #[must_use]
     pub fn get_house_heating_efficiency(&self, ctx: &AnalyticsContext<'_>) -> Option<Value> {
-        let raw_ains = self
-            .with_conn(|conn| {
+        let raw_ains = self.log_db_opt(
+            "house_thermostat_ains",
+            self.with_conn(|conn| {
                 let mut stmt =
                     conn.prepare("SELECT ain FROM entities WHERE device_type IN (?, ?)")?;
                 let rows = stmt
@@ -259,16 +242,19 @@ impl Database {
                     )?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
                 Ok(rows)
-            })
-            .ok()?;
+            }),
+        )?;
         let ains = deduplicate_ains_by_norm(raw_ains);
         (!ains.is_empty()).then(|| self.aggregate_efficiency_for_ains(&ains, ctx))?
     }
 
     /// Computes time-weighted average outdoor temperature (`°C`) over `[start_ts, end_ts]`.
     fn resolve_average_outdoor_temp(&self, start_ts: f64, end_ts: f64) -> f64 {
-        if let Ok(ent) = self.resolve_entity(WEATHER_AIN)
-            && let Ok(samples) = self.fetch_bounded_history_rows(ent.entity_id, start_ts, end_ts)
+        if let Some(ent) = self.log_db_opt("weather_entity", self.resolve_entity(WEATHER_AIN))
+            && let Some(samples) = self.log_db_opt(
+                "weather_avg_history",
+                self.fetch_bounded_history_rows(ent.entity_id, start_ts, end_ts),
+            )
             && !samples.is_empty()
         {
             return self.average_outdoor_from_samples(end_ts, &samples);
@@ -363,7 +349,10 @@ impl Database {
             (*acc, true)
         } else {
             let s7 = self
-                .fetch_bounded_history_rows(entity_id, start_7d, end_ts)
+                .log_db_opt(
+                    "forecast_7d_history",
+                    self.fetch_bounded_history_rows(entity_id, start_7d, end_ts),
+                )
                 .unwrap_or_default();
             integrate_thermostat_samples(&s7, end_ts, comfort, eco)
                 .map_or((*acc, true), |a| (a, false))
@@ -375,24 +364,80 @@ impl Database {
         } else {
             self.resolve_average_outdoor_temp(start_7d, end_ts)
         };
-        let mut intensity =
-            dem_daily / ((acc_7d.w_in / acc_7d.dt) - out_7d).max(MIN_BASELINE_HDD_KELVIN);
-        if dem_daily <= 0.0 {
-            let start_14d = end_ts - FORECAST_SIGNATURE_DAYS * SECONDS_PER_DAY;
-            let s14 = self
-                .fetch_bounded_history_rows(entity_id, start_14d, end_ts)
-                .unwrap_or_default();
-            if let Some(a14) =
-                integrate_thermostat_samples(&s14, end_ts, comfort, eco).filter(|a| a.dem > 0.0)
-            {
-                let d14 =
-                    (a14.dem / SECONDS_PER_MINUTE) / (a14.dt / SECONDS_PER_DAY).max(MIN_DAYS_SPAN);
-                let out14 = self.resolve_average_outdoor_temp(start_14d, end_ts);
-                intensity = d14 / ((a14.w_in / a14.dt) - out14).max(MIN_BASELINE_HDD_KELVIN);
-            } else {
-                intensity = 0.0;
-            }
-        }
+        let intensity = if dem_daily > 0.0 {
+            dem_daily / ((acc_7d.w_in / acc_7d.dt) - out_7d).max(MIN_BASELINE_HDD_KELVIN)
+        } else {
+            self.resolve_14d_signature_intensity(entity_id, end_ts, (comfort, eco))
+        };
         (intensity, dem_daily)
     }
+
+    /// Falls back to a 14-day signature window when the 7-day window had zero heating demand.
+    fn resolve_14d_signature_intensity(
+        &self,
+        entity_id: i64,
+        end_ts: f64,
+        (comfort, eco): (f64, f64),
+    ) -> f64 {
+        let start_14d = end_ts - FORECAST_SIGNATURE_DAYS * SECONDS_PER_DAY;
+        let s14 = self
+            .log_db_opt(
+                "forecast_14d_history",
+                self.fetch_bounded_history_rows(entity_id, start_14d, end_ts),
+            )
+            .unwrap_or_default();
+        let Some(a14) =
+            integrate_thermostat_samples(&s14, end_ts, comfort, eco).filter(|a| a.dem > 0.0)
+        else {
+            return 0.0;
+        };
+        let d14 = (a14.dem / SECONDS_PER_MINUTE) / (a14.dt / SECONDS_PER_DAY).max(MIN_DAYS_SPAN);
+        let out14 = self.resolve_average_outdoor_temp(start_14d, end_ts);
+        d14 / ((a14.w_in / a14.dt) - out14).max(MIN_BASELINE_HDD_KELVIN)
+    }
+}
+
+// =============================================================================
+/// Averages scalar and factor fields across multiple per-device `HeatingEfficiency` payloads.
+fn build_aggregated_efficiency_json(items: &[Value]) -> Value {
+    let n = items.len() as f64;
+    let avg_field = |key: &str, dec: i32| -> f64 {
+        let sum: f64 = items
+            .iter()
+            .filter_map(|it| it.get(key).and_then(Value::as_f64))
+            .sum();
+        round_decimals(sum / n, dec)
+    };
+    let avg_factor = |key: &str| -> f64 {
+        let sum: f64 = items
+            .iter()
+            .filter_map(|it| it.get("factors")?.get(key)?.as_f64())
+            .sum();
+        round_decimals(sum / n, 2)
+    };
+    let score = avg_field("score", 2);
+    let r_base = avg_field("heating_rate_min_per_c", 1);
+    let r_eff = avg_field("effective_heating_rate_min_per_c", 1).max(0.1);
+    json!({
+        "score": score,
+        "score_percent": (score * 100.0).round() as i64,
+        "heating_demand_minutes": avg_field("heating_demand_minutes", 1),
+        "daily_heating_minutes": avg_field("daily_heating_minutes", 1),
+        "observed_days": avg_field("observed_days", 2),
+        "avg_indoor_temp": avg_field("avg_indoor_temp", 1),
+        "avg_target_temp": avg_field("avg_target_temp", 1),
+        "avg_outdoor_temp": items[0].get("avg_outdoor_temp").and_then(Value::as_f64).unwrap_or(10.0),
+        "estimated_savings_percent": avg_field("estimated_savings_percent", 1),
+        "heating_rate_min_per_c": r_base,
+        "effective_heating_rate_min_per_c": r_eff,
+        "heating_rate_c_per_hour": round_decimals(MINUTES_PER_HOUR / r_eff, 1),
+        "overshoot_minutes": avg_field("overshoot_minutes", 1),
+        "window_open_minutes": avg_field("window_open_minutes", 1),
+        "factors": {
+            "demand_score": avg_factor("demand_score"),
+            "setback_score": avg_factor("setback_score"),
+            "recovery_score": avg_factor("recovery_score"),
+            "precision_score": avg_factor("precision_score"),
+        },
+    })
 }

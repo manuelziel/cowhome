@@ -5,6 +5,25 @@ All notable changes to **CowHome** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.0.3] - 2026-12-08
+
+### Added
+- Adopted `clap` `4.5` (`derive`), `inquire` `0.7`, and `secrecy` `0.10` (`SecretString`/`zeroize`), `cowhome reload` (`SIGHUP`), `--color=auto|always|never` (`ColorChoice`), top-level `-f`/`--file`, `Defaults < Config < ENV < CLI` cascade, and `./build.sh clean` / post-`deploy` cache pruning (`-k`).
+- Added dynamic `ConfigurationDirectory=`/`{{SERVICE_DIR_MODE}}` in `cowhome.service` (`systemd.rs`), `src/core/fs_security.rs` (`PathPresence`, `stat_regular_nofollow`), `src/core/config_sudo.rs` (`/etc` staging), `src/cli/tty_guard.rs` (raw-mode TTY/hangup recovery), `ColumnAlign::Right` & `ISA-18.2` `enabled_badge` (`●`/`○`) in `output.rs`, `validate_cli_path` (`validation.rs`), `wait_for_shutdown_or_timeout` (`process.rs`), `health_checks.database.restricted` (`openapi.yaml`, `alerts.rs`), and a `Configure -> Tools` sub-selector (`fritz_test.rs`).
+
+### Changed
+- Replaced hand-rolled CLI parsers & numbered prompts with `clap` derive and `inquire` TUIs (`<= 9` items `↑/↓` + `j/k`, `> 9` live filter + pagination, single-field `Esc` step-back, `EditorFeedback` banners, `Ctrl+C` = `130`), slimmed `[profile.dev]`, and synchronized `assets/openapi.yaml`, ES6+ `swagger.html`, `README.md`, & `_project-resources/docs/{design_guidelines,specifications}.md`.
+- Anchored SQLite strictly to FHS 3.0 (`/var/lib/cowhome/cowhome.db`, `cowhome.db` locally via `resolve_database_path`), enforced `NO_COLOR`/WCAG `✓`/`✗`/`●`/`○` badges & right-aligned `AIN` columns (`status_view.rs`, `status_devices.rs`, `swagger.html`), completed RFC 1574 `# Errors` docstrings, and split overlong functions/files (`<= 500` lines, `fs_security.rs`, `history_fmt.rs`).
+
+### Fixed
+- Enforced immediate `EXIT_SIGINT` (`130`) on `Ctrl+C` (including `sudo` child delegation, `1500 ms` grace window, and `run_cleanup_command`) while treating PTY hangup/`EOF`/`EIO` (`POLLHUP`/`POLLNVAL`), `SIGTERM`, and CLI `SIGHUP` as clean shutdowns (`0`), aborting in-flight daemon worker polls/retries & timed-out tasks cleanly on `SIGINT`/`SIGTERM` without false `ERROR` logs (`process.rs`, `web/daemon.rs`, `services/mod.rs`, `weather.rs`, `poller.rs`, `runner.rs`), checking early `SIGHUP` on daemon startup, skipping redundant `sudo` prompts when `uninstall`/`purge` has nothing to remove, and keeping `Purge` accessible & `Setup` TUI open on residual/cancelled teardown (`status.rs`, `setup_menu.rs`, `setup_ops.rs`).
+- Preserved `config.default.toml` comments, `0640` `/etc` mode, `SUDO_USER` ownership, and `-v`/`--verbose` across saves, enforced `StrictConfigSchema` (`deny_unknown_fields`), `--overwrite`, `~user` tilde lookup, blank `CONFIG_FILE` ignore, `--file` UTF-8 checks, isolated test logging (`fritz_test.rs`), & regular/directory/special-file `0750` `CWE-59` guards (`fs_security.rs`, `config_io.rs`, `config_sudo.rs`, `import_export.rs`, `installer.rs`, `users.rs`, `db/mod.rs`), and synced `Configure -> Backup -> Import`.
+- Cleared `HumidityGuard` `boost_until` without `||` short-circuiting, normalized guard state keys (`normalize_ain`), prevented `RECOVERY_CHECK` step-down sawtooth re-boosts & sensor-drop zombie states, preserved mid-guard manual setpoints & window-open targets, and invalidated non-overridden `HeatingSchedule` slots on boost exit so scheduled `Comfort -> Eco` transitions apply reliably without latching false `manual_override` (`humidity.rs`, `humidity_fsm.rs`, `humidity_helpers.rs`, `chain_climate.rs`, `runner.rs`).
+- Preserved sub-second LWW timestamps across restarts (`db/schema.rs`), redacted multi-URI/`@`-password & configured secrets from `journalctl` logs (`validation.rs`, `diagnostics.rs`), distinguished `Missing` vs. `0750`/`0640`-/read-only-`restricted` (`is_write_restricted`: `AT_EACCESS` & `EROFS`) vs. failed offline DBs (`fs_security.rs`, `main.rs`, `status_live.rs`, `alerts.rs`, `db/storage.rs`), detected broken binary/desktop symlinks (`status.rs`), added two-stage `ISA-18.2` `[WARN]`/`[CRITICAL]` disk labels (`status_view.rs`), and logged unexpected SQLite/RPC errors explicitly (`log_db_opt`).
+
+### Removed
+- Removed configurable `[database]` / `db_path` from `assets/config.default.toml`, `AppConfig`, `StrictConfigSchema`, and `Configure` TUI (`config_sections.rs`, `config_prompts.rs`, `config_menu.rs`) as well as redundant root `docs/` in favor of FHS 3.0 `StateDirectory=` and `_project-resources/docs/`.
+
 ## [0.0.2] - 2026-11-24
 
 ### Added

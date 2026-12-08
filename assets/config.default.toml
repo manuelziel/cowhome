@@ -24,7 +24,7 @@ base_url = "https://home.libracow.com"
 # ----------- API SECURITY -----------
 [api]
 # Master API Key required for all REST requests (must be >= 16 printable ASCII chars)
-api_key = "changeme-super-secret-key"
+api_key = "e652094e-8d4f-4f2a-875b-9a4a8b3d45c4"
 
 # Trusted reverse proxy IPs or CIDRs allowed to supply X-Forwarded-For / X-Real-IP headers
 trusted_proxies = ["127.0.0.1", "::1"]
@@ -61,11 +61,6 @@ poll_interval = 60
 [daemon]
 # Enable background polling and automation cycles in daemon mode
 enabled = true
-
-# ----------- DATABASE -----------
-[database]
-# Relative SQLite filename inside /var/lib/cowhome (or explicit path)
-db_path = "cowhome.db"
 
 # ----------- WEATHER (Open-Meteo) -----------
 [weather]

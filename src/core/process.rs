@@ -5,11 +5,13 @@
 //! `SIGINT`, `SIGTERM`, and `SIGHUP` flags for graceful daemon lifecycle management.
 
 use std::io::Read;
+use std::os::unix::process::ExitStatusExt;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::core::constants::cli_style::EXIT_SIGINT;
 use crate::core::constants::service_defaults::SUBPROCESS_POLL_MS;
 use crate::core::error::{AppError, AppResult};
 
@@ -21,6 +23,9 @@ static RELOAD_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 /// Numeric POSIX signal code of the first termination signal (`SIGINT` / `SIGTERM`).
 static TERMINATION_SIGNAL: AtomicI32 = AtomicI32::new(0);
+
+/// Grace window in milliseconds allowing a foreground child (e.g., `sudo`) to finish `SIGINT` cleanup.
+const SIGNAL_GRACE_MS: u64 = 1_500;
 
 // =============================================================================
 /// Captured result of a completed non-interactive child process.
@@ -37,13 +42,13 @@ pub struct CommandOutput {
 }
 
 // =============================================================================
-/// Installs POSIX `SIGINT`, `SIGTERM`, and `SIGHUP` handlers without `SA_RESTART`.
+/// Installs POSIX `SIGINT`, `SIGTERM`, and `SIGHUP` termination handlers for CLI/TUI execution.
 pub fn install_signal_handlers() {
     SHUTDOWN_REQUESTED.store(false, Ordering::SeqCst);
     RELOAD_REQUESTED.store(false, Ordering::SeqCst);
     TERMINATION_SIGNAL.store(0, Ordering::SeqCst);
-    // SAFETY: `sigaction` structs are zero-initialized, masks are cleared via `sigemptyset`,
-    // and both C signal handlers perform exclusively lock-free atomic stores.
+    // SAFETY: `sigaction` is zero-initialized, mask is cleared via `sigemptyset`,
+    // and `handle_termination_signal` performs exclusively lock-free atomic stores.
     unsafe {
         let mut term_sa: libc::sigaction = std::mem::zeroed();
         term_sa.sa_sigaction = handle_termination_signal as *const () as libc::sighandler_t;
@@ -51,7 +56,16 @@ pub fn install_signal_handlers() {
         term_sa.sa_flags = 0;
         libc::sigaction(libc::SIGINT, &term_sa, std::ptr::null_mut());
         libc::sigaction(libc::SIGTERM, &term_sa, std::ptr::null_mut());
+        libc::sigaction(libc::SIGHUP, &term_sa, std::ptr::null_mut());
+    }
+}
 
+// =============================================================================
+/// Switches `SIGHUP` from terminal-hangup shutdown to live configuration reload for `daemon` mode.
+pub fn enable_sighup_reload() {
+    RELOAD_REQUESTED.store(false, Ordering::SeqCst);
+    // SAFETY: `hup_sa` is zero-initialized and `handle_reload_signal` only stores an atomic bool.
+    unsafe {
         let mut hup_sa: libc::sigaction = std::mem::zeroed();
         hup_sa.sa_sigaction = handle_reload_signal as *const () as libc::sighandler_t;
         libc::sigemptyset(&mut hup_sa.sa_mask);
@@ -82,6 +96,37 @@ pub fn received_termination_signal() -> i32 {
 }
 
 // =============================================================================
+/// Returns `true` if the process was interrupted specifically by `SIGINT` (`Ctrl+C`).
+#[must_use]
+pub fn received_sigint() -> bool {
+    received_termination_signal() == libc::SIGINT
+}
+
+// =============================================================================
+/// Records an interactive raw-mode `Ctrl+C` (`SIGINT`) when `ISIG` is disabled on the TTY.
+pub fn record_sigint() {
+    if TERMINATION_SIGNAL
+        .compare_exchange(0, libc::SIGINT, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        // Preserves an earlier termination signal if one was already recorded.
+    }
+    SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
+}
+
+// =============================================================================
+/// Records a graceful termination request (`SIGTERM`) in the global shutdown state.
+pub fn request_shutdown() {
+    if TERMINATION_SIGNAL
+        .compare_exchange(0, libc::SIGTERM, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        // Preserves an earlier termination signal if one was already recorded.
+    }
+    SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
+}
+
+// =============================================================================
 /// Sleeps up to `duration`, returning `true` early if shutdown or `SIGHUP` is signaled.
 #[must_use]
 pub fn wait_for_signal_or_timeout(duration: Duration) -> bool {
@@ -95,6 +140,22 @@ pub fn wait_for_signal_or_timeout(duration: Duration) -> bool {
         thread::sleep(remaining.min(poll));
     }
     is_shutdown_requested() || RELOAD_REQUESTED.load(Ordering::SeqCst)
+}
+
+// =============================================================================
+/// Sleeps up to `duration`, waking early only on `SIGINT` / `SIGTERM` (ignores daemon `SIGHUP`).
+#[must_use]
+pub fn wait_for_shutdown_or_timeout(duration: Duration) -> bool {
+    let deadline = Instant::now() + duration;
+    let poll = Duration::from_millis(SUBPROCESS_POLL_MS);
+    while Instant::now() < deadline {
+        if is_shutdown_requested() {
+            return true;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        thread::sleep(remaining.min(poll));
+    }
+    is_shutdown_requested()
 }
 
 // =============================================================================
@@ -139,6 +200,9 @@ pub fn run_command_captured(
     let stdout_reader = spawn_pipe_reader(child.stdout.take());
     let stderr_reader = spawn_pipe_reader(child.stderr.take());
     let status = wait_with_timeout(&mut child, program, timeout)?;
+    if is_shutdown_requested() {
+        return Err(AppError::Cancelled);
+    }
 
     Ok(CommandOutput {
         exit_code: status.code(),
@@ -152,7 +216,7 @@ pub fn run_command_captured(
 /// Executes `program` with inherited terminal streams (e.g., `sudo -v` or package managers).
 ///
 /// # Errors
-/// Returns [`AppError::Io`] on spawn/timeout failure or [`AppError::Cancelled`] on signal.
+/// Returns [`AppError::Io`] on spawn/timeout failure or [`AppError::Cancelled`] on `SIGINT`.
 pub fn run_command_inherited(program: &str, args: &[&str], timeout: Duration) -> AppResult<bool> {
     if is_shutdown_requested() {
         return Err(AppError::Cancelled);
@@ -166,7 +230,20 @@ pub fn run_command_inherited(program: &str, args: &[&str], timeout: Duration) ->
         .map_err(|err| AppError::io(format!("Failed to execute '{program}'"), err))?;
 
     let status = wait_with_timeout(&mut child, program, timeout)?;
+    if is_sigint_exit(status) {
+        record_sigint();
+        return Err(AppError::Cancelled);
+    }
+    if is_shutdown_requested() {
+        return Err(AppError::Cancelled);
+    }
     Ok(status.success())
+}
+
+// =============================================================================
+/// Returns `true` if `status` reflects `SIGINT` via signal termination or raw-mode exit `130`.
+fn is_sigint_exit(status: ExitStatus) -> bool {
+    status.code() == Some(EXIT_SIGINT) || status.signal() == Some(libc::SIGINT)
 }
 
 // =============================================================================
@@ -186,7 +263,7 @@ fn wait_with_timeout(child: &mut Child, program: &str, timeout: Duration) -> App
             return Ok(status);
         }
         if is_shutdown_requested() {
-            terminate_timed_out_child(child);
+            finish_interrupted_child(child);
             return Err(AppError::Cancelled);
         }
         if Instant::now() >= deadline {
@@ -204,12 +281,54 @@ fn wait_with_timeout(child: &mut Child, program: &str, timeout: Duration) -> App
 }
 
 // =============================================================================
+/// Waits briefly for `child` to finish its own `SIGINT` cleanup before falling back to `SIGKILL`.
+fn finish_interrupted_child(child: &mut Child) {
+    let grace_deadline = Instant::now() + Duration::from_millis(SIGNAL_GRACE_MS);
+    let poll = Duration::from_millis(SUBPROCESS_POLL_MS);
+    while Instant::now() < grace_deadline {
+        if let Ok(Some(status)) = child.try_wait() {
+            if is_sigint_exit(status) {
+                record_sigint();
+            }
+            return;
+        }
+        thread::sleep(poll);
+    }
+    terminate_timed_out_child(child);
+}
+
+// =============================================================================
+/// Executes a best-effort non-interactive cleanup command even after `SHUTDOWN_REQUESTED` is set.
+pub(crate) fn run_cleanup_command(program: &str, args: &[&str], timeout: Duration) {
+    let Ok(mut child) = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return;
+    };
+    let deadline = Instant::now() + timeout;
+    let poll = Duration::from_millis(SUBPROCESS_POLL_MS);
+    while Instant::now() < deadline {
+        if matches!(child.try_wait(), Ok(Some(_)) | Err(_)) {
+            return;
+        }
+        thread::sleep(poll);
+    }
+    terminate_timed_out_child(&mut child);
+}
+
+// =============================================================================
 /// Sends `SIGKILL` to `child` and reaps its exit status to prevent zombie processes.
 fn terminate_timed_out_child(child: &mut Child) {
-    if child.kill().is_ok()
-        && let Err(_reap_err) = child.wait()
-    {
-        // Child already exited concurrently before reap completed.
+    if child.kill().is_ok() {
+        if let Err(_reap_err) = child.wait() {
+            // Child already exited concurrently before reap completed.
+        }
+    } else if let Err(_try_err) = child.try_wait() {
+        // Unprivileged parent cannot `SIGKILL` setuid `sudo`; reap non-blockingly if exited.
     }
 }
 

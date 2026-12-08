@@ -2,7 +2,7 @@
 //!
 //! Evaluates `Global` -> `Group` -> `Standalone Device` -> `Global Fallback` scopes
 //! under the Single-Authority Pattern (`"Group overrides Room"`), delegating the 5-tier
-//! per-scope rule chain to [`super::chain`] and [`super::chain_climate`].
+//! per-scope rule chain to `super::chain` and `super::chain_climate`.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -16,7 +16,8 @@ use tokio::sync::{Mutex, watch};
 
 use super::chain::extract_group_members;
 use super::scopes::{
-    ScopeConfigMap, clear_reference_sensors, parse_feature_cfg, restore_unlinked_thermostats,
+    ScopeConfigMap, clear_reference_sensors, load_db_scopes, parse_feature_cfg,
+    restore_unlinked_thermostats,
 };
 use super::trace::{
     RuleSet, build_cycle_evaluation_trace, resolve_device_schedule_slot_id,
@@ -35,6 +36,7 @@ use crate::core::domain_constants::{
     hardware::device_types,
 };
 use crate::core::logger::Logger;
+use crate::core::process::is_shutdown_requested;
 use crate::core::time_util::{normalize_ain, resolve_home_tz};
 use crate::db::Database;
 use crate::db::efficiency::AnalyticsContext;
@@ -42,6 +44,7 @@ use crate::models::automation::{ApparentTemperatureConfig, VacationModeConfig};
 use crate::models::registry::StateRegistry;
 use crate::services::fritz::{FritzAhaClient, FritzTr064Client};
 use crate::services::weather::WeatherService;
+use crate::services::{is_stop_signaled, wait_or_stop};
 
 /// Startup wait attempts (`10` × `2 s`) for `FritzPollingWorker` to populate `StateRegistry`.
 const STARTUP_WAIT_ATTEMPTS: u32 = 10;
@@ -136,14 +139,7 @@ impl RulesEngine {
     pub async fn invalidate_schedule_scope(&self, scope_type: &str, scope_id: &str) {
         let mut guard = self.rules.lock().await;
         if scope_type == SCOPE_GROUP && !scope_id.is_empty() {
-            let sid = scope_id.to_owned();
-            let grp = self
-                .db
-                .run_blocking(move |d| d.get_software_group(&sid))
-                .await
-                .ok()
-                .flatten();
-            let members = extract_group_members(grp.as_ref());
+            let members = self.fetch_group_members_for_invalidation(scope_id).await;
             guard.schedule.invalidate_devices(&members);
             guard
                 .adaptive_start
@@ -168,6 +164,29 @@ impl RulesEngine {
         }
     }
 
+    /// Queries member AINs for `group_id` on the blocking SQLite pool, logging any failure.
+    async fn fetch_group_members_for_invalidation(&self, group_id: &str) -> Vec<String> {
+        let sid = group_id.to_owned();
+        let res = self
+            .db
+            .run_blocking(move |d| {
+                Ok(
+                    d.log_db_opt("get_software_group", d.get_software_group(&sid))
+                        .flatten(),
+                )
+            })
+            .await;
+        match res {
+            Ok(grp) => extract_group_members(grp.as_ref()),
+            Err(err) => {
+                self.logger.warning(&format!(
+                    "Failed querying group '{group_id}' during cache invalidation: {err}"
+                ));
+                Vec::new()
+            }
+        }
+    }
+
     /// Latches a manual user override on `ains` in their active `HeatingSchedule` phase.
     pub async fn notify_manual_override(&self, ains: &[String]) {
         let mut guard = self.rules.lock().await;
@@ -176,6 +195,13 @@ impl RulesEngine {
             .record_manual_override(ains, Some(&self.registry));
         let now_dt = self.now_local();
         for ain in ains {
+            if let Some(dev) = self.registry.get_device(ain)
+                && let Some(target_c) = dev.as_thermostat().map(|t| t.temperature_target)
+            {
+                guard
+                    .humidity
+                    .update_manual_override_target(&dev.ain, target_c);
+            }
             let slot_id =
                 resolve_device_schedule_slot_id(ain, &self.db, &self.registry, now_dt).await;
             guard
@@ -189,25 +215,20 @@ impl RulesEngine {
         let iv = self.interval_secs.load(Ordering::Relaxed);
         self.logger
             .info(&format!("Starting RulesEngine (Interval: {iv}s)..."));
-        let mut attempts = 0_u32;
-        while !*shutdown_rx.borrow()
-            && self.registry.get_all_devices().is_empty()
-            && attempts < STARTUP_WAIT_ATTEMPTS
-        {
-            if wait_or_stop(&mut shutdown_rx, Duration::from_secs(STARTUP_DELAY_SECS)).await {
-                self.logger.info("RulesEngine stopped.");
-                return;
-            }
-            attempts += 1;
+        if !self.wait_for_initial_devices(&mut shutdown_rx).await {
+            self.logger.info("RulesEngine stopped.");
+            return;
         }
-
         loop {
-            if *shutdown_rx.borrow() {
+            if is_stop_signaled(Some(&shutdown_rx)) {
                 break;
             }
             let started = Instant::now();
             self.logger.debug("Starting rule evaluation cycle...");
             self.evaluate_now().await;
+            if is_stop_signaled(Some(&shutdown_rx)) {
+                break;
+            }
             let interval = self
                 .interval_secs
                 .load(Ordering::Relaxed)
@@ -220,6 +241,21 @@ impl RulesEngine {
             }
         }
         self.logger.info("RulesEngine stopped.");
+    }
+
+    /// Waits up to `STARTUP_WAIT_ATTEMPTS` for `FritzPollingWorker` to populate `StateRegistry`.
+    async fn wait_for_initial_devices(&self, shutdown_rx: &mut watch::Receiver<bool>) -> bool {
+        let mut attempts = 0_u32;
+        while !is_stop_signaled(Some(shutdown_rx))
+            && self.registry.get_all_devices().is_empty()
+            && attempts < STARTUP_WAIT_ATTEMPTS
+        {
+            if wait_or_stop(shutdown_rx, Duration::from_secs(STARTUP_DELAY_SECS)).await {
+                return false;
+            }
+            attempts += 1;
+        }
+        !is_stop_signaled(Some(shutdown_rx))
     }
 
     /// Resolves current local wall-clock [`DateTime<Tz>`] in the home IANA timezone.
@@ -237,48 +273,71 @@ impl RulesEngine {
 
     /// Evaluates Global Guards, Group Scopes, Standalone Devices, and Global Fallbacks.
     async fn evaluate_all_scopes(&self, rules: &mut RuleSet) {
-        let (groups, device_map, global_configs) = self.load_db_scopes().await;
+        if is_shutdown_requested() {
+            return;
+        }
+        let (groups, devs, glob) = load_db_scopes(&self.db, &self.logger).await;
+        if is_shutdown_requested() {
+            return;
+        }
         rules.weather.last_suppressed_ains.clear();
         rules.presence.begin_cycle();
-        let mut scope_traces = Vec::new();
-
-        rules
+        let expired = rules
             .humidity
             .check_expired_boosts(&self.registry, &self.aha, None)
             .await;
-        let vacation_locked = self.evaluate_global_guards(rules, &global_configs).await;
+        self.invalidate_released_boost_slots(rules, &expired);
+        let vac = self.evaluate_global_guards(rules, &glob).await;
+        let traces = if is_shutdown_requested() {
+            None
+        } else {
+            self.evaluate_scoped_tiers(rules, &groups, &devs, glob, &vac)
+                .await
+        };
+        match traces {
+            Some(st) if !is_shutdown_requested() => {
+                self.finalize_evaluation_cycle(rules, &groups, &vac, st)
+                    .await;
+            }
+            _ => rules.presence.end_cycle(),
+        }
+    }
+
+    /// Evaluates Group, Device, and Global Fallback tiers, returning `None` if interrupted.
+    async fn evaluate_scoped_tiers(
+        &self,
+        rules: &mut RuleSet,
+        groups: &[Value],
+        devs: &HashMap<String, Value>,
+        glob: ScopeConfigMap,
+        vac: &HashSet<String>,
+    ) -> Option<Vec<Value>> {
+        let mut traces = Vec::new();
         let mut managed = self
-            .evaluate_group_scopes(
-                rules,
-                &groups,
-                &global_configs,
-                &vacation_locked,
-                &mut scope_traces,
-            )
+            .evaluate_group_scopes(rules, groups, &glob, vac, &mut traces)
             .await;
-        self.evaluate_device_scopes(
-            rules,
-            &device_map,
-            &global_configs,
-            &vacation_locked,
-            &mut managed,
-            &mut scope_traces,
-        )
-        .await;
+        self.evaluate_device_scopes(rules, devs, &glob, vac, &mut managed, &mut traces)
+            .await;
+        if is_shutdown_requested() {
+            return None;
+        }
         let unmanaged = self.collect_unmanaged_thermostats(&managed);
-        self.evaluate_scope_chain(
-            rules,
-            global_configs,
-            &unmanaged,
-            &vacation_locked,
-            true,
-            SCOPE_GLOBAL,
-            SCOPE_GLOBAL,
-            &mut scope_traces,
-        )
-        .await;
-        self.finalize_evaluation_cycle(rules, &groups, &vacation_locked, scope_traces)
+        let id = SCOPE_GLOBAL;
+        self.evaluate_scope_chain(rules, glob, &unmanaged, vac, true, id, id, &mut traces)
             .await;
+        Some(traces)
+    }
+
+    /// Invalidates cached `HeatingSchedule` slots for expired boosts without manual overrides.
+    fn invalidate_released_boost_slots(&self, rules: &mut RuleSet, expired_ains: &[String]) {
+        let released: Vec<String> = expired_ains
+            .iter()
+            .filter(|ain| !rules.schedule.is_manual_override_active(ain))
+            .cloned()
+            .collect();
+        if !released.is_empty() {
+            rules.schedule.invalidate_devices(&released);
+        }
     }
 
     /// Collects ungrouped thermostats without an explicit `device` scope for global fallback.
@@ -352,23 +411,6 @@ impl RulesEngine {
         rules.vacation.locked_ains.clone()
     }
 
-    /// Loads `(groups, device_scope_map, global_configs)` from SQLite in one blocking hop.
-    async fn load_db_scopes(&self) -> (Vec<Value>, HashMap<String, Value>, ScopeConfigMap) {
-        self.db
-            .run_blocking(|d| {
-                let groups = d.get_all_software_groups().unwrap_or_default();
-                let devs = d.get_all_device_scope_configs().unwrap_or_default();
-                let glob = d
-                    .get_all_automation_configs(SCOPE_GLOBAL, SCOPE_GLOBAL)
-                    .ok()
-                    .and_then(|v| v.as_object().cloned())
-                    .unwrap_or_default();
-                Ok((groups, devs, glob))
-            })
-            .await
-            .unwrap_or_default()
-    }
-
     /// Refreshes cached house-wide `heating_efficiency` (+ 5-day forecast) in `StateRegistry`.
     async fn update_house_heating_efficiency(&self) {
         let (daily_fc, live_out) = match &self.weather_service {
@@ -396,17 +438,5 @@ impl RulesEngine {
         {
             self.registry.set_heating_efficiency(eff);
         }
-    }
-}
-
-// =============================================================================
-/// Sleeps for `duration` or returns `true` immediately when `shutdown_rx` turns `true`.
-async fn wait_or_stop(shutdown_rx: &mut watch::Receiver<bool>, duration: Duration) -> bool {
-    if *shutdown_rx.borrow() {
-        return true;
-    }
-    tokio::select! {
-        _ = tokio::time::sleep(duration) => *shutdown_rx.borrow(),
-        changed = shutdown_rx.changed() => changed.is_err() || *shutdown_rx.borrow(),
     }
 }

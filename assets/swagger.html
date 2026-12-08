@@ -15,11 +15,11 @@
         --text-primary: #f8fafc;
         --text-secondary: #94a3b8;
         --accent-primary: #38bdf8;
-        --accent-hover: #0284c7;
+        --accent-hover: #0369a1;
         --status-error: #f87171;
         --font-sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
         --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-        --fs-header: 1.5rem;
+        --fs-header: 1.25rem;
         --fs-body: 1rem;
         --fs-meta: 0.85rem;
       }
@@ -51,6 +51,12 @@
         padding: 2rem;
       }
       .auth-title {
+        margin: 0 0 0.5rem 0;
+        font-size: var(--fs-header);
+        font-weight: 600;
+        color: var(--text-primary);
+      }
+      .dialog-title {
         margin: 0 0 0.5rem 0;
         font-size: var(--fs-header);
         font-weight: 600;
@@ -215,7 +221,7 @@
     </div>
 
     <dialog id="confirm-lock-dialog" class="confirm-dialog" aria-labelledby="confirm-lock-title">
-        <h2 id="confirm-lock-title" class="auth-title">Lock Session?</h2>
+        <h2 id="confirm-lock-title" class="dialog-title">Lock Session?</h2>
         <p class="auth-subtitle">
             Lock the documentation session and clear the Bearer API key from this browser tab?
         </p>
@@ -228,7 +234,7 @@
     <script src="https://unpkg.com/swagger-ui-dist@5.11.0/swagger-ui-bundle.js"></script>
     <script src="https://unpkg.com/swagger-ui-dist@5.11.0/swagger-ui-standalone-preset.js"></script>
     <script>
-    (function() {
+    (() => {
       "use strict";
       const STORAGE_KEY = "cowhome_docs_bearer_token";
       const SPEC_URL = "/api/v1/openapi.yaml";
@@ -243,13 +249,13 @@
       const cancelLockBtn = document.getElementById("cancel-lock-btn");
       const confirmLockBtn = document.getElementById("confirm-lock-btn");
 
-      function scrubUrlQuerySecrets() {
+      const scrubUrlQuerySecrets = () => {
         if (!window.history || !window.history.replaceState) {
           return;
         }
         const params = new URLSearchParams(window.location.search);
         let modified = false;
-        ["api_key", "apikey", "token", "access_token", "sid"].forEach(function(param) {
+        ["api_key", "apikey", "token", "access_token", "sid"].forEach((param) => {
           if (params.has(param)) {
             params.delete(param);
             modified = true;
@@ -257,28 +263,28 @@
         });
         if (modified) {
           const cleanQuery = params.toString();
-          const cleanUrl = window.location.pathname + (cleanQuery ? "?" + cleanQuery : "") + window.location.hash;
+          const cleanUrl = window.location.pathname + (cleanQuery ? `?${cleanQuery}` : "") + window.location.hash;
           window.history.replaceState({}, document.title, cleanUrl);
         }
-      }
+      };
 
-      function showError(message) {
-        errorBox.textContent = message;
+      const showError = (message) => {
+        errorBox.textContent = message.startsWith("✗") ? message : `✗ ${message}`;
         errorBox.classList.remove("hidden");
-      }
+      };
 
-      function clearError() {
+      const clearError = () => {
         errorBox.textContent = "";
         errorBox.classList.add("hidden");
-      }
+      };
 
-      function setFormBusy(isBusy) {
+      const setFormBusy = (isBusy) => {
         keyInput.disabled = isBusy;
         unlockBtn.disabled = isBusy;
         unlockBtn.textContent = isBusy ? "Unlocking..." : "Unlock Documentation";
-      }
+      };
 
-      function mountSwagger(token) {
+      const mountSwagger = (token) => {
         if (typeof SwaggerUIBundle === "undefined") {
           showError("API key verified, but Swagger UI assets from unpkg.com could not be loaded (offline LAN).");
           return;
@@ -292,56 +298,56 @@
           presets: [SwaggerUIBundle.presets.apis, SwaggerUIStandalonePreset],
           plugins: [SwaggerUIBundle.plugins.DownloadUrl],
           layout: "StandaloneLayout",
-          requestInterceptor: function(request) {
+          requestInterceptor: (request) => {
             if (token && !request.headers["Authorization"] && !request.headers["X-API-Key"]) {
-              request.headers["Authorization"] = "Bearer " + token;
+              request.headers["Authorization"] = `Bearer ${token}`;
             }
             return request;
           },
-          onComplete: function() {
+          onComplete: () => {
             if (token && window.ui && window.ui.preauthorizeApiKey) {
               window.ui.preauthorizeApiKey("BearerAuth", token);
               window.ui.preauthorizeApiKey("ApiKeyHeader", token);
             }
           }
         });
-      }
+      };
 
-      async function verifyAndUnlock(token) {
+      const verifyAndUnlock = async (token) => {
         clearError();
         setFormBusy(true);
         try {
           const response = await fetch(SPEC_URL, {
             method: "GET",
-            headers: { "Authorization": "Bearer " + token }
+            headers: { "Authorization": `Bearer ${token}` }
           });
           if (!response.ok) {
             window.sessionStorage.removeItem(STORAGE_KEY);
             if (response.status === 429) {
               showError("Too many failed authentication attempts. Please wait before retrying.");
             } else {
-              showError("Invalid API key (HTTP " + response.status + ").");
+              showError(`Invalid API key (HTTP ${response.status}).`);
             }
             return;
           }
           window.sessionStorage.setItem(STORAGE_KEY, token);
           keyInput.value = "";
           mountSwagger(token);
-        } catch (err) {
+        } catch (_err) {
           showError("Network error while verifying API key.");
         } finally {
           setFormBusy(false);
         }
-      }
+      };
 
-      function closeLockDialog() {
+      const closeLockDialog = () => {
         if (lockDialog && lockDialog.open) {
           lockDialog.close();
         }
         logoutBtn.focus();
-      }
+      };
 
-      authForm.addEventListener("submit", function(event) {
+      authForm.addEventListener("submit", (event) => {
         event.preventDefault();
         const candidate = keyInput.value.trim();
         if (!candidate) {
@@ -351,7 +357,7 @@
         verifyAndUnlock(candidate);
       });
 
-      logoutBtn.addEventListener("click", function() {
+      logoutBtn.addEventListener("click", () => {
         if (lockDialog && typeof lockDialog.showModal === "function") {
           lockDialog.showModal();
           cancelLockBtn.focus();
@@ -363,7 +369,7 @@
 
       cancelLockBtn.addEventListener("click", closeLockDialog);
 
-      confirmLockBtn.addEventListener("click", function() {
+      confirmLockBtn.addEventListener("click", () => {
         if (lockDialog && lockDialog.open) {
           lockDialog.close();
         }
@@ -371,12 +377,12 @@
         window.location.reload();
       });
 
-      lockDialog.addEventListener("cancel", function(event) {
+      lockDialog.addEventListener("cancel", (event) => {
         event.preventDefault();
         closeLockDialog();
       });
 
-      lockDialog.addEventListener("click", function(event) {
+      lockDialog.addEventListener("click", (event) => {
         if (event.target === lockDialog) {
           closeLockDialog();
         }

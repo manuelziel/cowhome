@@ -240,6 +240,9 @@ impl FritzTr064Client {
     }
 
     /// Queries a single 1-based `WLANConfiguration:{index}#GetInfo` service.
+    ///
+    /// # Errors
+    /// Returns [`AppError::Service`] if the TR-064 SOAP `GetInfo` call fails.
     async fn query_wlan_index(&self, index: u8) -> AppResult<WlanStatus> {
         let svc = format!("WLANConfiguration:{index}");
         let info = self.call_action(&svc, "GetInfo", &[]).await?;
@@ -255,6 +258,9 @@ impl FritzTr064Client {
     }
 
     /// Fallback host enumeration using `Hosts:1#GetHostNumberOfEntries` + `GetGenericHostEntry`.
+    ///
+    /// # Errors
+    /// Returns [`AppError::Service`] if `GetHostNumberOfEntries` fails.
     async fn fetch_hosts_generic_fallback(&self) -> AppResult<Vec<HostEntry>> {
         let count_map = self
             .call_action("Hosts:1", "GetHostNumberOfEntries", &[])
@@ -290,6 +296,9 @@ impl FritzTr064Client {
 
 // =============================================================================
 /// Parses active [`HostEntry`] items from AVM's `devicehostlist.lua` XML.
+///
+/// # Errors
+/// Returns [`AppError::Service`] if `xml` is malformed.
 fn parse_host_list_xml(xml: &str) -> AppResult<Vec<HostEntry>> {
     let doc = Document::parse(xml)
         .map_err(|e| AppError::Service(format!("Invalid host list XML: {e}")))?;

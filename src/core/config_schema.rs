@@ -1,20 +1,20 @@
 //! Strict TOML schema validation (`deny_unknown_fields`) for `cowhome validate`.
 //!
 //! Separated from [`crate::core::config`] and [`crate::core::config_io`] so schema
-//! deserialization, runtime models, and atomic persistence each remain compact (`< 350` lines).
+//! deserialization, runtime models, and atomic persistence each remain focused (`<= 500` lines).
 
-use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
+use secrecy::SecretString;
 use serde::Deserialize;
 
 use crate::core::config::{
     ApiConfig, AppConfig, AutomationConfig, FritzboxConfig, RateLimitConfig, ServerConfig,
-    WeatherConfig, resolve_config_path,
+    WeatherConfig, resolve_config_path, validate_explicit_config_arg,
 };
 use crate::core::error::{AppError, AppResult};
 use crate::core::logger::LogLevel;
-use crate::core::security::{PathPresence, probe_path_presence, read_file_nofollow};
+use crate::core::security::{read_file_nofollow, stat_regular_nofollow};
 
 // =============================================================================
 /// Strict top-level TOML schema rejecting misspelled or unknown tables (`cowhome validate`).
@@ -36,8 +36,6 @@ struct StrictConfigSchema {
     fritzbox: Option<StrictFritzbox>,
     /// Optional `[daemon]` table.
     daemon: Option<StrictDaemon>,
-    /// Optional `[database]` table.
-    database: Option<StrictDatabase>,
     /// Optional `[weather]` table.
     weather: Option<StrictWeather>,
     /// Optional `[automation]` table.
@@ -135,15 +133,6 @@ struct StrictDaemon {
 }
 
 // =============================================================================
-/// Strict `[database]` section schema.
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct StrictDatabase {
-    /// Relative or absolute SQLite database path.
-    db_path: Option<String>,
-}
-
-// =============================================================================
 /// Strict `[weather]` section schema.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -175,34 +164,18 @@ struct StrictAutomation {
 /// Strictly validates a TOML configuration file (`cowhome validate [--file <path>]`).
 ///
 /// # Errors
-/// Returns [`AppError::Auth`] if `0750`/`0640` permissions deny read access, or
-/// [`AppError::Validation`] on missing files, symlinks, unknown keys, or invalid values.
+/// Returns [`AppError`] on missing files, directories, special files, symlinks, `EACCES`, or invalid values.
 pub fn validate_config_file(explicit_file: Option<&Path>) -> AppResult<(AppConfig, PathBuf)> {
+    validate_explicit_config_arg(explicit_file)?;
     let path = resolve_config_path(explicit_file);
-    match probe_path_presence(&path) {
-        PathPresence::Missing => {
-            return Err(AppError::Validation(format!(
-                "Configuration file '{}' not found",
-                path.display()
-            )));
-        }
-        PathPresence::PermissionDenied => {
-            return Err(AppError::Auth(format!(
-                "Permission denied reading '{}' (run with 'sudo')",
-                path.display()
-            )));
-        }
-        PathPresence::Accessible => {}
+    let exists = stat_regular_nofollow(&path, "Configuration path")?;
+    if !exists {
+        return Err(AppError::Validation(format!(
+            "Configuration file '{}' not found",
+            path.display()
+        )));
     }
-    let raw_text = read_file_nofollow(&path).map_err(|err| match err {
-        AppError::Io { ref source, .. } if source.kind() == ErrorKind::PermissionDenied => {
-            AppError::Auth(format!(
-                "Permission denied reading '{}' (run with 'sudo')",
-                path.display()
-            ))
-        }
-        other => other,
-    })?;
+    let raw_text = read_file_nofollow(&path)?;
     let cfg = parse_strict_config_toml(&raw_text, &path.display().to_string())?;
     Ok((cfg, path))
 }
@@ -218,6 +191,19 @@ pub fn parse_strict_config_toml(raw_text: &str, source_label: &str) -> AppResult
             "TOML schema/syntax error in '{source_label}': {err}"
         ))
     })?;
+    let cfg = convert_strict_to_config(strict)?;
+    cfg.validate()?;
+    Ok(cfg)
+}
+
+// =============================================================================
+/// Strictly parses and validates a `serde_json::Value` (`deny_unknown_fields`) into [`AppConfig`].
+///
+/// # Errors
+/// Returns [`AppError::Validation`] on unknown fields, type mismatches, or invalid bounds.
+pub fn parse_strict_json_value(val: serde_json::Value, source_label: &str) -> AppResult<AppConfig> {
+    let strict: StrictConfigSchema = serde_json::from_value(val)
+        .map_err(|err| AppError::Validation(format!("Schema error in '{source_label}': {err}")))?;
     let cfg = convert_strict_to_config(strict)?;
     cfg.validate()?;
     Ok(cfg)
@@ -251,7 +237,6 @@ fn convert_strict_to_config(strict: StrictConfigSchema) -> AppResult<AppConfig> 
         &mut cfg,
         strict.fritzbox,
         strict.daemon,
-        strict.database,
         strict.weather,
         strict.automation,
     );
@@ -276,7 +261,7 @@ fn apply_strict_server(target: &mut ServerConfig, src: StrictServer) {
 /// Applies optional strict `[api]` fields onto `target`.
 fn apply_strict_api(target: &mut ApiConfig, src: StrictApi) {
     if let Some(v) = src.api_key {
-        target.api_key = v;
+        target.api_key = SecretString::from(v);
     }
     if let Some(v) = src.trusted_proxies {
         target.trusted_proxies = v;
@@ -301,12 +286,11 @@ fn apply_strict_rate_limit(target: &mut RateLimitConfig, src: StrictRateLimit) {
 }
 
 // =============================================================================
-/// Applies optional `[fritzbox]`, `[daemon]`, `[database]`, `[weather]`, and `[automation]` fields.
+/// Applies optional `[fritzbox]`, `[daemon]`, `[weather]`, and `[automation]` fields.
 fn apply_strict_domain_sections(
     cfg: &mut AppConfig,
     fb: Option<StrictFritzbox>,
     daemon: Option<StrictDaemon>,
-    db: Option<StrictDatabase>,
     weather: Option<StrictWeather>,
     auto: Option<StrictAutomation>,
 ) {
@@ -315,9 +299,6 @@ fn apply_strict_domain_sections(
     }
     if let Some(enabled) = daemon.and_then(|d| d.enabled) {
         cfg.daemon.enabled = enabled;
-    }
-    if let Some(db_path) = db.and_then(|d| d.db_path) {
-        cfg.database.db_path = db_path;
     }
     if let Some(w) = weather {
         apply_strict_weather(&mut cfg.weather, w);
@@ -337,7 +318,7 @@ fn apply_strict_fritzbox(target: &mut FritzboxConfig, src: StrictFritzbox) {
         target.username = v;
     }
     if let Some(v) = src.password {
-        target.password = v;
+        target.password = SecretString::from(v);
     }
     if let Some(v) = src.poll_interval {
         target.poll_interval = v;

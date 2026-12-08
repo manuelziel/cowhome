@@ -15,6 +15,7 @@ readonly TARGET_X86="x86_64-unknown-linux-musl"
 readonly TARGET_RPI5="aarch64-unknown-linux-musl"
 readonly LABEL_X86="x86_64"
 readonly LABEL_RPI5="rpi5"
+readonly VERSION_STAMP_FILE="${PROJECT_DIR}/target/.last_built_version"
 
 if [[ -d "${HOME}/.cargo/bin" && ":${PATH}:" != *":${HOME}/.cargo/bin:"* ]]; then
     export PATH="${HOME}/.cargo/bin:${PATH}"
@@ -85,11 +86,51 @@ verify_build_toolchain() {
 }
 
 ################################################################################
-# Quality Gates & Static Cross-Compilation
+# Quality Gates, Cache Hygiene & Static Cross-Compilation
 ################################################################################
 
+prune_stale_package_cache() {
+    local app_name="$1"
+    local app_version="$2"
+    [[ -d "${PROJECT_DIR}/target" ]] || return 0
+
+    local prev_version=""
+    if [[ -f "${VERSION_STAMP_FILE}" ]]; then
+        prev_version="$(head -n 1 "${VERSION_STAMP_FILE}" || true)"
+    fi
+    if [[ "${prev_version}" != "${app_version}" ]]; then
+        log_info "Pruning stale '${app_name}' artifacts (${prev_version:-untracked} -> ${app_version})..."
+        (
+            cd -- "${PROJECT_DIR}"
+            cargo clean -q -p "${app_name}" 2>/dev/null || true
+            cargo clean -q -p "${app_name}" --release 2>/dev/null || true
+            cargo clean -q -p "${app_name}" --release --target "${TARGET_X86}" 2>/dev/null || true
+            cargo clean -q -p "${app_name}" --release --target "${TARGET_RPI5}" 2>/dev/null || true
+        )
+        if [[ -d "${PROJECT_DIR}/target/debug/incremental" ]]; then
+            find "${PROJECT_DIR}/target/debug/incremental" -type f ! -name '.nfs*' -delete 2>/dev/null || true
+            find "${PROJECT_DIR}/target/debug/incremental" -depth -type d -empty -delete 2>/dev/null || true
+        fi
+        mkdir -p -- "${PROJECT_DIR}/target"
+        printf '%s\n' "${app_version}" > "${VERSION_STAMP_FILE}"
+    fi
+}
+
+clean_build_cache() {
+    log_header "Cleaning Local Build Cache"
+    if [[ -d "${PROJECT_DIR}/target" ]]; then
+        find "${PROJECT_DIR}/target" -type f ! -name '.nfs*' -delete 2>/dev/null || true
+        find "${PROJECT_DIR}/target" -type l -delete 2>/dev/null || true
+        find "${PROJECT_DIR}/target" -depth -type d -empty -delete 2>/dev/null || true
+    fi
+    log_ok "Removed local target/ build artifacts"
+}
+
 run_checks() {
-    local auto_fmt="${1:-1}"
+    local app_name="$1"
+    local app_version="$2"
+    local auto_fmt="${3:-1}"
+    prune_stale_package_cache "${app_name}" "${app_version}"
     log_header "Static Analysis & Syntax Checks"
     (
         cd -- "${PROJECT_DIR}"
@@ -104,6 +145,8 @@ run_checks() {
         log_info "Checking Bash syntax (setup.sh, build.sh)..."
         bash -n setup.sh build.sh
     )
+    mkdir -p -- "${PROJECT_DIR}/target"
+    printf '%s\n' "${app_version}" > "${VERSION_STAMP_FILE}"
     log_ok "All static analysis and syntax checks passed"
 }
 
@@ -145,36 +188,61 @@ resolve_remote_arch_target() {
     esac
 }
 
-deploy_bundle() {
-    local app_name="$1"
-    local remote_host="${2:-}"
-    local remote_parent="${3:-~}"
-
-    if [[ -z "${remote_host}" ]]; then
-        log_err "Usage: ./build.sh deploy <user@host> [remote_parent_dir]"
+parse_deploy_args() {
+    DEPLOY_KEEP_CACHE=0
+    DEPLOY_HOST=""
+    DEPLOY_PARENT="~"
+    local positional=()
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -k|--keep-cache) DEPLOY_KEEP_CACHE=1 ;;
+            --) shift; positional+=("$@"); break ;;
+            -*)
+                log_err "Unknown deploy option '$1' (supported: -k, --keep-cache)"
+                exit 2
+                ;;
+            *) positional+=("$1") ;;
+        esac
+        shift
+    done
+    DEPLOY_HOST="${positional[0]:-}"
+    DEPLOY_PARENT="${positional[1]:-~}"
+    if [[ -z "${DEPLOY_HOST}" || "${#positional[@]}" -gt 2 ]]; then
+        log_err "Usage: ./build.sh deploy [-k|--keep-cache] <user@host> [remote_parent_dir]"
         exit 2
     fi
+}
+
+deploy_bundle() {
+    local app_name="$1"
+    local app_version="$2"
+    shift 2 || true
+    parse_deploy_args "$@"
     require_cmd "ssh" "Install openssh-clients"
     require_cmd "rsync" "Install rsync"
 
     local resolved label rust_target bin_src
-    resolved="$(resolve_remote_arch_target "${remote_host}")"
+    resolved="$(resolve_remote_arch_target "${DEPLOY_HOST}")"
     label="${resolved%%:*}"
     rust_target="${resolved#*:}"
     bin_src="${PROJECT_DIR}/target/${rust_target}/release/${app_name}"
-    log_ok "Detected '${label}' (${rust_target}) on ${remote_host}"
+    log_ok "Detected '${label}' (${rust_target}) on ${DEPLOY_HOST}"
 
     verify_build_toolchain
-    run_checks
+    run_checks "${app_name}" "${app_version}"
     build_target "${app_name}" "${label}" "${rust_target}"
 
-    log_header "Deploying 3 Files to ${remote_host}:${remote_parent}/${app_name}/"
-    rsync -avz --delete \
+    log_header "Deploying 3 Files to ${DEPLOY_HOST}:${DEPLOY_PARENT}/${app_name}/"
+    rsync -avz --delete -- \
         "${bin_src}" \
         "${PROJECT_DIR}/setup.sh" \
         "${PROJECT_DIR}/README.md" \
-        "${remote_host}:${remote_parent}/${app_name}/"
-    log_ok "Deployed ${app_name} (${label}) to ${remote_host}:${remote_parent}/${app_name}/"
+        "${DEPLOY_HOST}:${DEPLOY_PARENT}/${app_name}/"
+    log_ok "Deployed ${app_name} (${label}) to ${DEPLOY_HOST}:${DEPLOY_PARENT}/${app_name}/"
+
+    if [[ "${DEPLOY_KEEP_CACHE}" -eq 0 ]]; then
+        clean_build_cache
+    fi
 }
 
 ################################################################################
@@ -188,19 +256,22 @@ print_usage() {
 ${app_name} Builder & Deployer v${app_version}
 
 Usage:
-  ./build.sh [all]                         Run checks and build static x86_64 & rpi5 binaries
-  ./build.sh x86_64                        Run checks and build static PC/Server binary
-  ./build.sh rpi5                          Run checks and build static Raspberry Pi 5 binary
-  ./build.sh check                         Run cargo fmt, clippy, and bash syntax checks only
-  ./build.sh deploy <user@host> [dest_dir] Auto-detect remote arch, build, and rsync the 3 files
-  ./build.sh --help                        Show this help message
+  ./build.sh [all]                              Run checks and build static x86_64 & rpi5 binaries
+  ./build.sh x86_64                             Run checks and build static PC/Server binary
+  ./build.sh rpi5                               Run checks and build static Raspberry Pi 5 binary
+  ./build.sh check                              Run cargo fmt, clippy, and bash syntax checks only
+  ./build.sh clean                              Remove local target/ build cache
+  ./build.sh deploy [-k] <user@host> [dest_dir] Auto-detect arch, build, rsync 3 files & clean cache
+                                                (-k / --keep-cache keeps target/ for repeat deploys)
+  ./build.sh --help                             Show this help message
 EOF
 }
 
 run_checked_builds() {
     local app_name="$1"
-    local mode="$2"
-    verify_build_toolchain && run_checks
+    local app_version="$2"
+    local mode="$3"
+    verify_build_toolchain && run_checks "${app_name}" "${app_version}"
     case "${mode}" in
         all)
             build_target "${app_name}" "${LABEL_X86}" "${TARGET_X86}"
@@ -222,11 +293,12 @@ dispatch_action() {
     shift 3 || true
 
     case "${action}" in
-        all)                 run_checked_builds "${app_name}" "all" ;;
-        x86|x86_64|amd64)    run_checked_builds "${app_name}" "x86_64" ;;
-        rpi|rpi5|arm64|aarch64) run_checked_builds "${app_name}" "rpi5" ;;
-        check)               require_cmd "cargo" "Install Rust via https://rustup.rs" && run_checks 0 ;;
-        deploy)              deploy_bundle "${app_name}" "${1:-}" "${2:-~}" ;;
+        all)                 run_checked_builds "${app_name}" "${app_version}" "all" ;;
+        x86|x86_64|amd64)    run_checked_builds "${app_name}" "${app_version}" "x86_64" ;;
+        rpi|rpi5|arm64|aarch64) run_checked_builds "${app_name}" "${app_version}" "rpi5" ;;
+        check)               require_cmd "cargo" "Install Rust via https://rustup.rs" && run_checks "${app_name}" "${app_version}" 0 ;;
+        clean)               clean_build_cache ;;
+        deploy)              deploy_bundle "${app_name}" "${app_version}" "$@" ;;
         help|--help|-h)      print_usage "${app_name}" "${app_version}" ;;
         *)
             log_err "Unknown action '${action}' (try './build.sh --help')"

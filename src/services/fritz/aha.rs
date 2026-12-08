@@ -9,6 +9,7 @@ use std::sync::RwLock;
 use std::time::Duration;
 
 use reqwest::Client;
+use secrecy::{ExposeSecret, SecretString};
 use serde::Serialize;
 use tokio::sync::Mutex as AsyncMutex;
 
@@ -28,7 +29,7 @@ use crate::core::domain_constants::hardware::{
 use crate::core::error::{AppError, AppResult};
 use crate::core::logger::Logger;
 use crate::core::time_util::normalize_ain;
-use crate::core::validation::sanitize_log_uri;
+use crate::core::validation::{constant_time_eq, sanitize_log_uri};
 
 // =============================================================================
 /// Runtime credentials and base URL for FritzBox AHA requests.
@@ -38,8 +39,8 @@ struct AhaEndpointConfig {
     base_url: String,
     /// FritzBox username.
     username: String,
-    /// FritzBox password.
-    password: String,
+    /// Zeroize-on-drop FritzBox password (`Debug`-redacted via `secrecy`).
+    password: SecretString,
 }
 
 // =============================================================================
@@ -85,7 +86,7 @@ impl FritzAhaClient {
             endpoint: RwLock::new(AhaEndpointConfig {
                 base_url: build_aha_base_url(host),
                 username: username.to_owned(),
-                password: password.to_owned(),
+                password: SecretString::from(password.to_owned()),
             }),
             sid: AsyncMutex::new(None),
             logger,
@@ -97,11 +98,12 @@ impl FritzAhaClient {
         let new_base = build_aha_base_url(host);
         let mut changed = false;
         if let Ok(mut cfg) = self.endpoint.write() {
-            changed =
-                cfg.base_url != new_base || cfg.username != username || cfg.password != password;
+            changed = cfg.base_url != new_base
+                || cfg.username != username
+                || !constant_time_eq(cfg.password.expose_secret().as_bytes(), password.as_bytes());
             cfg.base_url = new_base;
             cfg.username = username.to_owned();
-            cfg.password = password.to_owned();
+            cfg.password = SecretString::from(password.to_owned());
         }
         if changed {
             let mut guard = self.sid.lock().await;
@@ -116,8 +118,13 @@ impl FritzAhaClient {
     pub async fn connect(&self) -> AppResult<()> {
         let mut guard = self.sid.lock().await;
         let cfg = self.read_endpoint()?;
-        let new_sid =
-            login_aha_sid(&self.http, &cfg.base_url, &cfg.username, &cfg.password).await?;
+        let new_sid = login_aha_sid(
+            &self.http,
+            &cfg.base_url,
+            &cfg.username,
+            cfg.password.expose_secret(),
+        )
+        .await?;
         self.logger
             .debug(&format!("Connected to FritzBox AHA on {}", cfg.base_url));
         *guard = Some(new_sid);
@@ -352,7 +359,13 @@ impl FritzAhaClient {
             return Ok(existing.clone());
         }
         let cfg = self.read_endpoint()?;
-        let fresh = login_aha_sid(&self.http, &cfg.base_url, &cfg.username, &cfg.password).await?;
+        let fresh = login_aha_sid(
+            &self.http,
+            &cfg.base_url,
+            &cfg.username,
+            cfg.password.expose_secret(),
+        )
+        .await?;
         *guard = Some(fresh.clone());
         Ok(fresh)
     }

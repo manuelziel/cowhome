@@ -19,4 +19,5 @@ pub mod setup_ops;
 pub mod status_devices;
 pub mod status_live;
 pub mod status_view;
+pub mod tty_guard;
 pub mod yaml_codec;

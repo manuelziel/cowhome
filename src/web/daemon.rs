@@ -10,13 +10,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::net::TcpListener;
-use tokio::signal::unix::{SignalKind, signal};
+use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
+use tokio::time::Instant as TokioInstant;
 
 use super::router::build_router;
 use super::state::AppState;
-use crate::core::config::{AppConfig, load_runtime_config};
+use crate::core::config::{AppConfig, load_runtime_config, resolve_config_path};
 use crate::core::constants::{
     app_meta::{SOFTWARE_NAME, VERSION},
     cli_style::{EXIT_SIGINT, EXIT_SUCCESS},
@@ -24,6 +25,9 @@ use crate::core::constants::{
 };
 use crate::core::error::{AppError, AppResult};
 use crate::core::logger::{LogLevel, Logger};
+use crate::core::process::{
+    is_shutdown_requested, received_sigint, record_sigint, request_shutdown, take_reload_requested,
+};
 use crate::services::application::RuntimeStack;
 
 // =============================================================================
@@ -66,28 +70,20 @@ async fn run_async_daemon(
     logger.info(&format!(
         "{SOFTWARE_NAME} v{VERSION} daemon starting in foreground"
     ));
-
-    let stack = RuntimeStack::build(&initial_config, &logger)?;
+    let cfg_path = resolve_config_path(explicit_cfg_path);
+    let stack = RuntimeStack::build(&initial_config, Some(&cfg_path), &logger)?;
     let web_state = build_web_state(&initial_config, &stack, &logger);
-    let bind_addr = format!(
-        "{}:{}",
-        initial_config.server.host, initial_config.server.port
-    );
-    let listener = TcpListener::bind(&bind_addr)
-        .await
-        .map_err(|err| AppError::io(format!("Failed binding HTTP server on '{bind_addr}'"), err))?;
-    logger.info(&format!("REST API listening on http://{bind_addr}"));
-
+    let listener = bind_http_listener(&initial_config, &logger).await?;
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let http_handle = spawn_http_server(
+    let http_h = spawn_http_server(
         listener,
         Arc::clone(&web_state),
         shutdown_rx.clone(),
         &logger,
     );
-    let worker_handles = spawn_background_workers(&initial_config, &stack, &shutdown_rx, &logger);
+    let worker_hs = spawn_background_workers(&initial_config, &stack, &shutdown_rx, &logger);
 
-    let exit_code = supervise_os_signals(
+    let code = supervise_os_signals(
         &stack,
         &web_state,
         explicit_cfg_path,
@@ -95,12 +91,26 @@ async fn run_async_daemon(
         &logger,
     )
     .await?;
-
-    drain_daemon_tasks(shutdown_tx, http_handle, worker_handles, &logger).await;
+    drain_daemon_tasks(shutdown_tx, http_h, worker_hs, &logger).await;
     stack.db.wal_checkpoint();
     stack.db.close();
     logger.info(&format!("{SOFTWARE_NAME} daemon stopped cleanly."));
-    Ok(exit_code)
+    Ok(code)
+}
+
+// =============================================================================
+/// Binds the async `TcpListener` on `server.host:server.port` and logs the listening URI.
+///
+/// # Errors
+/// Returns [`AppError::Io`] if binding the configured TCP socket fails.
+async fn bind_http_listener(config: &AppConfig, logger: &Logger) -> AppResult<TcpListener> {
+    let bind_addr =
+        crate::core::validation::format_host_port(&config.server.host, config.server.port);
+    let listener = TcpListener::bind(&bind_addr)
+        .await
+        .map_err(|err| AppError::io(format!("Failed binding HTTP server on '{bind_addr}'"), err))?;
+    logger.info(&format!("REST API listening on http://{bind_addr}"));
+    Ok(listener)
 }
 
 // =============================================================================
@@ -169,7 +179,7 @@ fn spawn_background_workers(
 }
 
 // =============================================================================
-/// Signals graceful shutdown and awaits HTTP + worker tasks within `SERVICE_TIMEOUT_STOP_SEC`.
+/// Signals graceful shutdown and awaits/aborts HTTP + worker tasks within `SERVICE_TIMEOUT_STOP_SEC`.
 async fn drain_daemon_tasks(
     shutdown_tx: watch::Sender<bool>,
     http_handle: JoinHandle<()>,
@@ -181,24 +191,52 @@ async fn drain_daemon_tasks(
         logger.debug("All shutdown receivers had already closed.");
     }
     let stop_timeout = Duration::from_secs(SERVICE_TIMEOUT_STOP_SEC.saturating_sub(2).max(3));
-    let drain_res = tokio::time::timeout(stop_timeout, async {
-        if let Err(err) = http_handle.await {
-            logger.warning(&format!(
-                "HTTP server task join error during shutdown: {err}"
-            ));
+    let deadline = TokioInstant::now() + stop_timeout;
+    await_or_abort_handle("HTTP server", http_handle, deadline, logger).await;
+    for handle in worker_handles {
+        await_or_abort_handle("Background worker", handle, deadline, logger).await;
+    }
+}
+
+// =============================================================================
+/// Awaits `handle` until `deadline`, explicitly aborting and reaping it on timeout.
+async fn await_or_abort_handle(
+    label: &str,
+    mut handle: JoinHandle<()>,
+    deadline: TokioInstant,
+    logger: &Logger,
+) {
+    match tokio::time::timeout_at(deadline, &mut handle).await {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) if !err.is_cancelled() => {
+            logger.warning(&format!("{label} task join error during shutdown: {err}"));
         }
-        for handle in worker_handles {
-            if let Err(err) = handle.await {
-                logger.warning(&format!(
-                    "Background worker join error during shutdown: {err}"
-                ));
+        Ok(Err(_)) => {}
+        Err(_) => {
+            logger.warning(&format!(
+                "{label} exceeded graceful shutdown timeout; aborting task."
+            ));
+            handle.abort();
+            if let Err(_cancelled) = handle.await {
+                // Expected cancellation error after explicit abort().
             }
         }
-    })
-    .await;
-    if drain_res.is_err() {
-        logger.warning("Graceful shutdown timed out; forcing remaining tasks to close.");
     }
+}
+
+// =============================================================================
+/// Registers `SIGINT`, `SIGTERM`, and `SIGHUP` listeners via `tokio::signal::unix`.
+///
+/// # Errors
+/// Returns [`AppError::Io`] if registering any POSIX signal stream fails.
+fn register_daemon_signals() -> AppResult<(Signal, Signal, Signal)> {
+    let sigint = signal(SignalKind::interrupt())
+        .map_err(|e| AppError::io("Failed registering SIGINT listener", e))?;
+    let sigterm = signal(SignalKind::terminate())
+        .map_err(|e| AppError::io("Failed registering SIGTERM listener", e))?;
+    let sighup = signal(SignalKind::hangup())
+        .map_err(|e| AppError::io("Failed registering SIGHUP listener", e))?;
+    Ok((sigint, sigterm, sighup))
 }
 
 // =============================================================================
@@ -213,20 +251,26 @@ async fn supervise_os_signals(
     debug_override: bool,
     logger: &Logger,
 ) -> AppResult<i32> {
-    let mut sigint = signal(SignalKind::interrupt())
-        .map_err(|e| AppError::io("Failed registering SIGINT listener", e))?;
-    let mut sigterm = signal(SignalKind::terminate())
-        .map_err(|e| AppError::io("Failed registering SIGTERM listener", e))?;
-    let mut sighup = signal(SignalKind::hangup())
-        .map_err(|e| AppError::io("Failed registering SIGHUP listener", e))?;
-
+    let (mut sigint, mut sigterm, mut sighup) = register_daemon_signals()?;
+    if is_shutdown_requested() {
+        return Ok(if received_sigint() {
+            EXIT_SIGINT
+        } else {
+            EXIT_SUCCESS
+        });
+    }
+    if take_reload_requested() {
+        handle_sighup_reload(stack, web_state, explicit_cfg_path, debug_override, logger).await;
+    }
     loop {
         tokio::select! {
             _ = sigint.recv() => {
+                record_sigint();
                 logger.info("Received SIGINT; shutting down...");
                 return Ok(EXIT_SIGINT);
             }
             _ = sigterm.recv() => {
+                request_shutdown();
                 logger.info("Received SIGTERM; shutting down...");
                 return Ok(EXIT_SUCCESS);
             }
@@ -247,24 +291,53 @@ async fn handle_sighup_reload(
     logger: &Logger,
 ) {
     logger.info("Received SIGHUP; reloading runtime configuration...");
-    match load_runtime_config(explicit_cfg_path) {
-        Ok((new_cfg, path)) => {
-            let lvl = if debug_override {
-                LogLevel::Debug
-            } else {
-                new_cfg.debug.level
-            };
-            logger.reconfigure(
-                lvl,
-                new_cfg.debug.console_colors,
-                &[&new_cfg.api.api_key, &new_cfg.fritzbox.password],
-            );
-            stack.apply_reload(&new_cfg, logger).await;
-            web_state.reconfigure(new_cfg);
-            logger.info(&format!("Reloaded configuration from '{}'", path.display()));
-        }
+    let (new_cfg, path) = match load_runtime_config(explicit_cfg_path) {
+        Ok(pair) => pair,
         Err(err) => {
-            logger.error(&format!("Failed reloading configuration on SIGHUP: {err}"));
+            logger.error(&format!(
+                "SIGHUP reload failed (keeping previous config): {err}"
+            ));
+            return;
         }
+    };
+    if let Err(err) = new_cfg.validate() {
+        logger.error(&format!(
+            "SIGHUP reload rejected (keeping previous config): {err}"
+        ));
+        return;
     }
+    apply_validated_sighup_config(stack, web_state, new_cfg, &path, debug_override, logger).await;
+}
+
+// =============================================================================
+/// Applies a validated [`AppConfig`] on `SIGHUP`, warning if non-hot-reloadable fields changed.
+async fn apply_validated_sighup_config(
+    stack: &RuntimeStack,
+    web_state: &AppState,
+    mut new_cfg: AppConfig,
+    path: &Path,
+    debug_override: bool,
+    logger: &Logger,
+) {
+    let prev = web_state.config_snapshot();
+    if prev.server != new_cfg.server || prev.daemon != new_cfg.daemon {
+        logger.warning(
+            "SIGHUP reload: server/daemon changes require 'systemctl restart' to take effect.",
+        );
+        new_cfg.server = prev.server;
+        new_cfg.daemon = prev.daemon;
+    }
+    let lvl = if debug_override {
+        LogLevel::Debug
+    } else {
+        new_cfg.debug.level
+    };
+    logger.reconfigure(
+        lvl,
+        new_cfg.debug.console_colors,
+        &[new_cfg.api.api_key_str(), new_cfg.fritzbox.password_str()],
+    );
+    stack.apply_reload(&new_cfg, logger).await;
+    web_state.reconfigure(new_cfg);
+    logger.info(&format!("Reloaded configuration from '{}'", path.display()));
 }

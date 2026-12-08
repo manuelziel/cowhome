@@ -12,6 +12,7 @@ pub mod energy;
 pub mod entities_sync;
 pub mod groups;
 pub mod history;
+mod history_fmt;
 pub mod ramp_analytics;
 mod ramp_math;
 pub mod recorder;
@@ -20,21 +21,27 @@ pub mod settings;
 pub mod storage;
 
 use std::collections::HashMap;
-use std::fs;
+use std::fs::{self, Permissions};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::Duration;
 
 use rusqlite::{Connection, Transaction, TransactionBehavior};
 
-use crate::core::constants::database_defaults::{
-    BUSY_TIMEOUT_MS, CACHE_SIZE_KIB, DEFAULT_POOL_SIZE, FOREIGN_KEYS, JOURNAL_MODE,
-    JOURNAL_SIZE_LIMIT_BYTES, MMAP_SIZE_BYTES, POOL_CHECKOUT_TIMEOUT_SECS, SYNCHRONOUS, TEMP_STORE,
+use crate::core::constants::{
+    database_defaults::{
+        BUSY_TIMEOUT_MS, CACHE_SIZE_KIB, DEFAULT_POOL_SIZE, FOREIGN_KEYS, JOURNAL_MODE,
+        JOURNAL_SIZE_LIMIT_BYTES, MMAP_SIZE_BYTES, POOL_CHECKOUT_TIMEOUT_SECS, SYNCHRONOUS,
+        TEMP_STORE,
+    },
+    fhs_paths::STATE_DIR,
+    service_defaults::{DIR_MODE, PRIVATE_DIR_MODE},
 };
 use crate::core::domain_constants::automation::weather_defaults::TIMEZONE;
 use crate::core::error::{AppError, AppResult};
 use crate::core::logger::Logger;
-use crate::core::security::ensure_not_symlink;
+use crate::core::security::{ensure_not_symlink, stat_regular_nofollow};
 use recorder::RecorderCaches;
 use schema::{ensure_database_ownership, initialize_and_verify_schema, seed_lww_timestamps};
 
@@ -82,47 +89,22 @@ impl Database {
     /// Opens (or creates) the SQLite database at `db_path`, applying `WAL` PRAGMAs and schema `v1`.
     ///
     /// # Errors
-    /// Returns [`AppError`] on symlink detection, directory/connection failure, or schema mismatch.
+    /// Returns [`AppError`] on symlink/directory target, directory/connection failure, or schema mismatch.
     pub fn open(db_path: &Path, default_tz: &str, logger: Logger) -> AppResult<Self> {
         let is_mem = db_path.as_os_str() == ":memory:";
         if !is_mem {
-            ensure_not_symlink(db_path)?;
-            if let Some(parent) = db_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-                ensure_not_symlink(parent)?;
-                fs::create_dir_all(parent).map_err(|err| {
-                    AppError::io(
-                        format!("Failed creating DB dir '{}'", parent.display()),
-                        err,
-                    )
-                })?;
-            }
+            prepare_database_target(db_path)?;
         }
         let pool_size = if is_mem { 1 } else { DEFAULT_POOL_SIZE };
-        let mut connections = Vec::with_capacity(pool_size);
-        for _ in 0..pool_size {
-            connections.push(open_configured_connection(db_path)?);
-        }
+        let connections = open_connection_pool(db_path, pool_size)?;
         let first_conn = connections
             .first()
             .ok_or_else(|| AppError::Database("Empty SQLite pool".into()))?;
         initialize_and_verify_schema(first_conn, &logger)?;
         let seeded_lww = seed_lww_timestamps(first_conn);
         ensure_database_ownership(db_path, &logger);
-
         Ok(Self {
-            inner: Arc::new(DatabaseInner {
-                db_path: db_path.to_path_buf(),
-                pool: Mutex::new(PoolState {
-                    idle: connections,
-                    closed: false,
-                }),
-                pool_cv: Condvar::new(),
-                entity_cache: RwLock::new(HashMap::new()),
-                lww_timestamps: RwLock::new(seeded_lww),
-                recorder_caches: Mutex::new(RecorderCaches::default()),
-                default_timezone: RwLock::new(default_tz.to_owned()),
-                logger,
-            }),
+            inner: build_database_inner(db_path, connections, seeded_lww, default_tz, logger),
         })
     }
 
@@ -232,6 +214,20 @@ impl Database {
         ensure_database_ownership(&self.inner.db_path, &self.inner.logger);
     }
 
+    /// Converts an [`AppResult`] into `Option<T>`, logging unexpected DB errors (ignoring `NotFound`).
+    pub(crate) fn log_db_opt<T>(&self, context: &str, res: AppResult<T>) -> Option<T> {
+        match res {
+            Ok(val) => Some(val),
+            Err(AppError::NotFound(_)) => None,
+            Err(err) => {
+                self.inner
+                    .logger
+                    .warning(&format!("SQLite {context} failed: {err}"));
+                None
+            }
+        }
+    }
+
     /// Closes all idle connections in the pool during graceful daemon shutdown.
     pub fn close(&self) {
         if let Ok(mut guard) = self.inner.pool.lock() {
@@ -243,6 +239,9 @@ impl Database {
     }
 
     /// Acquires a connection from `pool`, waiting up to [`POOL_CHECKOUT_TIMEOUT_SECS`].
+    ///
+    /// # Errors
+    /// Returns [`AppError::Database`] if the pool is closed, poisoned, or checkout times out.
     fn checkout_connection(&self) -> AppResult<Connection> {
         let mut guard = self
             .inner
@@ -280,6 +279,68 @@ impl Database {
             self.inner.pool_cv.notify_one();
         }
     }
+}
+
+// =============================================================================
+/// Verifies `db_path` against symlinks/directories/special files and provisions its parent (`0750`).
+///
+/// # Errors
+/// Returns [`AppError`] on symlink detection, directory/special path, or `mkdir`/`chmod` failure.
+fn prepare_database_target(db_path: &Path) -> AppResult<()> {
+    stat_regular_nofollow(db_path, "Database path")?;
+    if let Some(parent) = db_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        ensure_not_symlink(parent)?;
+        if !parent.exists() {
+            let p_disp = parent.display();
+            let mode = if parent.starts_with(STATE_DIR) {
+                PRIVATE_DIR_MODE
+            } else {
+                DIR_MODE
+            };
+            fs::create_dir_all(parent)
+                .map_err(|e| AppError::io(format!("Failed creating DB dir '{p_disp}'"), e))?;
+            fs::set_permissions(parent, Permissions::from_mode(mode))
+                .map_err(|e| AppError::io(format!("Failed chmod on DB dir '{p_disp}'"), e))?;
+        }
+    }
+    Ok(())
+}
+
+// =============================================================================
+/// Opens `pool_size` configured SQLite `WAL` connections for `db_path`.
+///
+/// # Errors
+/// Returns [`AppError`] if opening or configuring any pooled SQLite connection fails.
+fn open_connection_pool(db_path: &Path, pool_size: usize) -> AppResult<Vec<Connection>> {
+    let mut connections = Vec::with_capacity(pool_size);
+    for _ in 0..pool_size {
+        connections.push(open_configured_connection(db_path)?);
+    }
+    Ok(connections)
+}
+
+// =============================================================================
+/// Constructs the shared [`DatabaseInner`] state container.
+fn build_database_inner(
+    db_path: &Path,
+    connections: Vec<Connection>,
+    seeded_lww: HashMap<String, f64>,
+    default_tz: &str,
+    logger: Logger,
+) -> Arc<DatabaseInner> {
+    Arc::new(DatabaseInner {
+        db_path: db_path.to_path_buf(),
+        pool: Mutex::new(PoolState {
+            idle: connections,
+            closed: false,
+        }),
+        pool_cv: Condvar::new(),
+        entity_cache: RwLock::new(HashMap::new()),
+        lww_timestamps: RwLock::new(seeded_lww),
+        recorder_caches: Mutex::new(RecorderCaches::default()),
+        default_timezone: RwLock::new(default_tz.to_owned()),
+        logger,
+    })
 }
 
 // =============================================================================

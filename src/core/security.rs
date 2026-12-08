@@ -1,27 +1,24 @@
-//! Privilege checks, `SUDO_USER` identity resolution, and `CWE-59` atomic file I/O.
+//! Privilege checks, `SUDO_USER` identity resolution, and `CWE-59` file security API.
 //!
-//! Enforces OWASP ASVS v4.0 boundaries at every filesystem and user-identity edge:
-//! symlink-free `O_NOFOLLOW` reads, atomic sibling-tempfile `fsync` + `rename` writes,
-//! and thread-safe POSIX `passwd`/`group` resolution.
+//! Enforces OWASP ASVS v4.0 boundaries at every user-identity and filesystem edge,
+//! re-exporting symlink-safe I/O helpers from [`crate::core::fs_security`].
 
 use std::ffi::{CStr, CString};
-use std::fs::{self, File, OpenOptions, Permissions};
-use std::io::{ErrorKind, Read, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use crate::core::constants::app_meta::NAME;
-use crate::core::constants::service_defaults::{DIR_MODE, SUDO_TIMEOUT_SECS};
+use crate::core::constants::service_defaults::SUDO_TIMEOUT_SECS;
 use crate::core::error::{AppError, AppResult};
+pub use crate::core::fs_security::{
+    PathPresence, atomic_write_file, ensure_local_parent_dirs, ensure_no_ancestor_symlinks,
+    ensure_not_symlink, is_write_restricted, probe_path_presence, read_file_nofollow,
+    stat_regular_nofollow,
+};
 use crate::core::process::run_command_inherited;
 
 /// Buffer size in bytes for POSIX reentrant `getpwnam_r` / `getpwuid_r` / `getgrnam_r` lookups.
 const PASSWD_BUF_LEN: usize = 4096;
-
-/// Monotonic counter disambiguating concurrent atomic temporary files in the same process.
-static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 // =============================================================================
 /// Resolved POSIX account identity of a user on the host.
@@ -63,14 +60,17 @@ pub fn ensure_root_privileges() -> AppResult<()> {
 /// Ensures administrative privileges are active, prompting via `sudo -v` if non-root.
 ///
 /// # Errors
-/// Returns [`AppError::Auth`] if `sudo -v` fails, is cancelled, or times out.
+/// Returns [`AppError::Cancelled`] on `SIGINT` or [`AppError::Auth`] if `sudo -v` fails.
 pub fn ensure_sudo_authenticated() -> AppResult<()> {
     if is_root() {
         return Ok(());
     }
     let timeout = Duration::from_secs(SUDO_TIMEOUT_SECS);
-    let ok = run_command_inherited("sudo", &["-v"], timeout)
-        .map_err(|err| AppError::Auth(format!("Failed to invoke sudo: {err}")))?;
+    let ok = match run_command_inherited("sudo", &["-v"], timeout) {
+        Ok(ok) => ok,
+        Err(AppError::Cancelled) => return Err(AppError::Cancelled),
+        Err(err) => return Err(AppError::Auth(format!("Failed to invoke sudo: {err}"))),
+    };
     if !ok {
         return Err(AppError::Auth("sudo credential verification failed".into()));
     }
@@ -95,16 +95,26 @@ pub fn resolve_caller_identity() -> AppResult<CallerIdentity> {
 }
 
 // =============================================================================
-/// Expands a leading `~` or `~/...` prefix against the invoking user's home directory.
+/// Expands a leading `~`, `~/...`, or `~user[/...]` prefix against POSIX `passwd` home dirs.
 ///
 /// # Errors
-/// Returns [`AppError::Auth`] if `~` expansion is needed and user lookup fails.
+/// Returns [`AppError::Auth`] if `~` expansion is requested and user lookup fails.
 pub fn expand_tilde(raw_path: &str) -> AppResult<PathBuf> {
     if raw_path == "~" {
         return Ok(resolve_caller_identity()?.home_dir);
     }
     if let Some(relative) = raw_path.strip_prefix("~/") {
         return Ok(resolve_caller_identity()?.home_dir.join(relative));
+    }
+    if let Some(rest) = raw_path.strip_prefix('~') {
+        let (user, sub) = rest
+            .split_once('/')
+            .map_or((rest, None), |(u, s)| (u, Some(s)));
+        let home = lookup_passwd_by_name(user)?.home_dir;
+        return Ok(match sub.filter(|s| !s.is_empty()) {
+            Some(s) => home.join(s),
+            None => home,
+        });
     }
     Ok(PathBuf::from(raw_path))
 }
@@ -270,192 +280,4 @@ pub fn apply_caller_ownership_if_sudo(path: &Path) -> AppResult<()> {
         })?;
     }
     Ok(())
-}
-
-// =============================================================================
-/// Filesystem presence state distinguishing missing paths from `0750`/`0640` `EACCES` locks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PathPresence {
-    /// Path metadata is readable by the current effective UID/GID.
-    Accessible,
-    /// Path (or its `0750` parent directory) exists on disk, but traversal/stat is denied.
-    PermissionDenied,
-    /// Path does not exist (`ENOENT`).
-    Missing,
-}
-
-// =============================================================================
-/// Probes `path` without conflating `PermissionDenied` (`0750` parent) with `NotFound`.
-#[must_use]
-pub fn probe_path_presence(path: &Path) -> PathPresence {
-    match fs::symlink_metadata(path) {
-        Ok(_) => PathPresence::Accessible,
-        Err(err) if err.kind() == ErrorKind::PermissionDenied => PathPresence::PermissionDenied,
-        Err(_) => PathPresence::Missing,
-    }
-}
-
-// =============================================================================
-/// Rejects `path` if it exists as a symbolic link (`CWE-59`).
-///
-/// # Errors
-/// Returns [`AppError::Security`] if `path` is a symlink or [`AppError::Io`] on stat error.
-pub fn ensure_not_symlink(path: &Path) -> AppResult<()> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() => Err(AppError::Security(format!(
-            "Symbolic link rejected (CWE-59): '{}'",
-            path.display()
-        ))),
-        Ok(_) => Ok(()),
-        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(AppError::io(
-            format!("Failed inspecting metadata of '{}'", path.display()),
-            err,
-        )),
-    }
-}
-
-// =============================================================================
-/// Reads a UTF-8 text file safely using `O_NOFOLLOW` after symlink verification.
-///
-/// # Errors
-/// Returns [`AppError::Security`] on symlink detection or [`AppError::Io`] on read failure.
-pub fn read_file_nofollow(path: &Path) -> AppResult<String> {
-    ensure_not_symlink(path)?;
-    let mut file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(path)
-        .map_err(|err| map_open_nofollow_err(path, err))?;
-
-    let mut content = String::new();
-    file.read_to_string(&mut content)
-        .map_err(|err| AppError::io(format!("Failed reading '{}'", path.display()), err))?;
-    Ok(content)
-}
-
-// =============================================================================
-/// Writes `contents` atomically via a sibling `O_NOFOLLOW` tempfile, `fsync`, and `rename`.
-///
-/// # Errors
-/// Returns [`AppError::Security`] if `path` is a symlink or [`AppError::Io`] on write error.
-pub fn atomic_write_file(path: &Path, contents: &[u8], mode: u32) -> AppResult<()> {
-    ensure_not_symlink(path)?;
-    let parent = resolve_parent_dir(path)?;
-    let tmp_path = build_atomic_temp_path(parent, path);
-
-    let result = write_and_sync_temp_file(&tmp_path, contents, mode).and_then(|()| {
-        fs::rename(&tmp_path, path).map_err(|err| {
-            AppError::io(
-                format!("Failed renaming temp file onto '{}'", path.display()),
-                err,
-            )
-        })?;
-        sync_directory_best_effort(parent);
-        Ok(())
-    });
-
-    if result.is_err()
-        && let Err(_cleanup_err) = fs::remove_file(&tmp_path)
-    {
-        // Orphan cleanup is best-effort if `open` failed before creation.
-    }
-    result
-}
-
-// =============================================================================
-/// Maps `ELOOP` from `O_NOFOLLOW` to [`AppError::Security`] and other errors to [`AppError::Io`].
-fn map_open_nofollow_err(path: &Path, err: std::io::Error) -> AppError {
-    if err.raw_os_error() == Some(libc::ELOOP) {
-        AppError::Security(format!(
-            "Symbolic link rejected while opening '{}'",
-            path.display()
-        ))
-    } else {
-        AppError::io(format!("Failed opening '{}'", path.display()), err)
-    }
-}
-
-// =============================================================================
-/// Ensures the parent directory of `path` exists, is not a symlink, and has `DIR_MODE`.
-///
-/// # Errors
-/// Returns [`AppError`] if `parent` is a symlink or directory creation fails.
-fn resolve_parent_dir(path: &Path) -> AppResult<&Path> {
-    let parent = match path.parent() {
-        Some(dir) if !dir.as_os_str().is_empty() => dir,
-        _ => Path::new("."),
-    };
-    ensure_not_symlink(parent)?;
-    if !parent.exists() {
-        fs::create_dir_all(parent).map_err(|err| {
-            AppError::io(
-                format!("Failed creating parent directory '{}'", parent.display()),
-                err,
-            )
-        })?;
-        fs::set_permissions(parent, Permissions::from_mode(DIR_MODE)).map_err(|err| {
-            AppError::io(
-                format!("Failed setting mode on '{}'", parent.display()),
-                err,
-            )
-        })?;
-    }
-    Ok(parent)
-}
-
-// =============================================================================
-/// Generates a unique sibling temporary file path inside `parent` for atomic `rename`.
-fn build_atomic_temp_path(parent: &Path, target: &Path) -> PathBuf {
-    let base = target.file_name().and_then(|n| n.to_str()).unwrap_or(NAME);
-    let pid = std::process::id();
-    let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    parent.join(format!(".{base}.tmp.{pid}.{seq}.{nanos}"))
-}
-
-// =============================================================================
-/// Creates `tmp_path` exclusively (`O_CREAT | O_EXCL | O_NOFOLLOW`), writes, and syncs.
-///
-/// # Errors
-/// Returns [`AppError`] if opening, writing, syncing, or `chmod` on `tmp_path` fails.
-fn write_and_sync_temp_file(tmp_path: &Path, contents: &[u8], mode: u32) -> AppResult<()> {
-    let mut tmp_file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .mode(mode)
-        .open(tmp_path)
-        .map_err(|err| map_open_nofollow_err(tmp_path, err))?;
-
-    tmp_file.write_all(contents).map_err(|err| {
-        AppError::io(
-            format!("Failed writing temporary file '{}'", tmp_path.display()),
-            err,
-        )
-    })?;
-    tmp_file.sync_all().map_err(|err| {
-        AppError::io(
-            format!("Failed syncing temporary file '{}'", tmp_path.display()),
-            err,
-        )
-    })?;
-    fs::set_permissions(tmp_path, Permissions::from_mode(mode)).map_err(|err| {
-        AppError::io(
-            format!("Failed setting permissions on '{}'", tmp_path.display()),
-            err,
-        )
-    })
-}
-
-// =============================================================================
-/// Flushes parent directory metadata after atomic rename so updates survive power loss.
-fn sync_directory_best_effort(parent: &Path) {
-    if let Ok(dir_handle) = File::open(parent)
-        && let Err(_sync_err) = dir_handle.sync_all()
-    {
-        // Virtual filesystems such as `tmpfs` may return `EINVAL` on directory `fsync`.
-    }
 }

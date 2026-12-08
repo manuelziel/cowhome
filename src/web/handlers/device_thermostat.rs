@@ -6,7 +6,9 @@
 
 use serde_json::{Map, Value};
 
-use super::device_helpers::{parse_float_param, parse_offset_value, parse_optional_temp};
+use super::device_helpers::{
+    parse_float_param, parse_offset_value, parse_optional_temp, resolve_active_preset_shift,
+};
 use crate::core::domain_constants::{
     automation::{
         automation_identifiers::{
@@ -34,6 +36,8 @@ use crate::web::state::AppState;
 
 // =============================================================================
 /// Executes `set_temperature`, `set_comfort`, or `set_eco` with offset deferral/compensation.
+/// # Errors
+/// Returns [`ApiError`] on invalid parameters, AHA failure, or SQLite error.
 pub(super) async fn execute_thermostat_action(
     state: &AppState,
     ain: &str,
@@ -59,6 +63,8 @@ pub(super) async fn execute_thermostat_action(
 
 // =============================================================================
 /// Applies `set_comfort` or `set_eco`, deferring raw AHA calls when room-sensor offset is active.
+/// # Errors
+/// Returns [`ApiError`] on invalid preset temperature, SQLite error, or AHA failure.
 async fn execute_comfort_or_eco_action(
     state: &AppState,
     ain: &str,
@@ -81,6 +87,8 @@ async fn execute_comfort_or_eco_action(
 
 // =============================================================================
 /// Persists optional updated `comfort`/`eco` preset in SQLite and returns `(comfort, eco)`.
+/// # Errors
+/// Returns [`ApiError`] if SQLite fails.
 async fn persist_and_load_presets(
     state: &AppState,
     ain: &str,
@@ -108,6 +116,8 @@ async fn persist_and_load_presets(
 
 // =============================================================================
 /// Dispatches a `comfort`/`eco` valve target or defers to dynamic room-sensor `Offset Control`.
+/// # Errors
+/// Returns [`ApiError`] if the AHA HTTP command fails.
 async fn dispatch_preset_valve_target(
     state: &AppState,
     ain: &str,
@@ -132,6 +142,8 @@ async fn dispatch_preset_valve_target(
 
 // =============================================================================
 /// Dispatches `temp` directly (with static offset) or defers to dynamic room-sensor `Offset Control`.
+/// # Errors
+/// Returns [`ApiError`] if the AHA HTTP command fails.
 async fn dispatch_or_defer_setpoint(
     state: &AppState,
     ain: &str,
@@ -154,6 +166,8 @@ async fn dispatch_or_defer_setpoint(
 
 // =============================================================================
 /// Executes `set_presets` on a thermostat AIN or `"group-<id>"` scope.
+/// # Errors
+/// Returns [`ApiError`] on missing/invalid preset temperatures or SQLite error.
 pub(super) async fn execute_preset_action(
     state: &AppState,
     target_id: &str,
@@ -199,6 +213,8 @@ pub(super) async fn execute_preset_action(
 
 // =============================================================================
 /// Executes `set_offset` on a standalone unlinked thermostat with `409 Conflict` checks.
+/// # Errors
+/// Returns [`ApiError`] (`400` / `409` / `503`) on invalid offset, authority conflict, or DB error.
 pub(super) async fn execute_offset_action(
     state: &AppState,
     ain: &str,
@@ -246,14 +262,10 @@ pub(super) async fn notify_and_evaluate_manual_action(
 
 // =============================================================================
 /// Enforces Single-Authority calibration rules (`HTTP 409 Conflict` when locked/linked/Fritz-offset).
+/// # Errors
+/// Returns [`ApiError`] (`400` / `409`) when `ain` is non-thermostat or externally managed.
 fn validate_offset_authority(ain: &str, device: Option<&DeviceState>) -> ApiResult<()> {
-    let Some(dev) = device else {
-        return Err(AppError::Validation(format!(
-            "Device '{ain}' is not a thermostat and does not support 'set_offset'"
-        ))
-        .into());
-    };
-    let Some(t) = dev.as_thermostat() else {
+    let Some((dev, t)) = device.and_then(|d| d.as_thermostat().map(|t| (d, t))) else {
         return Err(AppError::Validation(format!(
             "Device '{ain}' is not a thermostat and does not support 'set_offset'"
         ))
@@ -292,10 +304,7 @@ fn validate_offset_authority(ain: &str, device: Option<&DeviceState>) -> ApiResu
 /// Returns effective static offset (`°C`) for an unlinked standalone thermostat.
 #[must_use]
 fn active_static_offset(dev: Option<&DeviceState>) -> f64 {
-    let Some(d) = dev else {
-        return 0.0;
-    };
-    let Some(t) = d.as_thermostat() else {
+    let Some((d, t)) = dev.and_then(|d| d.as_thermostat().map(|t| (d, t))) else {
         return 0.0;
     };
     if d.automation_locked
@@ -414,20 +423,22 @@ async fn resolve_preset_member_ains(state: &AppState, target_id: &str) -> Vec<St
         .db
         .run_blocking(move |db| {
             let (st, sid) = db.resolve_preset_scope(&tid)?;
-            if st == SCOPE_GROUP {
-                let grp = db.get_software_group(&sid)?;
-                let members = grp
-                    .and_then(|g| g.get("members").and_then(Value::as_array).cloned())
-                    .map(|arr| {
-                        arr.into_iter()
-                            .filter_map(|v| v.as_str().map(str::to_owned))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                Ok(members)
-            } else {
-                Ok(vec![tid])
+            if st != SCOPE_GROUP {
+                return Ok(vec![tid]);
             }
+            let Some(grp) = db.get_software_group(&sid)? else {
+                return Ok(Vec::new());
+            };
+            Ok(grp
+                .get("members")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default())
         })
         .await
         .unwrap_or_else(|_| vec![target_id.to_owned()])
@@ -469,27 +480,4 @@ async fn apply_preset_to_member(
         ));
     }
     sync_twin_thermostat_target(state, ain, new_t);
-}
-
-// =============================================================================
-/// Returns `Some(new_preset)` if `cur_t` matched `old_comfort` or `old_eco` before editing.
-#[must_use]
-fn resolve_active_preset_shift(
-    cur_t: f64,
-    comfort: f64,
-    eco: f64,
-    old_comfort: Option<f64>,
-    old_eco: Option<f64>,
-) -> Option<f64> {
-    if old_comfort.is_some_and(|oc| {
-        (cur_t - oc).abs() < RULE_TEMP_EPSILON && (comfort - oc).abs() >= RULE_TEMP_EPSILON
-    }) {
-        Some(comfort)
-    } else if old_eco.is_some_and(|oe| {
-        (cur_t - oe).abs() < RULE_TEMP_EPSILON && (eco - oe).abs() >= RULE_TEMP_EPSILON
-    }) {
-        Some(eco)
-    } else {
-        None
-    }
 }

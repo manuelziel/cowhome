@@ -5,6 +5,7 @@
 //! REST API (when running) or directly in SQLite (preserving saved schedules & groups).
 
 use std::collections::HashSet;
+use std::path::Path;
 use std::time::Duration;
 
 use rusqlite::OptionalExtension;
@@ -12,11 +13,12 @@ use serde_json::{Map, Value, json};
 
 use crate::cli::input::prompt_confirm;
 use crate::cli::output::ConsolePrinter;
-use crate::core::config::AppConfig;
+use crate::core::config::{AppConfig, resolve_database_path};
 use crate::core::constants::{
+    app_meta::NAME,
     cli_style::ANSI_CYAN,
     route_paths::{AUTOMATION, HEADER_AUTHORIZATION},
-    service_defaults::{DEFAULT_SERVER_HOST, LOCAL_API_TIMEOUT_SECS},
+    service_defaults::LOCAL_API_TIMEOUT_SECS,
 };
 use crate::core::domain_constants::{
     automation::automation_identifiers::{ALL_FEATURES, SCOPE_DEVICE, SCOPE_GLOBAL, SCOPE_GROUP},
@@ -24,8 +26,9 @@ use crate::core::domain_constants::{
 };
 use crate::core::error::{AppError, AppResult};
 use crate::core::logger::Logger;
+use crate::core::security::{PathPresence, probe_path_presence};
 use crate::core::time_util::normalize_ain;
-use crate::core::validation::is_api_key_secure;
+use crate::core::validation::{format_local_loopback_authority, is_api_key_secure};
 use crate::db::Database;
 
 /// Tuple `(scope_type, scope_id, display_label, active_feature_names)`.
@@ -38,17 +41,16 @@ type ActiveScopeEntry = (String, String, String, Vec<String>);
 /// Returns [`AppError`] on SQLite failure or unrecoverable terminal I/O error.
 pub fn run_emergency_disable_automations(
     config: &AppConfig,
+    config_path: &Path,
     logger: &Logger,
     printer: ConsolePrinter,
 ) -> AppResult<()> {
     printer.print_subsection("Emergency: Disable All Automations");
-    let db_path = config.resolved_database_path();
-    if !db_path.exists() {
-        printer.print_info("Database not initialized — all Smart Heating automations are OFF.");
+    let db_path = resolve_database_path(Some(config_path));
+    if !check_break_glass_db_ready(db_path, printer)? {
         return Ok(());
     }
-
-    let db = Database::open(&db_path, &config.weather.timezone, logger.clone())?;
+    let db = Database::open(db_path, &config.weather.timezone, logger.clone())?;
     let active_scopes = collect_active_scopes(&db)?;
     if active_scopes.is_empty() {
         db.close();
@@ -56,11 +58,45 @@ pub fn run_emergency_disable_automations(
         eprintln!("  (Configure room schedules and rules in the LibraHome app.)");
         return Ok(());
     }
-
     let total_rules = render_active_scope_summary(&active_scopes, printer);
-    let confirmed = match prompt_confirm("Disable all active automations now?", false) {
-        Ok(ans) => ans,
-        Err(AppError::Cancelled) => false,
+    if !confirm_break_glass(&db, logger.colors_enabled(), printer)? {
+        return Ok(());
+    }
+    let res = disable_all_scopes(config, &db, &active_scopes);
+    db.close();
+    res?;
+    log_and_report_break_glass(total_rules, active_scopes.len(), logger, printer);
+    Ok(())
+}
+
+// =============================================================================
+/// Verifies SQLite database presence and `0750` permissions before break-glass queries.
+///
+/// # Errors
+/// Returns [`AppError::Auth`] if `db_path` is `0750` permission-denied.
+fn check_break_glass_db_ready(db_path: &Path, printer: ConsolePrinter) -> AppResult<bool> {
+    match probe_path_presence(db_path) {
+        PathPresence::Missing => {
+            printer.print_info("Database not initialized — all Smart Heating automations are OFF.");
+            Ok(false)
+        }
+        PathPresence::Restricted => Err(AppError::Auth(format!(
+            "Permission denied accessing '{}' (run 'sudo {NAME} config' -> Automations)",
+            db_path.display()
+        ))),
+        PathPresence::Present => Ok(true),
+    }
+}
+
+// =============================================================================
+/// Prompts `[y/N]` for emergency automation shutdown, closing `db` on cancel or error.
+///
+/// # Errors
+/// Returns [`AppError::Cancelled`] on `Ctrl+C` or [`AppError`] on terminal failure.
+fn confirm_break_glass(db: &Database, colors: bool, printer: ConsolePrinter) -> AppResult<bool> {
+    let confirmed = match prompt_confirm("Disable all active automations now?", false, colors) {
+        Ok(Some(true)) => true,
+        Ok(Some(false) | None) => false,
         Err(err) => {
             db.close();
             return Err(err);
@@ -69,14 +105,8 @@ pub fn run_emergency_disable_automations(
     if !confirmed {
         db.close();
         printer.print_info("Operation cancelled. No changes were made.");
-        return Ok(());
     }
-
-    let res = disable_all_scopes(config, &db, &active_scopes);
-    db.close();
-    res?;
-    log_and_report_break_glass(total_rules, active_scopes.len(), logger, printer);
-    Ok(())
+    Ok(confirmed)
 }
 
 // =============================================================================
@@ -283,14 +313,11 @@ async fn try_disable_via_local_api(
     scope_id: &str,
     batch: &Map<String, Value>,
 ) -> bool {
-    if !is_api_key_secure(&config.api.api_key) || config.server.port == 0 {
+    if !is_api_key_secure(config.api.api_key_str()) || config.server.port == 0 {
         return false;
     }
-    let host = match config.server.host.as_str() {
-        "0.0.0.0" | "::" => DEFAULT_SERVER_HOST,
-        other => other,
-    };
-    let url = format!("http://{host}:{}{AUTOMATION}", config.server.port);
+    let authority = format_local_loopback_authority(&config.server.host, config.server.port);
+    let url = format!("http://{authority}{AUTOMATION}");
     let Ok(client) = reqwest::Client::builder()
         .timeout(Duration::from_secs(LOCAL_API_TIMEOUT_SECS))
         .build()
@@ -305,7 +332,7 @@ async fn try_disable_via_local_api(
         .put(&url)
         .header(
             HEADER_AUTHORIZATION,
-            format!("Bearer {}", config.api.api_key),
+            format!("Bearer {}", config.api.api_key_str()),
         )
         .json(&Value::Object(body))
         .send()

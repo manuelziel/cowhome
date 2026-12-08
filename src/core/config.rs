@@ -1,26 +1,31 @@
 //! Typed TOML configuration models, path resolution, and resilient runtime loading.
 //!
-//! Resolves `/etc/cowhome/config.toml` (installed) vs `./config.toml` (local dev mode)
-//! and merges missing optional keys safely against compile-time defaults.
-//! Strict validation and atomic saving live in [`crate::core::config_io`].
+//! Resolves `/etc/cowhome/config.toml` (installed) vs `./config.toml` (local dev mode),
+//! protects secrets in RAM via [`SecretString`], and applies `Defaults < Config < ENV`.
 
-use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Serialize};
+use secrecy::{ExposeSecret, SecretString};
+use serde::{Deserialize, Serialize, Serializer};
 
-pub use crate::core::config_io::{format_config_toml, save_config};
-pub use crate::core::config_schema::{parse_strict_config_toml, validate_config_file};
+pub(crate) use crate::core::config_io::validate_explicit_config_arg;
+pub use crate::core::config_io::{
+    apply_env_overrides, format_config_toml, load_config_file, load_config_for_editor,
+    load_runtime_config, load_runtime_config_lenient, save_config, save_config_checked,
+};
+pub use crate::core::config_schema::{
+    parse_strict_config_toml, parse_strict_json_value, validate_config_file,
+};
 use crate::core::constants::fhs_paths::{
-    BINARY_PATH, CONFIG_DIR, CONFIG_FILE, LOCAL_CONFIG_FILE, STATE_DIR,
+    BINARY_PATH, CONFIG_DIR, CONFIG_FILE, DB_FILE, LOCAL_CONFIG_FILE, LOCAL_DB_FILE, STATE_DIR,
 };
 use crate::core::constants::service_defaults::{
-    DEFAULT_CONSOLE_COLORS, DEFAULT_DAEMON_ENABLED, DEFAULT_DB_FILENAME, DEFAULT_FRITZBOX_HOST,
+    DEFAULT_CONSOLE_COLORS, DEFAULT_DAEMON_ENABLED, DEFAULT_FRITZBOX_HOST,
     DEFAULT_FRITZBOX_POLL_SECS, DEFAULT_LOG_LEVEL, DEFAULT_MAX_LOGIN_ATTEMPTS,
     DEFAULT_MAX_REQUESTS_PER_MIN, DEFAULT_PLACEHOLDER_API_KEY, DEFAULT_RATE_LIMIT_ENABLED,
     DEFAULT_RATE_LIMIT_WINDOW_SECS, DEFAULT_SERVER_BASE_URL, DEFAULT_SERVER_HOST,
     DEFAULT_SERVER_PORT, DEFAULT_TRUSTED_PROXIES, GROUP_CONFIG_MODE, MIN_API_KEY_LEN,
-    PRIVATE_FILE_MODE,
+    PRIVATE_FILE_MODE, SERVICE_USER,
 };
 use crate::core::domain_constants::automation::{
     automation_defaults::{ENGINE_INTERVAL_SECS, VACATION_MODE_DEFAULT},
@@ -30,10 +35,10 @@ use crate::core::domain_constants::automation::{
 };
 use crate::core::error::{AppError, AppResult};
 use crate::core::logger::LogLevel;
-use crate::core::security::{PathPresence, probe_path_presence, read_file_nofollow};
+use crate::core::security::{PathPresence, expand_tilde, probe_path_presence};
 use crate::core::validation::{
-    is_api_key_secure, parse_ip_or_cidr, validate_coordinates, validate_host_or_ip,
-    validate_http_endpoint, validate_safe_path, validate_timezone,
+    constant_time_eq, is_api_key_secure, parse_ip_or_cidr, validate_coordinates,
+    validate_host_or_ip, validate_http_endpoint, validate_timezone,
 };
 
 // =============================================================================
@@ -53,8 +58,6 @@ pub struct AppConfig {
     pub fritzbox: FritzboxConfig,
     /// Foreground daemon enablement (`[daemon]`).
     pub daemon: DaemonConfig,
-    /// Persistent SQLite path settings (`[database]`).
-    pub database: DatabaseConfig,
     /// Open-Meteo location, IANA timezone, and forecast horizon (`[weather]`).
     pub weather: WeatherConfig,
     /// `RulesEngine` evaluation interval and vacation override (`[automation]`).
@@ -67,25 +70,25 @@ impl AppConfig {
     /// # Errors
     /// Returns [`AppError::Validation`] if any field violates security or domain bounds.
     pub fn validate(&self) -> AppResult<()> {
-        self.validate_network_and_security()?;
-        self.validate_hardware_and_weather()
+        self.validate_runtime_bounds()?;
+        if !is_api_key_secure(self.api.api_key_str()) {
+            return Err(AppError::Validation(format!(
+                "api.api_key must be >= {MIN_API_KEY_LEN} printable ASCII chars (no placeholders)"
+            )));
+        }
+        Ok(())
     }
 
-    /// Validates `[server]`, `[api]`, and `[rate_limit]` bounds.
+    /// Validates all runtime bounds except placeholder `api_key` (allows fail-closed daemon boot).
     ///
     /// # Errors
-    /// Returns [`AppError::Validation`] on invalid bind host, port `0`, weak key, or bad CIDR.
-    fn validate_network_and_security(&self) -> AppResult<()> {
+    /// Returns [`AppError::Validation`] on invalid host, port `0`, bad CIDR, or out-of-range intervals.
+    pub fn validate_runtime_bounds(&self) -> AppResult<()> {
         validate_host_or_ip(&self.server.host)?;
         if self.server.port == 0 {
             return Err(AppError::Validation("server.port must be >= 1".into()));
         }
         validate_http_endpoint(&self.server.base_url)?;
-        if !is_api_key_secure(&self.api.api_key) {
-            return Err(AppError::Validation(format!(
-                "api.api_key must be >= {MIN_API_KEY_LEN} printable ASCII chars (no placeholders)"
-            )));
-        }
         for entry in &self.api.trusted_proxies {
             parse_ip_or_cidr(entry)?;
         }
@@ -97,13 +100,13 @@ impl AppConfig {
                 "rate_limit window and attempt thresholds must be >= 1".into(),
             ));
         }
-        Ok(())
+        self.validate_hardware_and_weather()
     }
 
-    /// Validates `[fritzbox]`, `[database]`, `[weather]`, and `[automation]` bounds.
+    /// Validates `[fritzbox]`, `[weather]`, and `[automation]` bounds.
     ///
     /// # Errors
-    /// Returns [`AppError::Validation`] on invalid FritzBox host, coordinates, timezone, or path.
+    /// Returns [`AppError::Validation`] on invalid FritzBox host, coordinates, or timezone.
     fn validate_hardware_and_weather(&self) -> AppResult<()> {
         validate_host_or_ip(&self.fritzbox.host)?;
         if self.fritzbox.poll_interval == 0 {
@@ -111,7 +114,6 @@ impl AppConfig {
                 "fritzbox.poll_interval must be >= 1s".into(),
             ));
         }
-        validate_safe_path(&self.database.db_path, "database.db_path")?;
         validate_coordinates(self.weather.latitude, self.weather.longitude)?;
         validate_timezone(&self.weather.timezone)?;
         if self.weather.update_interval == 0
@@ -129,29 +131,30 @@ impl AppConfig {
         Ok(())
     }
 
-    /// Resolves `database.db_path` against `STATE_DIR` (or `.` in local uninstalled mode).
-    #[must_use]
-    pub fn resolved_database_path(&self) -> PathBuf {
-        let candidate = Path::new(&self.database.db_path);
-        if candidate.is_absolute() {
-            return candidate.to_path_buf();
-        }
-        if is_installed_context() {
-            Path::new(STATE_DIR).join(candidate)
-        } else {
-            PathBuf::from(candidate)
-        }
-    }
-
-    /// Returns `0640` (`root:cowhome` inside `0750` `/etc/cowhome`) or `0600` for local files.
+    /// Selects `0640` (`GROUP_CONFIG_MODE`) when no secrets are set or when running under `/etc/`
+    /// with a non-root `SERVICE_USER`, and `0600` (`PRIVATE_FILE_MODE`) otherwise.
     #[must_use]
     pub fn target_file_mode(&self, target_path: &Path) -> u32 {
-        if target_path.starts_with("/etc/") || target_path.starts_with(CONFIG_DIR) {
+        let secrets_empty = self.api.api_key_str().trim().is_empty()
+            && self.fritzbox.password_str().trim().is_empty();
+        if secrets_empty || (is_system_etc_path(target_path) && SERVICE_USER != "root") {
             GROUP_CONFIG_MODE
         } else {
             PRIVATE_FILE_MODE
         }
     }
+}
+
+// =============================================================================
+/// Serializes a [`SecretString`] for `0600` config backups (sanitized separately in diagnostics).
+///
+/// # Errors
+/// Propagates any underlying `S::Error` emitted by the target serializer.
+fn serialize_secret_string<S: Serializer>(
+    secret: &SecretString,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(secret.expose_secret())
 }
 
 // =============================================================================
@@ -200,21 +203,42 @@ impl Default for ServerConfig {
 }
 
 // =============================================================================
-/// Inbound REST API security settings (`[api]`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Inbound REST API security settings (`[api]`) with zeroize-backed [`SecretString`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ApiConfig {
-    /// Bearer / `X-API-Key` authentication secret (`>= 16` printable ASCII chars).
-    pub api_key: String,
+    /// Bearer / `X-API-Key` authentication secret (`Debug`-redacted & zeroized on drop).
+    #[serde(serialize_with = "serialize_secret_string")]
+    pub api_key: SecretString,
     /// Reverse proxy IPs or CIDRs allowed to set `X-Forwarded-For` / `X-Real-IP`.
     pub trusted_proxies: Vec<String>,
 }
+
+impl ApiConfig {
+    /// Exposes the raw API key slice exclusively for authorized header/save/mask callers.
+    #[must_use]
+    pub fn api_key_str(&self) -> &str {
+        self.api_key.expose_secret()
+    }
+}
+
+impl PartialEq for ApiConfig {
+    /// Compares `[api]` fields using constant-time equality (`NIST SP 800-63B`) on `api_key`.
+    fn eq(&self, other: &Self) -> bool {
+        constant_time_eq(
+            self.api_key.expose_secret().as_bytes(),
+            other.api_key.expose_secret().as_bytes(),
+        ) && self.trusted_proxies == other.trusted_proxies
+    }
+}
+
+impl Eq for ApiConfig {}
 
 impl Default for ApiConfig {
     /// Returns fail-closed placeholder API key and loopback trusted proxies.
     fn default() -> Self {
         Self {
-            api_key: DEFAULT_PLACEHOLDER_API_KEY.to_owned(),
+            api_key: SecretString::from(DEFAULT_PLACEHOLDER_API_KEY.to_owned()),
             trusted_proxies: DEFAULT_TRUSTED_PROXIES
                 .iter()
                 .map(|s| (*s).to_owned())
@@ -251,27 +275,51 @@ impl Default for RateLimitConfig {
 }
 
 // =============================================================================
-/// FritzBox AHA & TR-064 gateway connection settings (`[fritzbox]`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// FritzBox AHA & TR-064 gateway connection settings (`[fritzbox]`) with [`SecretString`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct FritzboxConfig {
     /// Hostname or IP address of the FritzBox (`fritz.box` or `192.168.178.1`).
     pub host: String,
     /// FritzBox Smart Home / TR-064 username.
     pub username: String,
-    /// FritzBox Smart Home / TR-064 password.
-    pub password: String,
+    /// FritzBox Smart Home / TR-064 password (`Debug`-redacted & zeroized on drop).
+    #[serde(serialize_with = "serialize_secret_string")]
+    pub password: SecretString,
     /// Background polling interval in seconds.
     pub poll_interval: u64,
 }
 
+impl FritzboxConfig {
+    /// Exposes the raw FritzBox password slice exclusively for gateway/save/mask callers.
+    #[must_use]
+    pub fn password_str(&self) -> &str {
+        self.password.expose_secret()
+    }
+}
+
+impl PartialEq for FritzboxConfig {
+    /// Compares `[fritzbox]` fields using constant-time equality (`NIST SP 800-63B`) on `password`.
+    fn eq(&self, other: &Self) -> bool {
+        self.host == other.host
+            && self.username == other.username
+            && constant_time_eq(
+                self.password.expose_secret().as_bytes(),
+                other.password.expose_secret().as_bytes(),
+            )
+            && self.poll_interval == other.poll_interval
+    }
+}
+
+impl Eq for FritzboxConfig {}
+
 impl Default for FritzboxConfig {
-    /// Returns default FritzBox endpoint (`fritz.box`, `30 s` poll interval).
+    /// Returns default FritzBox endpoint (`fritz.box`, `60 s` poll interval).
     fn default() -> Self {
         Self {
             host: DEFAULT_FRITZBOX_HOST.to_owned(),
             username: String::new(),
-            password: String::new(),
+            password: SecretString::default(),
             poll_interval: DEFAULT_FRITZBOX_POLL_SECS,
         }
     }
@@ -291,24 +339,6 @@ impl Default for DaemonConfig {
     fn default() -> Self {
         Self {
             enabled: DEFAULT_DAEMON_ENABLED,
-        }
-    }
-}
-
-// =============================================================================
-/// Persistent SQLite storage configuration (`[database]`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct DatabaseConfig {
-    /// Relative SQLite filename inside `STATE_DIR` or explicit absolute path.
-    pub db_path: String,
-}
-
-impl Default for DatabaseConfig {
-    /// Returns default SQLite database filename (`cowhome.db`).
-    fn default() -> Self {
-        Self {
-            db_path: DEFAULT_DB_FILENAME.to_owned(),
         }
     }
 }
@@ -365,25 +395,82 @@ impl Default for AutomationConfig {
 }
 
 // =============================================================================
+/// Reads `CONFIG_FILE` from the environment, treating empty or whitespace-only values as unset.
+pub(crate) fn non_blank_config_env() -> Option<std::ffi::OsString> {
+    std::env::var_os("CONFIG_FILE").filter(|v| !v.to_string_lossy().trim().is_empty())
+}
+
+// =============================================================================
 /// Resolves the active configuration path (`--file`, `CONFIG_FILE` env, `/etc`, or local).
 #[must_use]
 pub fn resolve_config_path(explicit_file: Option<&Path>) -> PathBuf {
     if let Some(custom) = explicit_file {
-        return custom.to_path_buf();
+        return expand_if_tilde(custom);
     }
-    if let Some(env_cfg) = std::env::var_os("CONFIG_FILE").filter(|v| !v.is_empty()) {
-        return PathBuf::from(env_cfg);
+    if let Some(env_cfg) = non_blank_config_env() {
+        return expand_if_tilde(Path::new(&env_cfg));
     }
     let sys_cfg = Path::new(CONFIG_FILE);
     let local_cfg = Path::new(LOCAL_CONFIG_FILE);
     let sys_presence = probe_path_presence(sys_cfg);
     if is_installed_context()
-        || sys_presence == PathPresence::Accessible
-        || (sys_presence == PathPresence::PermissionDenied && !local_cfg.exists())
+        || sys_presence == PathPresence::Present
+        || (sys_presence == PathPresence::Restricted && !local_cfg.exists())
     {
         return sys_cfg.to_path_buf();
     }
     local_cfg.to_path_buf()
+}
+
+// =============================================================================
+/// Expands leading `~` / `~user` prefixes when resolvable against `passwd`.
+fn expand_if_tilde(path: &Path) -> PathBuf {
+    match path.to_str() {
+        Some(s) if s.starts_with('~') => expand_tilde(s).unwrap_or_else(|_| path.to_path_buf()),
+        _ => path.to_path_buf(),
+    }
+}
+
+// =============================================================================
+/// Resolves the fixed FHS 3.0 SQLite path (`/var/lib/cowhome/cowhome.db`, or `cowhome.db` locally).
+#[must_use]
+pub fn resolve_database_path(active_config_path: Option<&Path>) -> &'static Path {
+    if let Some(cfg_path) = active_config_path {
+        if is_system_etc_path(cfg_path) {
+            return Path::new(DB_FILE);
+        }
+        if !is_installed_context() {
+            return Path::new(LOCAL_DB_FILE);
+        }
+    }
+    if is_installed_context()
+        || (probe_path_presence(Path::new(CONFIG_FILE)) != PathPresence::Missing
+            && probe_path_presence(Path::new(STATE_DIR)) != PathPresence::Missing)
+    {
+        Path::new(DB_FILE)
+    } else {
+        Path::new(LOCAL_DB_FILE)
+    }
+}
+
+// =============================================================================
+/// Returns `true` when `path` targets `/etc/` (including relative paths resolved via `cwd`).
+#[must_use]
+pub(crate) fn is_system_etc_path(path: &Path) -> bool {
+    if path == Path::new("/etc") || path.starts_with("/etc/") || path.starts_with(CONFIG_DIR) {
+        return true;
+    }
+    for ancestor in path.ancestors().skip(1) {
+        let probe = if ancestor.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            ancestor
+        };
+        if let Ok(abs) = probe.canonicalize() {
+            return abs == Path::new("/etc") || abs.starts_with("/etc/");
+        }
+    }
+    false
 }
 
 // =============================================================================
@@ -392,66 +479,4 @@ fn is_installed_context() -> bool {
     std::env::current_exe()
         .map(|exe| exe == Path::new(BINARY_PATH))
         .unwrap_or(false)
-}
-
-// =============================================================================
-/// Loads runtime configuration with forward-compatible defaults for missing optional keys.
-///
-/// # Errors
-/// Returns [`AppError::Auth`] if `0750`/`0640` permissions block reading an installed config,
-/// or [`AppError`] if an explicit `--file` is missing, a symlink, or invalid TOML.
-pub fn load_runtime_config(explicit_file: Option<&Path>) -> AppResult<(AppConfig, PathBuf)> {
-    let path = resolve_config_path(explicit_file);
-    match probe_path_presence(&path) {
-        PathPresence::Missing => {
-            if explicit_file.is_some() {
-                return Err(AppError::Config(format!(
-                    "Configuration file '{}' does not exist",
-                    path.display()
-                )));
-            }
-            return Ok((AppConfig::default(), path));
-        }
-        PathPresence::PermissionDenied => {
-            return Err(AppError::Auth(format!(
-                "Permission denied reading '{}' (run with 'sudo')",
-                path.display()
-            )));
-        }
-        PathPresence::Accessible => {}
-    }
-    let raw_text = read_file_nofollow(&path).map_err(|err| match err {
-        AppError::Io { ref source, .. } if source.kind() == ErrorKind::PermissionDenied => {
-            AppError::Auth(format!(
-                "Permission denied reading '{}' (run with 'sudo')",
-                path.display()
-            ))
-        }
-        other => other,
-    })?;
-    let cfg: AppConfig = toml::from_str(&raw_text).map_err(|err| {
-        AppError::Config(format!(
-            "Invalid TOML syntax in '{}': {err}",
-            path.display()
-        ))
-    })?;
-    Ok((cfg, path))
-}
-
-// =============================================================================
-/// Loads runtime config for read-only discovery (`status` / `Runtime` TUI), returning
-/// `(config, path, permission_locked)` instead of failing when `/etc/cowhome` is `0750`.
-///
-/// # Errors
-/// Returns [`AppError`] if an explicit `--file` fails or TOML syntax is malformed.
-pub fn load_runtime_config_lenient(
-    explicit_file: Option<&Path>,
-) -> AppResult<(AppConfig, PathBuf, bool)> {
-    match load_runtime_config(explicit_file) {
-        Ok((cfg, path)) => Ok((cfg, path, false)),
-        Err(AppError::Auth(_)) if explicit_file.is_none() => {
-            Ok((AppConfig::default(), resolve_config_path(None), true))
-        }
-        Err(err) => Err(err),
-    }
 }

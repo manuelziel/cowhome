@@ -43,16 +43,42 @@ pub async fn get_system_status(State(state): State<Arc<AppState>>) -> ApiResult<
         .and_then(|i| serde_json::to_value(i).ok())
         .unwrap_or_else(|| json!({}));
     let has_info = router_info.as_object().is_some_and(|m| !m.is_empty());
+    let (conn, wan_ip) = resolve_wan_connection_status(&state, has_info).await;
+    let wlan_main = match state.tr064.get_wlan_status().await {
+        Ok(w) => serde_json::to_value(w).unwrap_or_else(|_| json!({ "enabled": false })),
+        Err(err) => {
+            state
+                .logger
+                .debug(&format!("TR-064 main WLAN status unavailable: {err}"));
+            json!({ "enabled": false })
+        }
+    };
+    let wlan_guest = serde_json::to_value(state.tr064.get_guest_wlan_status().await)
+        .unwrap_or_else(|_| json!({ "enabled": false }));
 
+    Ok(api_success(
+        json!({
+            "router_info": router_info,
+            "wan_ip": wan_ip,
+            "connection_status": conn,
+            "wlan_main": wlan_main,
+            "wlan_guest": wlan_guest,
+        }),
+        "Router status retrieved",
+    ))
+}
+
+// =============================================================================
+/// Resolves TR-064 WAN `connection_status` JSON and external IP with `DeviceInfo` fallback.
+async fn resolve_wan_connection_status(
+    state: &AppState,
+    has_info: bool,
+) -> (Value, Option<String>) {
     let mut conn = match state.tr064.get_system_status().await {
         Ok(st) => serde_json::to_value(st).unwrap_or_else(|_| json!({})),
         Err(_) => json!({
-            "is_connected": has_info,
-            "is_linked": has_info,
-            "uptime": 0,
-            "external_ip": Value::Null,
-            "bytes_sent": 0,
-            "bytes_received": 0,
+            "is_connected": has_info, "is_linked": has_info, "uptime": 0,
+            "external_ip": Value::Null, "bytes_sent": 0, "bytes_received": 0,
         }),
     };
     if has_info
@@ -77,27 +103,7 @@ pub async fn get_system_status(State(state): State<Arc<AppState>>) -> ApiResult<
     {
         obj.insert(String::from("external_ip"), json!(ip));
     }
-
-    let wlan_main = state
-        .tr064
-        .get_wlan_status()
-        .await
-        .ok()
-        .and_then(|w| serde_json::to_value(w).ok())
-        .unwrap_or_else(|| json!({ "enabled": false }));
-    let wlan_guest = serde_json::to_value(state.tr064.get_guest_wlan_status().await)
-        .unwrap_or_else(|_| json!({ "enabled": false }));
-
-    Ok(api_success(
-        json!({
-            "router_info": router_info,
-            "wan_ip": wan_ip,
-            "connection_status": conn,
-            "wlan_main": wlan_main,
-            "wlan_guest": wlan_guest,
-        }),
-        "Router status retrieved",
-    ))
+    (conn, wan_ip)
 }
 
 // =============================================================================
@@ -307,6 +313,9 @@ pub async fn get_system_diagnostics(
 
 // =============================================================================
 /// Extracts optional `(price_val, base_fee_val)` from `PUT /api/v1/system/energy`.
+///
+/// # Errors
+/// Returns [`ApiError`] (`400 Bad Request`) if neither price nor base fee is provided.
 fn extract_energy_values(
     payload: &Map<String, Value>,
 ) -> ApiResult<(Option<Value>, Option<Value>)> {

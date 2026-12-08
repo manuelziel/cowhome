@@ -7,16 +7,19 @@
 use std::path::{Path, PathBuf};
 
 use chrono::Local;
+use clap::ValueEnum;
 use serde_json::Value;
 
 use crate::cli::backup_db::{build_db_backup_value, import_db_backup_value, is_db_backup_payload};
-use crate::cli::input::{prompt_confirm, prompt_line};
+use crate::cli::config_prompts::EditorFeedback;
+use crate::cli::input::{prompt_confirm, prompt_select, prompt_validated_text};
 use crate::cli::output::ConsolePrinter;
 use crate::cli::yaml_codec::{emit_yaml_document, parse_yaml_document};
 use crate::core::config::{
-    AppConfig, format_config_toml, load_runtime_config, parse_strict_config_toml,
-    resolve_config_path, save_config,
+    AppConfig, format_config_toml, load_config_file, load_runtime_config, parse_strict_config_toml,
+    resolve_config_path, save_config_checked, validate_explicit_config_arg,
 };
+use crate::core::config_schema::parse_strict_json_value;
 use crate::core::constants::{
     app_meta::SOFTWARE_NAME,
     cli_style::{ANSI_CYAN, ANSI_DIM},
@@ -25,9 +28,10 @@ use crate::core::constants::{
 use crate::core::error::{AppError, AppResult};
 use crate::core::logger::Logger;
 use crate::core::security::{
-    apply_caller_ownership_if_sudo, atomic_write_file, ensure_not_symlink, expand_tilde,
-    read_file_nofollow,
+    PathPresence, apply_caller_ownership_if_sudo, atomic_write_file, ensure_local_parent_dirs,
+    expand_tilde, probe_path_presence, read_file_nofollow, stat_regular_nofollow,
 };
+use crate::core::validation::validate_cli_path;
 
 /// Top-level keys identifying an `AppConfig` (`config.toml`) document in JSON or YAML.
 const APP_CONFIG_KEYS: &[&str] = &[
@@ -37,19 +41,26 @@ const APP_CONFIG_KEYS: &[&str] = &[
     "rate_limit",
     "fritzbox",
     "daemon",
-    "database",
     "weather",
     "automation",
 ];
 
+/// Interactive format options when file extension does not imply a format.
+const FORMAT_ITEMS: &[(ConfigFormat, &str)] = &[
+    (ConfigFormat::Yaml, "YAML"),
+    (ConfigFormat::Json, "JSON"),
+    (ConfigFormat::Toml, "TOML"),
+];
+
 // =============================================================================
 /// Serialization format supported by `export` and `import`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
 pub enum ConfigFormat {
     /// Pretty-printed `JSON` (`RFC 8259`).
     #[default]
     Json,
     /// Two-space indented `YAML 1.2` block mapping.
+    #[value(alias = "yml")]
     Yaml,
     /// `TOML v1.0` configuration document (`config.toml`).
     Toml,
@@ -123,14 +134,15 @@ pub fn run_export(
     logger: &Logger,
     printer: ConsolePrinter,
 ) -> AppResult<()> {
-    let (cfg, _) = load_runtime_config(req.explicit_cfg)?;
-    let encoded = render_export_payload(&cfg, req.format, logger)?;
+    let (cfg, cfg_path) = load_config_file(req.explicit_cfg)?;
+    let encoded = render_export_payload(&cfg, Some(&cfg_path), req.format, logger)?;
 
     let Some(raw_dest) = req.output_file else {
         printer.stdout_line(encoded.trim_end());
         return Ok(());
     };
 
+    validate_cli_path(raw_dest, "Export output path")?;
     let dest = resolve_user_path(raw_dest)?;
     write_private_export_file(&dest, &encoded, req.overwrite)?;
     logger.info(&format!("Exported configuration to '{}'", dest.display()));
@@ -146,6 +158,9 @@ pub fn run_export(
 // =============================================================================
 /// Imports a CowHome SQLite entity backup (`JSON`/`YAML`) or `AppConfig` (`TOML`/`JSON`/`YAML`).
 ///
+/// Returns `Ok(Some(AppConfig))` when `config.toml` was updated so interactive callers
+/// can refresh their in-memory editor state, or `Ok(None)` for SQLite entity backups.
+///
 /// # Errors
 /// Returns [`AppError`] on missing/invalid input, overwrite refusal, or persistence failure.
 pub fn run_import(
@@ -155,143 +170,204 @@ pub fn run_import(
     quiet: bool,
     logger: &Logger,
     printer: ConsolePrinter,
-) -> AppResult<()> {
-    let resolved_src = resolve_user_path(source_file)?;
-    let raw = read_file_nofollow(&resolved_src)?;
-    let fmt = ConfigFormat::detect(&resolved_src, &raw);
+) -> AppResult<Option<AppConfig>> {
+    validate_cli_path(source_file, "Import source path")?;
+    validate_explicit_config_arg(target_cfg)?;
+    let (src, raw) = read_import_source(source_file)?;
+    let fmt = ConfigFormat::detect(&src, &raw);
     if fmt == ConfigFormat::Toml {
-        return import_toml_config(&raw, &resolved_src, overwrite, target_cfg, quiet, printer);
+        let cfg = parse_strict_config_toml(&raw, &src.display().to_string())?;
+        persist_imported_app_config(&cfg, overwrite, target_cfg, quiet, printer)?;
+        return Ok(Some(cfg));
     }
-
-    let doc = parse_structured_doc(&raw, fmt, &resolved_src)?;
+    let doc = parse_structured_doc(&raw, fmt, &src)?;
     if is_db_backup_payload(&doc) {
-        let (cfg, _) = load_runtime_config(target_cfg)?;
-        import_db_backup_value(&doc, overwrite, &cfg, logger)?;
-        logger.info(&format!(
-            "Imported backup from '{}'",
-            resolved_src.display()
-        ));
-        if !quiet {
-            printer.print_success(&format!(
-                "Imported groups, schedules, names, & tariffs from '{}'",
-                resolved_src.display()
-            ));
-        }
-        return Ok(());
+        import_sqlite_entity_backup(&doc, &src, overwrite, target_cfg, quiet, logger, printer)?;
+        return Ok(None);
     }
     if is_app_config_payload(&doc) {
-        return import_structured_app_config(
-            &doc,
-            &resolved_src,
-            overwrite,
-            target_cfg,
-            quiet,
-            printer,
-        );
+        let cfg = parse_strict_json_value(doc, &src.display().to_string())?;
+        persist_imported_app_config(&cfg, overwrite, target_cfg, quiet, printer)?;
+        return Ok(Some(cfg));
     }
     Err(AppError::Validation(format!(
         "Unrecognized backup schema in '{}' (expected CowHome backup or AppConfig keys)",
-        resolved_src.display()
+        src.display()
     )))
 }
 
 // =============================================================================
-/// Interactive TUI export workflow (`cowhome config` -> `Export Backup`).
+/// Resolves `source_file`, rejects symlinks/directories/special files, and reads UTF-8 (`O_NOFOLLOW`).
 ///
 /// # Errors
-/// Returns [`AppError`] on unrecoverable terminal stream failure.
-pub fn run_interactive_export(
-    config: &AppConfig,
+/// Returns [`AppError`] on missing file, symlink, directory/special path, or read failure.
+fn read_import_source(source_file: &Path) -> AppResult<(PathBuf, String)> {
+    let src = resolve_user_path(source_file)?;
+    let exists = stat_regular_nofollow(&src, "Import source")?;
+    if !exists {
+        return Err(AppError::Validation(format!(
+            "Import source '{}' not found",
+            src.display()
+        )));
+    }
+    let raw = read_file_nofollow(&src)?;
+    Ok((src, raw))
+}
+
+// =============================================================================
+/// Restores a validated SQLite entity backup (`groups`, `schedules`, `names`, `tariffs`).
+///
+/// # Errors
+/// Returns [`AppError`] if loading runtime config or importing SQLite backup records fails.
+fn import_sqlite_entity_backup(
+    doc: &Value,
+    src: &Path,
+    overwrite: bool,
+    target_cfg: Option<&Path>,
+    quiet: bool,
     logger: &Logger,
     printer: ConsolePrinter,
 ) -> AppResult<()> {
-    printer.print_subsection("Export Backup");
-    let ts = Local::now().format("%Y%m%d_%H%M%S");
-    let default_name = format!("cowhome-export_{ts}.yaml");
-    let default_path =
-        expand_tilde(&format!("~/{default_name}")).unwrap_or_else(|_| PathBuf::from(&default_name));
-    eprintln!(
-        "  {} {}",
-        printer.colorize("Default location:", ANSI_DIM),
-        printer.colorize(&default_path.display().to_string(), ANSI_CYAN)
-    );
-    let raw = match prompt_line(
-        "Output file path",
-        Some(&default_path.display().to_string()),
-    ) {
-        Ok(v) => v,
-        Err(AppError::Cancelled) => return Ok(()),
-        Err(err) => return Err(err),
-    };
-    let dest = resolve_user_path(Path::new(&raw))?;
-    let overwrite = if dest.exists() {
-        prompt_confirm("File already exists. Overwrite?", false).unwrap_or(false)
-    } else {
-        true
-    };
-    if dest.exists() && !overwrite {
-        printer.print_info("Export cancelled.");
-        return Ok(());
+    let (cfg, cfg_path) = load_runtime_config(target_cfg)?;
+    import_db_backup_value(doc, overwrite, &cfg, Some(&cfg_path), logger)?;
+    logger.info(&format!("Imported backup from '{}'", src.display()));
+    if !quiet {
+        printer.print_success(&format!(
+            "Imported groups, schedules, names, & tariffs from '{}'",
+            src.display()
+        ));
     }
-    let fmt = detect_interactive_export_format(&dest)?;
-    let encoded = render_export_payload(config, fmt, logger)?;
-    write_private_export_file(&dest, &encoded, true)?;
-    printer.print_success(&format!("Backup exported to '{}'", dest.display()));
     Ok(())
 }
 
 // =============================================================================
-/// Interactive TUI import workflow (`cowhome config` -> `Import Backup`).
+/// Interactive TUI export workflow (`cowhome config` -> `Backup` -> `Export`).
 ///
 /// # Errors
-/// Returns [`AppError`] on unrecoverable terminal stream failure.
+/// Returns [`AppError`] on `Ctrl+C` (`Cancelled`), export error, or terminal stream failure.
+pub fn run_interactive_export(
+    config: &AppConfig,
+    config_path: &Path,
+    logger: &Logger,
+    printer: ConsolePrinter,
+) -> AppResult<Option<EditorFeedback>> {
+    let colors = logger.colors_enabled();
+    printer.print_subsection("Export");
+    let Some(dest) = prompt_export_destination(colors, printer)? else {
+        return Ok(None);
+    };
+    if !confirm_export_overwrite(&dest, colors)? {
+        return Ok(Some(EditorFeedback::Info("Export cancelled.".into())));
+    }
+    let Some(fmt) = detect_interactive_export_format(&dest, colors)? else {
+        return Ok(None);
+    };
+    let encoded = render_export_payload(config, Some(config_path), fmt, logger)?;
+    write_private_export_file(&dest, &encoded, true)?;
+    Ok(Some(EditorFeedback::Success(format!(
+        "Backup exported to '{}' (mode 0600).",
+        dest.display()
+    ))))
+}
+
+// =============================================================================
+/// Displays the default backup path and prompts for the resolved destination `PathBuf`.
+///
+/// # Errors
+/// Returns [`AppError`] on `Ctrl+C`, `~` expansion failure, or terminal stream error.
+fn prompt_export_destination(colors: bool, printer: ConsolePrinter) -> AppResult<Option<PathBuf>> {
+    let default_path = default_export_path();
+    let default_str = default_path.display().to_string();
+    eprintln!(
+        "  {} {}",
+        printer.colorize("Default location:", ANSI_DIM),
+        printer.colorize(&default_str, ANSI_CYAN)
+    );
+    let Some(raw) = prompt_validated_text(
+        "Output file path",
+        Some(&default_str),
+        |s| !s.trim().is_empty(),
+        "File path cannot be empty",
+        colors,
+    )?
+    else {
+        return Ok(None);
+    };
+    validate_cli_path(Path::new(&raw), "Export output path")?;
+    resolve_user_path(Path::new(&raw)).map(Some)
+}
+
+// =============================================================================
+/// Builds the timestamped default `~/cowhome-export_YYYYMMDD_HHMMSS.yaml` path.
+fn default_export_path() -> PathBuf {
+    let ts = Local::now().format("%Y%m%d_%H%M%S");
+    let default_name = format!("cowhome-export_{ts}.yaml");
+    expand_tilde(&format!("~/{default_name}")).unwrap_or_else(|_| PathBuf::from(&default_name))
+}
+
+// =============================================================================
+/// Confirms overwriting `dest` when it already exists (`[y/N]`).
+///
+/// # Errors
+/// Returns [`AppError::Cancelled`] on `Ctrl+C` or [`AppError`] on stream error.
+fn confirm_export_overwrite(dest: &Path, colors: bool) -> AppResult<bool> {
+    if probe_path_presence(dest) == PathPresence::Missing {
+        return Ok(true);
+    }
+    Ok(prompt_confirm("File already exists. Overwrite?", false, colors)? == Some(true))
+}
+
+// =============================================================================
+/// Interactive TUI import workflow (`cowhome config` -> `Backup` -> `Import`).
+///
+/// Returns `(EditorFeedback, Option<AppConfig>)` so `cowhome config` refreshes its
+/// live `saved`/`working` snapshot whenever `config.toml` was replaced.
+///
+/// # Errors
+/// Returns [`AppError`] on `Ctrl+C` (`Cancelled`), import error, or terminal stream failure.
 pub fn run_interactive_import(
     explicit_cfg: Option<&Path>,
     logger: &Logger,
     printer: ConsolePrinter,
-) -> AppResult<()> {
-    printer.print_subsection("Import Backup");
-    let raw = match prompt_line("Enter backup file path to import", None) {
-        Ok(v) if !v.is_empty() => v,
-        Ok(_) => {
-            printer.print_error("No file specified.");
-            return Ok(());
-        }
-        Err(AppError::Cancelled) => return Ok(()),
-        Err(err) => return Err(err),
-    };
-    let overwrite = match prompt_confirm("Overwrite existing entries?", false) {
-        Ok(v) => v,
-        Err(AppError::Cancelled) => return Ok(()),
-        Err(err) => return Err(err),
-    };
-    run_import(
-        Path::new(&raw),
-        overwrite,
-        explicit_cfg,
-        false,
-        logger,
-        printer,
-    )
+) -> AppResult<Option<(EditorFeedback, Option<AppConfig>)>> {
+    let colors = logger.colors_enabled();
+    printer.print_subsection("Import");
+    let mut path_draft = String::new();
+    loop {
+        let def = Some(path_draft.as_str()).filter(|s| !s.is_empty());
+        let Some(raw) = prompt_validated_text(
+            "Backup file path to import",
+            def,
+            |s| !s.trim().is_empty(),
+            "File path cannot be empty",
+            colors,
+        )?
+        else {
+            return Ok(None);
+        };
+        path_draft.clone_from(&raw);
+        let Some(overwrite) = prompt_confirm("Overwrite existing entries?", false, colors)? else {
+            continue;
+        };
+        let src = Path::new(&raw);
+        let imported_cfg = run_import(src, overwrite, explicit_cfg, true, logger, printer)?;
+        let fb = EditorFeedback::Success(format!("Imported backup from '{}'.", src.display()));
+        return Ok(Some((fb, imported_cfg)));
+    }
 }
 
 // =============================================================================
-/// Determines `ConfigFormat` from `dest` extension or prompts (`yaml`/`json`/`toml`).
+/// Determines `ConfigFormat` from `dest` extension or prompts (`YAML`/`JSON`/`TOML`).
 ///
 /// # Errors
-/// Returns [`AppError::Io`] on unrecoverable terminal stream errors.
-fn detect_interactive_export_format(dest: &Path) -> AppResult<ConfigFormat> {
+/// Returns [`AppError`] on `Ctrl+C` or terminal failure.
+fn detect_interactive_export_format(dest: &Path, colors: bool) -> AppResult<Option<ConfigFormat>> {
     if let Some(ext) = dest.extension().and_then(|s| s.to_str())
         && let Ok(parsed) = ConfigFormat::parse_flag(ext)
     {
-        return Ok(parsed);
+        return Ok(Some(parsed));
     }
-    let raw = match prompt_line("Format (yaml/json/toml)", Some("yaml")) {
-        Ok(v) => v,
-        Err(AppError::Cancelled) => String::from("yaml"),
-        Err(err) => return Err(err),
-    };
-    Ok(ConfigFormat::parse_flag(&raw).unwrap_or(ConfigFormat::Yaml))
+    prompt_select("Select export format", FORMAT_ITEMS, "Back", colors)
 }
 
 // =============================================================================
@@ -301,20 +377,21 @@ fn detect_interactive_export_format(dest: &Path) -> AppResult<ConfigFormat> {
 /// Returns [`AppError`] if querying SQLite or serializing JSON fails.
 fn render_export_payload(
     cfg: &AppConfig,
+    cfg_path: Option<&Path>,
     format: ConfigFormat,
     logger: &Logger,
 ) -> AppResult<String> {
     match format {
         ConfigFormat::Toml => Ok(format_config_toml(cfg)),
         ConfigFormat::Json => {
-            let val = build_db_backup_value(cfg, logger)?;
+            let val = build_db_backup_value(cfg, cfg_path, logger)?;
             let mut s = serde_json::to_string_pretty(&val)
                 .map_err(|e| AppError::Config(format!("JSON serialization failed: {e}")))?;
             s.push('\n');
             Ok(s)
         }
         ConfigFormat::Yaml => {
-            let val = build_db_backup_value(cfg, logger)?;
+            let val = build_db_backup_value(cfg, cfg_path, logger)?;
             Ok(emit_yaml_document(
                 &val,
                 &format!("{SOFTWARE_NAME} configuration backup"),
@@ -327,15 +404,16 @@ fn render_export_payload(
 /// Atomically writes `encoded` to `dest` (`0600`) and hands ownership back to `SUDO_USER`.
 ///
 /// # Errors
-/// Returns [`AppError`] on symlink detection, overwrite refusal, or filesystem error.
+/// Returns [`AppError`] on symlink, directory/special target, overwrite refusal, or filesystem error.
 fn write_private_export_file(dest: &Path, encoded: &str, overwrite: bool) -> AppResult<()> {
-    ensure_not_symlink(dest)?;
-    if dest.exists() && !overwrite {
+    let exists = stat_regular_nofollow(dest, "Output path")?;
+    if exists && !overwrite {
         return Err(AppError::Validation(format!(
             "Output file '{}' already exists (pass --overwrite to replace)",
             dest.display()
         )));
     }
+    ensure_local_parent_dirs(dest)?;
     atomic_write_file(dest, encoded.as_bytes(), PRIVATE_FILE_MODE)?;
     apply_caller_ownership_if_sudo(dest)
 }
@@ -362,52 +440,6 @@ fn is_app_config_payload(val: &Value) -> bool {
 }
 
 // =============================================================================
-/// Validates and imports a strict TOML document into `config.toml`.
-///
-/// # Errors
-/// Returns [`AppError`] if TOML validation or atomic saving fails.
-fn import_toml_config(
-    raw: &str,
-    src: &Path,
-    overwrite: bool,
-    target_cfg: Option<&Path>,
-    quiet: bool,
-    printer: ConsolePrinter,
-) -> AppResult<()> {
-    let cfg = parse_strict_config_toml(raw, &src.display().to_string())?;
-    persist_imported_app_config(&cfg, overwrite, target_cfg, quiet, printer)
-}
-
-// =============================================================================
-/// Validates a JSON/YAML `AppConfig` object via strict schema rules and writes `config.toml`.
-///
-/// # Errors
-/// Returns [`AppError`] if schema conversion, validation, or saving fails.
-fn import_structured_app_config(
-    doc: &Value,
-    src: &Path,
-    overwrite: bool,
-    target_cfg: Option<&Path>,
-    quiet: bool,
-    printer: ConsolePrinter,
-) -> AppResult<()> {
-    let toml_val: toml::Value = serde_json::from_value(doc.clone()).map_err(|e| {
-        AppError::Validation(format!(
-            "Invalid AppConfig value in '{}': {e}",
-            src.display()
-        ))
-    })?;
-    let serialized = toml::to_string(&toml_val).map_err(|e| {
-        AppError::Validation(format!(
-            "TOML conversion failed for '{}': {e}",
-            src.display()
-        ))
-    })?;
-    let cfg = parse_strict_config_toml(&serialized, &src.display().to_string())?;
-    persist_imported_app_config(&cfg, overwrite, target_cfg, quiet, printer)
-}
-
-// =============================================================================
 /// Writes a validated [`AppConfig`] to `target_cfg` (`config.toml`) respecting `overwrite`.
 ///
 /// # Errors
@@ -420,14 +452,7 @@ fn persist_imported_app_config(
     printer: ConsolePrinter,
 ) -> AppResult<()> {
     let dest = resolve_config_path(target_cfg);
-    ensure_not_symlink(&dest)?;
-    if dest.exists() && !overwrite {
-        return Err(AppError::Validation(format!(
-            "Target configuration '{}' already exists (pass --overwrite to replace)",
-            dest.display()
-        )));
-    }
-    save_config(cfg, &dest)?;
+    save_config_checked(cfg, &dest, overwrite)?;
     if !quiet {
         printer.print_success(&format!(
             "Imported and validated configuration into '{}'",
@@ -438,13 +463,13 @@ fn persist_imported_app_config(
 }
 
 // =============================================================================
-/// Expands leading `~` / `~/...` against the invoking `SUDO_USER` or current user home.
+/// Expands leading `~`, `~/...`, or `~user/...` against POSIX `passwd` home directories.
 ///
 /// # Errors
-/// Returns [`AppError::Auth`] if `~` expansion is needed and `passwd` lookup fails.
+/// Returns [`AppError::Auth`] if `~` expansion is requested and `passwd` lookup fails.
 fn resolve_user_path(raw_path: &Path) -> AppResult<PathBuf> {
     match raw_path.to_str() {
-        Some(text) if text == "~" || text.starts_with("~/") => expand_tilde(text),
+        Some(text) if text.starts_with('~') => expand_tilde(text),
         _ => Ok(raw_path.to_path_buf()),
     }
 }

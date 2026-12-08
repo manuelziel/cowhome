@@ -10,8 +10,8 @@ use chrono_tz::Tz;
 use subtle::ConstantTimeEq;
 
 use crate::core::constants::service_defaults::{
-    MASKED_SECRET_PREFIX, MASKED_SECRET_SUFFIX_LEN, MIN_API_KEY_LEN, REDACTED_VALUE,
-    WEAK_PLACEHOLDER_KEYS,
+    DEFAULT_SERVER_HOST, MASKED_SECRET_PREFIX, MASKED_SECRET_SUFFIX_LEN, MIN_API_KEY_LEN,
+    REDACTED_VALUE, WEAK_PLACEHOLDER_KEYS,
 };
 use crate::core::domain_constants::automation::weather_defaults::TIMEZONE_AUTO;
 use crate::core::error::{AppError, AppResult};
@@ -76,17 +76,18 @@ pub fn redact_text(message: &str, secret: Option<&str>) -> String {
 }
 
 // =============================================================================
-/// Redacts sensitive query-string parameters (`?api_key=...`, `&token=...`) inside log text.
+/// Redacts authority credentials (`://user:pass@`) and sensitive query params (`?api_key=`).
 ///
 /// Stops each parameter value cleanly at URI boundaries (whitespace, `#`, quotes, or `&`)
 /// so trailing prose in log messages is preserved verbatim.
 #[must_use]
 pub fn sanitize_log_uri(raw_text: &str) -> String {
-    if !raw_text.contains('?') {
-        return raw_text.to_owned();
+    let user_clean = redact_uri_userinfo(raw_text);
+    if !user_clean.contains('?') {
+        return user_clean;
     }
-    let mut out = String::with_capacity(raw_text.len());
-    let mut rest = raw_text;
+    let mut out = String::with_capacity(user_clean.len());
+    let mut rest = user_clean.as_str();
 
     while let Some(q_idx) = rest.find('?') {
         out.push_str(&rest[..=q_idx]);
@@ -97,6 +98,33 @@ pub fn sanitize_log_uri(raw_text: &str) -> String {
     }
     out.push_str(rest);
     out
+}
+
+// =============================================================================
+/// Replaces all `://user:pass@` authority credentials inside log text with `://**REDACTED**@`.
+fn redact_uri_userinfo(message: &str) -> String {
+    if !message.contains("://") || !message.contains('@') {
+        return message.to_owned();
+    }
+    let mut clean = String::with_capacity(message.len());
+    let mut rest = message;
+    while let Some(scheme_idx) = rest.find("://") {
+        let after_scheme = &rest[scheme_idx + 3..];
+        let auth_end = after_scheme
+            .find(|ch: char| matches!(ch, '/' | '?') || is_uri_boundary_char(ch))
+            .unwrap_or(after_scheme.len());
+        if let Some(at_rel) = after_scheme[..auth_end].rfind('@') {
+            clean.push_str(&rest[..scheme_idx + 3]);
+            clean.push_str(REDACTED_VALUE);
+            clean.push_str(&after_scheme[at_rel..auth_end]);
+            rest = &after_scheme[auth_end..];
+        } else {
+            clean.push_str(&rest[..scheme_idx + 3]);
+            rest = after_scheme;
+        }
+    }
+    clean.push_str(rest);
+    clean
 }
 
 // =============================================================================
@@ -118,9 +146,9 @@ fn redact_query_segment(query: &str, out: &mut String) {
 }
 
 // =============================================================================
-/// Returns `true` if `ch` terminates a URI query component inside a log message.
+/// Returns `true` if `ch` terminates a URI authority or query component inside a log message.
 fn is_uri_boundary_char(ch: char) -> bool {
-    ch.is_whitespace() || matches!(ch, '#' | '"' | '\'' | ')' | ']' | '>')
+    ch.is_whitespace() || matches!(ch, '#' | '"' | '\'' | ')' | ']' | '>' | ',' | ';')
 }
 
 // =============================================================================
@@ -174,6 +202,29 @@ pub fn parse_ip_or_cidr(entry: &str) -> AppResult<(IpAddr, u8)> {
     })?;
     let host_bits = if ip.is_ipv4() { 32 } else { 128 };
     Ok((ip, host_bits))
+}
+
+// =============================================================================
+/// Formats `(host, port)` per RFC 2732 / RFC 3986, bracketing bare IPv6 literals (`[::1]:8010`).
+#[must_use]
+pub fn format_host_port(host: &str, port: u16) -> String {
+    let trimmed = host.trim();
+    if trimmed.contains(':') && !trimmed.starts_with('[') {
+        format!("[{trimmed}]:{port}")
+    } else {
+        format!("{trimmed}:{port}")
+    }
+}
+
+// =============================================================================
+/// Formats a local loopback HTTP authority (`127.0.0.1:port` when `host` is wildcard `0.0.0.0`/`::`).
+#[must_use]
+pub fn format_local_loopback_authority(host: &str, port: u16) -> String {
+    let effective = match host.trim() {
+        "0.0.0.0" | "::" | "[::]" => DEFAULT_SERVER_HOST,
+        other => other,
+    };
+    format_host_port(effective, port)
 }
 
 // =============================================================================
@@ -315,7 +366,27 @@ pub fn validate_timezone(timezone: &str) -> AppResult<()> {
 }
 
 // =============================================================================
-/// Validates a filesystem path string against control characters and `..` traversal.
+/// Validates a local CLI file path (`--file`, `-o`, `import`), permitting relative `..` segments.
+///
+/// # Errors
+/// Returns [`AppError::Validation`] if `path` is non-UTF-8, empty/blank, or has control chars.
+pub fn validate_cli_path(path: &Path, label: &str) -> AppResult<()> {
+    let raw = path
+        .to_str()
+        .ok_or_else(|| AppError::Validation(format!("{label} is not valid UTF-8")))?;
+    if raw.trim().is_empty() {
+        return Err(AppError::Validation(format!("{label} must not be empty")));
+    }
+    if raw.chars().any(char::is_control) {
+        return Err(AppError::Validation(format!(
+            "{label} '{raw}' contains control characters"
+        )));
+    }
+    Ok(())
+}
+
+// =============================================================================
+/// Validates an untrusted/network path string against control characters and `..` traversal.
 ///
 /// # Errors
 /// Returns [`AppError::Validation`] if `path` is empty, untrimmed, or contains `..`.

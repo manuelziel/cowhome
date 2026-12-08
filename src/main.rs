@@ -1,31 +1,40 @@
 //! Single-binary entry point and top-level CLI dispatcher for CowHome.
 //!
-//! Initializes monotonic process uptime tracking, dispatches subcommands across
-//! async daemon, CLI status/test/diagnostics, TUI, and setup workflows, and maps
-//! [`AppError`] variants to deterministic POSIX exit codes.
+//! Initializes monotonic process uptime tracking, installs `SIGINT` / `SIGTERM` /
+//! `SIGHUP` handlers and the raw-mode panic recovery hook, dispatches `clap`-parsed
+//! commands, and maps [`AppError`] variants to deterministic POSIX exit codes.
 
 use std::path::Path;
 use std::process;
 
-use cowhome::cli::args::{CliCommand, parse_cli_args, print_help, print_version};
+use cowhome::cli::args::{
+    CliCommand, ParsedCli, parse_cli_args, peek_raw_flags, print_help, print_version,
+};
 use cowhome::cli::config_menu::run_config_menu;
 use cowhome::cli::fritz_test::run_fritz_connection_test;
 use cowhome::cli::import_export::{ExportRequest, run_export, run_import};
-use cowhome::cli::input::stdin_is_interactive;
-use cowhome::cli::output::ConsolePrinter;
+use cowhome::cli::input::{
+    install_terminal_panic_hook, restore_terminal_state, stdin_is_interactive,
+};
+use cowhome::cli::output::{ConsolePrinter, write_stdout_line};
 use cowhome::cli::runtime_menu::{elevate_subcommand_via_sudo, run_runtime_menu};
 use cowhome::cli::setup_menu::execute_setup_action;
 use cowhome::cli::status_view::show_runtime_status;
 use cowhome::core::config::{
-    AppConfig, DebugConfig, load_runtime_config, load_runtime_config_lenient, validate_config_file,
+    AppConfig, DebugConfig, load_config_for_editor, load_runtime_config,
+    load_runtime_config_lenient, resolve_database_path, validate_config_file,
 };
 use cowhome::core::constants::app_meta::NAME;
-use cowhome::core::constants::cli_style::EXIT_SUCCESS;
+use cowhome::core::constants::cli_style::{EXIT_SIGINT, EXIT_SUCCESS};
 use cowhome::core::constants::fhs_paths::SYSTEMD_UNIT_NAME;
+use cowhome::core::constants::service_defaults::CREATE_SERVICE;
 use cowhome::core::diagnostics::{DiagnosticsQuery, init_process_clock};
 use cowhome::core::error::{AppError, AppResult};
-use cowhome::core::logger::{LogLevel, Logger};
-use cowhome::core::process::install_signal_handlers;
+use cowhome::core::logger::{ColorChoice, LogLevel, Logger};
+use cowhome::core::process::{
+    enable_sighup_reload, install_signal_handlers, is_shutdown_requested, received_sigint,
+};
+use cowhome::core::security::{PathPresence, is_write_restricted, probe_path_presence};
 use cowhome::db::Database;
 use cowhome::services::diagnostics::DiagnosticsService;
 use cowhome::setup::systemd::control_service_unit;
@@ -35,13 +44,30 @@ use cowhome::web::daemon::run_daemon_supervisor;
 /// Application entry point translating [`AppResult`] into POSIX process exit codes.
 fn main() {
     init_process_clock();
+    install_signal_handlers();
+    install_terminal_panic_hook();
 
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
-    match dispatch(raw_args) {
-        Ok(code) => process::exit(code),
-        Err(AppError::Cancelled) => process::exit(EXIT_SUCCESS),
+    let (debug_hint, color_hint) = peek_raw_flags(&raw_args);
+    match dispatch(&raw_args) {
+        Ok(code) => {
+            if is_shutdown_requested() && stdin_is_interactive() {
+                restore_terminal_state();
+            }
+            process::exit(if received_sigint() { EXIT_SIGINT } else { code });
+        }
+        Err(AppError::Cancelled) => {
+            if is_shutdown_requested() && stdin_is_interactive() {
+                restore_terminal_state();
+            }
+            process::exit(if received_sigint() {
+                EXIT_SIGINT
+            } else {
+                EXIT_SUCCESS
+            });
+        }
         Err(err) => {
-            report_fatal_error(&err);
+            report_fatal_error(&err, debug_hint, color_hint);
             process::exit(err.exit_code());
         }
     }
@@ -52,61 +78,105 @@ fn main() {
 ///
 /// # Errors
 /// Returns [`AppError`] on invalid CLI usage, configuration errors, or failed subcommands.
-fn dispatch(raw_args: Vec<String>) -> AppResult<i32> {
-    let parsed = parse_cli_args(&raw_args)?;
-    if !matches!(parsed.command, CliCommand::Daemon { .. }) {
-        install_signal_handlers();
-    }
+fn dispatch(raw_args: &[String]) -> AppResult<i32> {
+    let ParsedCli {
+        command,
+        debug,
+        quiet,
+        color,
+    } = parse_cli_args(raw_args)?;
     let default_dbg = DebugConfig::default();
-    let logger = build_default_logger(parsed.debug, &default_dbg);
+    let logger = build_default_logger(debug, color, &default_dbg);
     let printer = ConsolePrinter::new(logger.colors_enabled());
 
-    match parsed.command {
-        CliCommand::Help => {
-            print_help();
+    match command {
+        CliCommand::Help(text) => {
+            write_stdout_line(text.trim_end());
             Ok(EXIT_SUCCESS)
         }
         CliCommand::Version => {
             print_version();
             Ok(EXIT_SUCCESS)
         }
-        CliCommand::InteractiveMenu => run_interactive_or_help(parsed.debug),
-        CliCommand::Daemon { config_file } => run_daemon(config_file.as_deref(), parsed.debug),
-        CliCommand::Start => run_unit_verb("start", "Started", &logger, printer, parsed.quiet),
-        CliCommand::Stop => run_unit_verb("stop", "Stopped", &logger, printer, parsed.quiet),
-        CliCommand::Restart => {
-            run_unit_verb("restart", "Restarted", &logger, printer, parsed.quiet)
+        CliCommand::InteractiveMenu(cfg) => run_interactive_or_help(cfg.as_deref(), debug, color),
+        CliCommand::Daemon(cfg) => run_daemon(cfg.as_deref(), debug, color),
+        CliCommand::Start | CliCommand::Stop | CliCommand::Restart | CliCommand::Reload => {
+            dispatch_unit_command(&command, &logger, printer, quiet)
         }
-        other => dispatch_config_commands(other, parsed.debug, parsed.quiet, &logger, printer),
+        CliCommand::Setup(action) => {
+            execute_setup_action(action, (debug, quiet, color), &logger, printer)?;
+            Ok(EXIT_SUCCESS)
+        }
+        other => dispatch_config_commands(other, (debug, quiet, color), &logger, printer),
     }
 }
 
 // =============================================================================
-/// Dispatches configuration, test, diagnostics, import/export, and setup commands.
+/// Dispatches `start`, `stop`, `restart`, and `reload` systemd unit verbs.
+///
+/// # Errors
+/// Returns [`AppError`] if `CREATE_SERVICE = false` or `systemctl` fails.
+fn dispatch_unit_command(
+    cmd: &CliCommand,
+    logger: &Logger,
+    printer: ConsolePrinter,
+    quiet: bool,
+) -> AppResult<i32> {
+    if !CREATE_SERVICE {
+        return Err(AppError::Usage(format!(
+            "'{NAME}' does not install a systemd service unit"
+        )));
+    }
+    let (verb, past_tense) = match cmd {
+        CliCommand::Start => ("start", "Started"),
+        CliCommand::Stop => ("stop", "Stopped"),
+        CliCommand::Restart => ("restart", "Restarted"),
+        _ => ("reload", "Reloaded"),
+    };
+    control_service_unit(verb, logger)?;
+    if !quiet {
+        printer.print_success(&format!("{past_tense} {SYSTEMD_UNIT_NAME}"));
+    }
+    Ok(EXIT_SUCCESS)
+}
+
+// =============================================================================
+/// Dispatches configuration, test, diagnostics, and import/export commands.
 ///
 /// # Errors
 /// Returns [`AppError`] if the selected workflow fails.
 fn dispatch_config_commands(
     cmd: CliCommand,
-    debug: bool,
-    quiet: bool,
+    flags: (bool, bool, ColorChoice),
     logger: &Logger,
     printer: ConsolePrinter,
 ) -> AppResult<i32> {
+    let (debug, quiet, color) = flags;
     match cmd {
-        CliCommand::Status { config_file } => {
-            run_status_cmd(config_file.as_deref(), debug, quiet)?;
+        CliCommand::Status(cfg) => run_status_cmd(cfg.as_deref(), flags)?,
+        CliCommand::Test(cfg) => run_test_cmd(cfg.as_deref(), debug, color)?,
+        CliCommand::Diagnostics(cfg, query) => {
+            run_diagnostics(cfg.as_deref(), &query, debug, color)?;
         }
-        CliCommand::Test { config_file } => run_test_cmd(config_file.as_deref(), debug)?,
-        CliCommand::Diagnostics { config_file, query } => {
-            run_diagnostics(config_file.as_deref(), &query, debug)?;
-        }
-        CliCommand::Config { config_file } => {
-            run_config_cmd(config_file.as_deref(), debug, printer)?;
-        }
-        CliCommand::Validate { config_file } => {
-            run_validate(config_file.as_deref(), debug, quiet)?;
-        }
+        CliCommand::Config(cfg) => run_config_cmd(cfg.as_deref(), debug, color, printer)?,
+        CliCommand::Validate(cfg) => run_validate(cfg.as_deref(), flags)?,
+        other => dispatch_backup_command(other, quiet, logger, printer)?,
+    }
+    Ok(EXIT_SUCCESS)
+}
+
+// =============================================================================
+/// Dispatches `cowhome export` and `cowhome import` CLI commands.
+///
+/// # Errors
+/// Returns [`AppError`] if exporting or importing fails.
+fn dispatch_backup_command(
+    cmd: CliCommand,
+    quiet: bool,
+    logger: &Logger,
+    printer: ConsolePrinter,
+) -> AppResult<()> {
+    match cmd {
         CliCommand::Export {
             format,
             output,
@@ -120,26 +190,18 @@ fn dispatch_config_commands(
                 explicit_cfg: config_file.as_deref(),
                 quiet,
             };
-            run_export(&req, logger, printer)?;
+            run_export(&req, logger, printer)
         }
         CliCommand::Import {
             source,
             overwrite,
             config_file,
-        } => run_import(
-            &source,
-            overwrite,
-            config_file.as_deref(),
-            quiet,
-            logger,
-            printer,
-        )?,
-        CliCommand::Setup(action) => {
-            execute_setup_action(action, quiet, debug, logger, printer)?;
+        } => {
+            let cfg_ref = config_file.as_deref();
+            run_import(&source, overwrite, cfg_ref, quiet, logger, printer).map(|_| ())
         }
-        _ => {}
+        _ => Ok(()),
     }
-    Ok(EXIT_SUCCESS)
 }
 
 // =============================================================================
@@ -147,12 +209,13 @@ fn dispatch_config_commands(
 ///
 /// # Errors
 /// Returns [`AppError`] if an explicit `--file` is missing or TOML syntax is invalid.
-fn run_status_cmd(explicit_file: Option<&Path>, debug: bool, quiet: bool) -> AppResult<()> {
+fn run_status_cmd(explicit_file: Option<&Path>, flags: (bool, bool, ColorChoice)) -> AppResult<()> {
+    let (debug, quiet, color) = flags;
     let (cfg, path, cfg_locked) = load_runtime_config_lenient(explicit_file)?;
     if quiet {
         return Ok(());
     }
-    let (logger, printer) = build_runtime_context(&cfg, debug, !cfg_locked);
+    let (logger, printer) = build_runtime_context(&cfg, debug, color, !cfg_locked);
     show_runtime_status(&cfg, &path, cfg_locked, &logger, printer);
     Ok(())
 }
@@ -162,44 +225,49 @@ fn run_status_cmd(explicit_file: Option<&Path>, debug: bool, quiet: bool) -> App
 ///
 /// # Errors
 /// Returns [`AppError`] if credentials are missing or FritzBox probing fails.
-fn run_test_cmd(explicit_file: Option<&Path>, debug: bool) -> AppResult<()> {
+fn run_test_cmd(explicit_file: Option<&Path>, debug: bool, color: ColorChoice) -> AppResult<()> {
     let (cfg, path) = load_runtime_config(explicit_file)?;
-    let (logger, printer) = build_runtime_context(&cfg, debug, true);
+    let (logger, printer) = build_runtime_context(&cfg, debug, color, true);
     run_fritz_connection_test(&cfg, &path, &logger, printer)
 }
 
 // =============================================================================
-/// Loads runtime config and opens `cowhome config` (auto-elevating via `sudo` on `0750` `/etc`).
+/// Loads persisted disk config and opens `cowhome config` (auto-elevating on `0750` `/etc`).
 ///
 /// # Errors
 /// Returns [`AppError`] if loading configuration, `sudo` elevation, or TUI editing fails.
 fn run_config_cmd(
     explicit_file: Option<&Path>,
     debug: bool,
+    color: ColorChoice,
     printer: ConsolePrinter,
 ) -> AppResult<()> {
-    match load_runtime_config(explicit_file) {
+    match load_config_for_editor(explicit_file) {
         Ok((cfg, path)) => {
-            let (logger, cfg_printer) = build_runtime_context(&cfg, debug, true);
-            run_config_menu(&cfg, &path, false, &logger, cfg_printer)
+            let (logger, _printer) = build_runtime_context(&cfg, debug, color, true);
+            run_config_menu(&cfg, &path, false, (debug, color), &logger)
         }
         Err(AppError::Auth(_)) if stdin_is_interactive() => {
-            elevate_subcommand_via_sudo("config", explicit_file, debug, printer)
+            elevate_subcommand_via_sudo("config", explicit_file, debug, color, printer)
         }
         Err(err) => Err(err),
     }
 }
 
 // =============================================================================
-/// Launches the interactive Runtime TUI on TTYs or prints usage help when piped.
+/// Launches the interactive Runtime TUI on TTYs or prints `clap` help when piped.
 ///
 /// # Errors
 /// Returns [`AppError`] if interactive menu execution fails.
-fn run_interactive_or_help(debug: bool) -> AppResult<i32> {
+fn run_interactive_or_help(
+    explicit_file: Option<&Path>,
+    debug: bool,
+    color: ColorChoice,
+) -> AppResult<i32> {
     if stdin_is_interactive() {
-        run_runtime_menu(debug)?;
+        run_runtime_menu(explicit_file, debug, color)?;
     } else {
-        print_help();
+        print_help(color);
     }
     Ok(EXIT_SUCCESS)
 }
@@ -208,30 +276,22 @@ fn run_interactive_or_help(debug: bool) -> AppResult<i32> {
 /// Starts the full async `cowhome daemon` supervisor (`axum`, workers, `RulesEngine`).
 ///
 /// # Errors
-/// Returns [`AppError`] if config loading, database initialization, or port binding fails.
-fn run_daemon(explicit_file: Option<&Path>, debug_override: bool) -> AppResult<i32> {
-    let (cfg, _path) = load_runtime_config(explicit_file)?;
-    let (logger, _printer) = build_runtime_context(&cfg, debug_override, true);
-    run_daemon_supervisor(cfg, explicit_file, debug_override, logger)
-}
-
-// =============================================================================
-/// Executes `systemctl <start|stop|restart>` and emits confirmation when not `--quiet`.
-///
-/// # Errors
-/// Returns [`AppError`] if `systemctl` fails or unit is missing.
-fn run_unit_verb(
-    verb: &str,
-    past_tense: &str,
-    logger: &Logger,
-    printer: ConsolePrinter,
-    quiet: bool,
+/// Returns [`AppError`] if `CREATE_SERVICE = false`, config validation, or port binding fails.
+fn run_daemon(
+    explicit_file: Option<&Path>,
+    debug_override: bool,
+    color: ColorChoice,
 ) -> AppResult<i32> {
-    control_service_unit(verb, logger)?;
-    if !quiet {
-        printer.print_success(&format!("{past_tense} {SYSTEMD_UNIT_NAME}"));
+    if !CREATE_SERVICE {
+        return Err(AppError::Usage(format!(
+            "'{NAME}' is an on-demand CLI tool without a background daemon"
+        )));
     }
-    Ok(EXIT_SUCCESS)
+    enable_sighup_reload();
+    let (cfg, _path) = load_runtime_config(explicit_file)?;
+    cfg.validate()?;
+    let (logger, _printer) = build_runtime_context(&cfg, debug_override, color, true);
+    run_daemon_supervisor(cfg, explicit_file, debug_override, logger)
 }
 
 // =============================================================================
@@ -243,26 +303,14 @@ fn run_diagnostics(
     explicit_file: Option<&Path>,
     query: &DiagnosticsQuery,
     debug_override: bool,
+    color: ColorChoice,
 ) -> AppResult<()> {
-    let (cfg, _path, cfg_locked) = load_runtime_config_lenient(explicit_file)?;
-    let (logger, printer) = build_runtime_context(&cfg, debug_override, !cfg_locked);
-    let db_path = cfg.resolved_database_path();
-    let db_opt = if db_path.exists() {
-        match Database::open(&db_path, &cfg.weather.timezone, logger.clone()) {
-            Ok(db) => Some(db),
-            Err(err) => {
-                logger.warning(&format!(
-                    "Diagnostics proceeding without SQLite database '{}': {err}",
-                    db_path.display()
-                ));
-                None
-            }
-        }
-    } else {
-        None
-    };
-
-    let collector = DiagnosticsService::new(cfg, db_opt, None, None, None, None, logger);
+    let (cfg, path, cfg_locked) = load_runtime_config_lenient(explicit_file)?;
+    let (logger, printer) = build_runtime_context(&cfg, debug_override, color, !cfg_locked);
+    let (db_opt, db_restricted, db_err) = open_diagnostics_db(&cfg, &path, &logger);
+    let collector = DiagnosticsService::new(cfg, db_opt, None, None, None, None, logger)
+        .with_config_path(path)
+        .with_offline_db_state(db_restricted, db_err);
     let report = collector.collect_report(query)?;
     let encoded = serde_json::to_string_pretty(&report)
         .map_err(|err| AppError::Service(format!("Diagnostics serialization failed: {err}")))?;
@@ -271,14 +319,43 @@ fn run_diagnostics(
 }
 
 // =============================================================================
+/// Opens SQLite for offline diagnostics, distinguishing `Missing`, `Restricted`, and broken DBs.
+fn open_diagnostics_db(
+    cfg: &AppConfig,
+    cfg_path: &Path,
+    logger: &Logger,
+) -> (Option<Database>, bool, Option<String>) {
+    let db_path = resolve_database_path(Some(cfg_path));
+    match probe_path_presence(db_path) {
+        PathPresence::Missing => return (None, false, None),
+        PathPresence::Restricted => return (None, true, None),
+        PathPresence::Present if is_write_restricted(db_path) => return (None, true, None),
+        PathPresence::Present => {}
+    }
+    match Database::open(db_path, &cfg.weather.timezone, logger.clone()) {
+        Ok(db) => (Some(db), false, None),
+        Err(AppError::Auth(_)) => (None, true, None),
+        Err(err) => {
+            let msg = err.to_string();
+            logger.warning(&format!(
+                "Diagnostics proceeding without SQLite database '{}': {msg}",
+                db_path.display()
+            ));
+            (None, false, Some(msg))
+        }
+    }
+}
+
+// =============================================================================
 /// Validates a configuration file strictly and reports status on `stderr`.
 ///
 /// # Errors
 /// Returns [`AppError`] if the configuration file is missing, unreadable, or invalid.
-fn run_validate(explicit_file: Option<&Path>, debug_override: bool, quiet: bool) -> AppResult<()> {
+fn run_validate(explicit_file: Option<&Path>, flags: (bool, bool, ColorChoice)) -> AppResult<()> {
+    let (debug_override, quiet, color) = flags;
     let (cfg, path) = validate_config_file(explicit_file)?;
     if !quiet {
-        let (_logger, printer) = build_runtime_context(&cfg, debug_override, true);
+        let (_logger, printer) = build_runtime_context(&cfg, debug_override, color, true);
         printer.print_success(&format!("Configuration '{}' is valid", path.display()));
     }
     Ok(())
@@ -286,13 +363,17 @@ fn run_validate(explicit_file: Option<&Path>, debug_override: bool, quiet: bool)
 
 // =============================================================================
 /// Builds the default [`Logger`] before runtime configuration is loaded.
-fn build_default_logger(debug_override: bool, default_dbg: &DebugConfig) -> Logger {
+fn build_default_logger(
+    debug_override: bool,
+    color: ColorChoice,
+    default_dbg: &DebugConfig,
+) -> Logger {
     let level = if debug_override {
         LogLevel::Debug
     } else {
         default_dbg.level
     };
-    Logger::new(level, default_dbg.console_colors)
+    Logger::new_with_color(level, default_dbg.console_colors, color)
 }
 
 // =============================================================================
@@ -300,6 +381,7 @@ fn build_default_logger(debug_override: bool, default_dbg: &DebugConfig) -> Logg
 fn build_runtime_context(
     cfg: &AppConfig,
     debug_override: bool,
+    color: ColorChoice,
     redact_secrets: bool,
 ) -> (Logger, ConsolePrinter) {
     let level = if debug_override {
@@ -307,12 +389,13 @@ fn build_runtime_context(
     } else {
         cfg.debug.level
     };
-    let logger = Logger::new(level, cfg.debug.console_colors);
+    let logger = Logger::new_with_color(level, cfg.debug.console_colors, color);
     if redact_secrets {
-        logger.reconfigure(
+        logger.reconfigure_with_color(
             level,
             cfg.debug.console_colors,
-            &[&cfg.api.api_key, &cfg.fritzbox.password],
+            color,
+            &[cfg.api.api_key_str(), cfg.fritzbox.password_str()],
         );
     }
     let printer = ConsolePrinter::new(logger.colors_enabled());
@@ -321,12 +404,13 @@ fn build_runtime_context(
 
 // =============================================================================
 /// Logs unrecoverable errors to `journald` and emits a formatted error line on `stderr`.
-fn report_fatal_error(err: &AppError) {
+fn report_fatal_error(err: &AppError, debug_override: bool, color: ColorChoice) {
     let default_dbg = DebugConfig::default();
-    let logger = Logger::new(default_dbg.level, default_dbg.console_colors);
+    let logger = build_default_logger(debug_override, color, &default_dbg);
     let printer = ConsolePrinter::new(logger.colors_enabled());
 
     match err {
+        AppError::Usage(_) => {}
         AppError::Io { .. } | AppError::Setup(_) | AppError::Security(_) => {
             logger.critical(&err.to_string());
         }

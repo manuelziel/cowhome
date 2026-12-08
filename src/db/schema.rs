@@ -1,24 +1,31 @@
 //! SQLite baseline DDL (`PRAGMA user_version = 1`), indexes, and LWW timestamp seeding.
 //!
 //! Creates all 8 CowHome tables and 8 performance indexes on startup, verifies schema
-//! compatibility, seeds in-memory LWW timestamps from `updated_at`, and hands off file
-//! ownership of `.db`, `-wal`, and `-shm` to `cowhome:cowhome` when executed as `root`.
+//! compatibility, seeds sub-second LWW timestamps from `updated_at`, and hands off
+//! ownership of `/var/lib/cowhome` (`0750`), `.db`, `-wal`, and `-shm` to `cowhome:cowhome`.
 
 use std::collections::HashMap;
+use std::fs::{self, Permissions};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use rusqlite::Connection;
 
 use crate::core::constants::{
     database_defaults::DB_SCHEMA_VERSION,
-    service_defaults::{SERVICE_GROUP, SERVICE_USER},
+    fhs_paths::STATE_DIR,
+    service_defaults::{PRIVATE_DIR_MODE, SERVICE_GROUP, SERVICE_USER},
 };
 use crate::core::error::{AppError, AppResult};
 use crate::core::logger::Logger;
-use crate::core::security::apply_ownership_if_root;
+use crate::core::security::{apply_ownership_if_root, ensure_not_symlink, is_root};
 use crate::core::time_util::{
     build_automation_lww_key, build_group_lww_key, build_name_lww_key, build_setting_lww_key,
 };
+
+/// SQLite expression extracting exact sub-second Unix epoch (`f64`) from `updated_at`.
+const SQL_SUBSEC_EPOCH: &str = "(CAST(strftime('%s', updated_at) AS REAL) + \
+    (CAST(strftime('%f', updated_at) AS REAL) - CAST(CAST(strftime('%f', updated_at) AS INTEGER) AS REAL)))";
 
 /// Baseline table definitions matching CowHome schema `v1`.
 const SCHEMA_TABLES: &[&str] = &[
@@ -117,11 +124,31 @@ pub(super) fn initialize_and_verify_schema(conn: &Connection, logger: &Logger) -
 }
 
 // =============================================================================
-/// Hands off ownership of `db_path`, `-wal`, and `-shm` to `cowhome:cowhome` when root.
+/// Hands off `0750` `STATE_DIR` and `.db` / `-wal` / `-shm` ownership to `cowhome:cowhome` when root.
 pub(super) fn ensure_database_ownership(db_path: &Path, logger: &Logger) {
-    if db_path.as_os_str() == ":memory:" {
+    if db_path.as_os_str() == ":memory:" || !is_root() {
         return;
     }
+    if let Some(parent) = db_path.parent().filter(|p| p.starts_with(STATE_DIR))
+        && parent.exists()
+        && ensure_not_symlink(parent).is_ok()
+    {
+        if let Err(err) = fs::set_permissions(parent, Permissions::from_mode(PRIVATE_DIR_MODE)) {
+            logger.debug(&format!(
+                "Skipped chmod 0750 on '{}': {err}",
+                parent.display()
+            ));
+        }
+        if let Err(err) = apply_ownership_if_root(parent, SERVICE_USER, SERVICE_GROUP) {
+            logger.debug(&format!("Skipped dir ownership handoff: {err}"));
+        }
+    }
+    chown_db_files(db_path, logger);
+}
+
+// =============================================================================
+/// Applies `cowhome:cowhome` ownership onto existing `.db`, `-wal`, and `-shm` files.
+fn chown_db_files(db_path: &Path, logger: &Logger) {
     for candidate in [
         db_path.to_path_buf(),
         sidecar_path(db_path, "-wal"),
@@ -151,16 +178,32 @@ pub(super) fn sidecar_path(base: &Path, suffix: &str) -> PathBuf {
 pub(super) fn seed_lww_timestamps(conn: &Connection) -> HashMap<String, f64> {
     let mut map = HashMap::new();
     seed_automation_lww(conn, &mut map);
-    seed_groups_and_names_lww(conn, &mut map);
+    seed_groups_lww(conn, &mut map);
+    seed_keyed_table_lww(
+        conn,
+        "device_custom_names",
+        "ain",
+        build_name_lww_key,
+        &mut map,
+    );
+    seed_keyed_table_lww(
+        conn,
+        "system_settings",
+        "setting_key",
+        build_setting_lww_key,
+        &mut map,
+    );
     map
 }
 
 // =============================================================================
-/// Loads persisted LWW timestamps from `automation_config`.
+/// Loads persisted sub-second LWW timestamps from `automation_config`.
 fn seed_automation_lww(conn: &Connection, out: &mut HashMap<String, f64>) {
-    let sql = "SELECT feature_name, scope_type, scope_id, CAST(strftime('%s', updated_at) AS REAL)
-               FROM automation_config WHERE updated_at IS NOT NULL";
-    let Ok(mut stmt) = conn.prepare(sql) else {
+    let sql = format!(
+        "SELECT feature_name, scope_type, scope_id, {SQL_SUBSEC_EPOCH} \
+         FROM automation_config WHERE updated_at IS NOT NULL"
+    );
+    let Ok(mut stmt) = conn.prepare(&sql) else {
         return;
     };
     let Ok(rows) = stmt.query_map([], |r| {
@@ -181,37 +224,50 @@ fn seed_automation_lww(conn: &Connection, out: &mut HashMap<String, f64>) {
 }
 
 // =============================================================================
-/// Loads persisted LWW timestamps from `software_groups`, `device_custom_names`, & `system_settings`.
-fn seed_groups_and_names_lww(conn: &Connection, out: &mut HashMap<String, f64>) {
-    if let Ok(mut stmt) = conn.prepare(
-        "SELECT group_id, CAST(strftime('%s', updated_at) AS REAL) FROM software_groups WHERE updated_at IS NOT NULL",
-    )
-        && let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<f64>>(1)?.unwrap_or(0.0)))) {
-            for (gid, ts) in rows.flatten().filter(|&(_, ts)| ts > 0.0) {
-                out.insert(build_group_lww_key(gid), ts);
-            }
-        }
-    for (sql, builder) in [
-        (
-            "SELECT ain, CAST(strftime('%s', updated_at) AS REAL) FROM device_custom_names WHERE updated_at IS NOT NULL",
-            build_name_lww_key as fn(&str) -> String,
-        ),
-        (
-            "SELECT setting_key, CAST(strftime('%s', updated_at) AS REAL) FROM system_settings WHERE updated_at IS NOT NULL",
-            build_setting_lww_key as fn(&str) -> String,
-        ),
-    ] {
-        if let Ok(mut stmt) = conn.prepare(sql)
-            && let Ok(rows) = stmt.query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, Option<f64>>(1)?.unwrap_or(0.0),
-                ))
-            })
-        {
-            for (key, ts) in rows.flatten().filter(|&(_, ts)| ts > 0.0) {
-                out.insert(builder(&key), ts);
-            }
-        }
+/// Loads persisted sub-second LWW timestamps from `software_groups`.
+fn seed_groups_lww(conn: &Connection, out: &mut HashMap<String, f64>) {
+    let sql = format!(
+        "SELECT group_id, {SQL_SUBSEC_EPOCH} FROM software_groups WHERE updated_at IS NOT NULL"
+    );
+    let Ok(mut stmt) = conn.prepare(&sql) else {
+        return;
+    };
+    let Ok(rows) = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, Option<f64>>(1)?.unwrap_or(0.0),
+        ))
+    }) else {
+        return;
+    };
+    for (gid, ts) in rows.flatten().filter(|&(_, ts)| ts > 0.0) {
+        out.insert(build_group_lww_key(gid), ts);
+    }
+}
+
+// =============================================================================
+/// Loads persisted sub-second LWW timestamps from a keyed settings/names table.
+fn seed_keyed_table_lww(
+    conn: &Connection,
+    table: &str,
+    key_col: &str,
+    builder: fn(&str) -> String,
+    out: &mut HashMap<String, f64>,
+) {
+    let sql =
+        format!("SELECT {key_col}, {SQL_SUBSEC_EPOCH} FROM {table} WHERE updated_at IS NOT NULL");
+    let Ok(mut stmt) = conn.prepare(&sql) else {
+        return;
+    };
+    let Ok(rows) = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, Option<f64>>(1)?.unwrap_or(0.0),
+        ))
+    }) else {
+        return;
+    };
+    for (key, ts) in rows.flatten().filter(|&(_, ts)| ts > 0.0) {
+        out.insert(builder(&key), ts);
     }
 }

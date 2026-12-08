@@ -11,8 +11,8 @@ use std::path::Path;
 use crate::core::constants::app_meta::{SOFTWARE_NAME, VERSION};
 use crate::core::constants::embedded_assets::DEFAULT_CONFIG_TOML;
 use crate::core::constants::fhs_paths::{
-    BINARY_PATH, CONFIG_DIR, CONFIG_FILE, DESKTOP_ENTRY_PATH, RUN_DIR, STATE_DIR,
-    XDG_AUTOSTART_PATH,
+    BINARY_PATH, CONFIG_DIR, CONFIG_FILE, DESKTOP_ENTRY_PATH, LEGACY_LIBEXEC_DIR, LEGACY_SHARE_DIR,
+    RUN_DIR, STATE_DIR, XDG_AUTOSTART_PATH,
 };
 use crate::core::constants::service_defaults::{
     BINARY_FILE_MODE, GROUP_CONFIG_MODE, SERVICE_GROUP,
@@ -21,11 +21,13 @@ use crate::core::error::{AppError, AppResult};
 use crate::core::logger::Logger;
 use crate::core::security::{
     apply_ownership_if_root, atomic_write_file, ensure_not_symlink, ensure_root_privileges,
+    stat_regular_nofollow,
 };
 use crate::setup::SetupEvent;
 use crate::setup::deps::ensure_dependencies_installed;
 pub use crate::setup::status::{
-    SetupStatusReport, get_installed_version, inspect_setup_status, is_installed,
+    SetupStatusReport, get_installed_version, has_residual_install_state, inspect_setup_status,
+    is_installed,
 };
 use crate::setup::systemd::{
     install_or_update_unit, restart_unit_after_update, stop_disable_and_remove_unit,
@@ -154,7 +156,7 @@ pub fn purge(logger: &Logger, on_event: &mut dyn FnMut(SetupEvent)) -> AppResult
 }
 
 // =============================================================================
-/// Removes binary, unit, optional desktop files, and volatile `/run/cowhome` directory.
+/// Removes binary, unit, optional desktop files, `/run/cowhome`, and legacy `02_linux` dirs.
 ///
 /// # Errors
 /// Returns [`AppError`] if stopping the unit or removing installed files fails.
@@ -164,6 +166,18 @@ fn cleanup_installed_artifacts(
 ) -> AppResult<()> {
     stop_disable_and_remove_unit(logger, on_event)?;
     remove_binary_or_symlink(Path::new(BINARY_PATH), logger, on_event)?;
+    remove_dir_if_present(
+        Path::new(LEGACY_LIBEXEC_DIR),
+        "Legacy libexec directory",
+        logger,
+        on_event,
+    )?;
+    remove_dir_if_present(
+        Path::new(LEGACY_SHARE_DIR),
+        "Legacy share directory",
+        logger,
+        on_event,
+    )?;
     remove_dir_if_present(Path::new(RUN_DIR), "Runtime directory", logger, on_event)?;
     remove_file_if_present(
         Path::new(DESKTOP_ENTRY_PATH),
@@ -283,8 +297,7 @@ fn install_default_config_if_missing(
     on_event: &mut dyn FnMut(SetupEvent),
 ) -> AppResult<()> {
     let cfg_path = Path::new(CONFIG_FILE);
-    ensure_not_symlink(cfg_path)?;
-    if cfg_path.exists() {
+    if stat_regular_nofollow(cfg_path, "Configuration path")? {
         on_event(SetupEvent::Skipped(format!(
             "Configuration preserved: {CONFIG_FILE}"
         )));

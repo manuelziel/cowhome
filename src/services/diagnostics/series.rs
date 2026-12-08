@@ -83,45 +83,49 @@ pub(super) fn load_offline_devices_from_db(db: &Database) -> Vec<Value> {
             Ok(mapped)
         })
         .unwrap_or_default();
-
     let norm_set: HashSet<String> = rows.iter().map(|(a, _, _)| normalize_ain(a)).collect();
-    let mut out = Vec::with_capacity(rows.len());
-    for (ain, name, dtype) in rows {
-        if dtype == device_types::GENERIC
-            && norm_set.contains(&format!("{}{SUBUNIT_DEFAULT_SUFFIX}", normalize_ain(&ain)))
-        {
-            continue;
-        }
-        let mut state_map = db
-            .get_latest_state_snapshot(&ain)
-            .ok()
-            .flatten()
-            .map(|(m, _)| m)
-            .unwrap_or_default();
+    rows.into_iter()
+        .filter(|(ain, _, dtype)| {
+            dtype != device_types::GENERIC
+                || !norm_set.contains(&format!("{}{SUBUNIT_DEFAULT_SUFFIX}", normalize_ain(ain)))
+        })
+        .map(|(ain, name, dtype)| build_offline_device_entry(db, ain, name, dtype))
+        .collect()
+}
+
+// =============================================================================
+/// Reconstructs a single offline Digital Twin JSON device record from SQLite.
+fn build_offline_device_entry(db: &Database, ain: String, name: String, dtype: String) -> Value {
+    let mut state_map = db
+        .log_db_opt(
+            "offline_device_snapshot",
+            db.get_latest_state_snapshot(&ain),
+        )
+        .flatten()
+        .map(|(m, _)| m)
+        .unwrap_or_default();
+    state_map
+        .entry(String::from("ain"))
+        .or_insert_with(|| json!(&ain));
+    state_map
+        .entry(String::from("device_type"))
+        .or_insert_with(|| json!(dtype));
+    if !name.is_empty() {
         state_map
-            .entry(String::from("ain"))
-            .or_insert_with(|| json!(ain));
-        state_map
-            .entry(String::from("device_type"))
-            .or_insert_with(|| json!(dtype));
-        if !name.is_empty() {
-            state_map
-                .entry(String::from("name"))
-                .or_insert_with(|| json!(name));
-        }
-        let is_thermo = matches!(
-            state_map
-                .get("device_type")
-                .and_then(Value::as_str)
-                .unwrap_or(""),
-            device_types::THERMOSTAT | device_types::THERMOSTAT_GROUP
-        ) || state_map.contains_key("error_code");
-        if is_thermo {
-            enrich_offline_thermostat(db, &ain, &mut state_map);
-        }
-        out.push(Value::Object(state_map));
+            .entry(String::from("name"))
+            .or_insert_with(|| json!(name));
     }
-    out
+    let is_thermo = matches!(
+        state_map
+            .get("device_type")
+            .and_then(Value::as_str)
+            .unwrap_or(""),
+        device_types::THERMOSTAT | device_types::THERMOSTAT_GROUP
+    ) || state_map.contains_key("error_code");
+    if is_thermo {
+        enrich_offline_thermostat(db, &ain, &mut state_map);
+    }
+    Value::Object(state_map)
 }
 
 // =============================================================================
@@ -137,31 +141,45 @@ pub(super) fn resolve_target_identifiers(twin: &Value, device_filter: Option<&st
         .and_then(Value::as_array)
         .map_or(&[][..], Vec::as_slice);
     let needle = device_filter.unwrap_or("").trim();
-
     if needle.is_empty() || needle.eq_ignore_ascii_case("all") {
-        let mut ids: Vec<String> = groups
-            .iter()
-            .filter_map(|g| g.get("id").and_then(Value::as_str))
-            .map(|id| format!("{GROUP_ID_PREFIX}{id}"))
-            .collect();
-        ids.extend(
-            devices
-                .iter()
-                .filter(|d| {
-                    matches!(
-                        d.get("device_type").and_then(Value::as_str).unwrap_or(""),
-                        device_types::THERMOSTAT
-                            | device_types::THERMOSTAT_GROUP
-                            | device_types::SWITCH
-                    )
-                })
-                .filter_map(|d| d.get("ain").and_then(Value::as_str))
-                .filter(|a| !a.is_empty())
-                .map(str::to_owned),
-        );
-        return ids;
+        return collect_all_target_identifiers(devices, groups);
     }
+    match_filtered_target_identifiers(devices, groups, needle)
+}
 
+// =============================================================================
+/// Collects all group IDs plus all thermostat and switch AINs for unfiltered diagnostics.
+fn collect_all_target_identifiers(devices: &[Value], groups: &[Value]) -> Vec<String> {
+    let mut ids: Vec<String> = groups
+        .iter()
+        .filter_map(|g| g.get("id").and_then(Value::as_str))
+        .map(|id| format!("{GROUP_ID_PREFIX}{id}"))
+        .collect();
+    ids.extend(
+        devices
+            .iter()
+            .filter(|d| {
+                matches!(
+                    d.get("device_type").and_then(Value::as_str).unwrap_or(""),
+                    device_types::THERMOSTAT
+                        | device_types::THERMOSTAT_GROUP
+                        | device_types::SWITCH
+                )
+            })
+            .filter_map(|d| d.get("ain").and_then(Value::as_str))
+            .filter(|a| !a.is_empty())
+            .map(str::to_owned),
+    );
+    ids
+}
+
+// =============================================================================
+/// Matches a user `needle` against software groups first, then individual devices.
+fn match_filtered_target_identifiers(
+    devices: &[Value],
+    groups: &[Value],
+    needle: &str,
+) -> Vec<String> {
     let needle_low = needle.to_ascii_lowercase();
     let needle_norm = normalize_ain(&needle_low);
     for grp in groups {
@@ -231,16 +249,20 @@ pub(super) fn analyze_single_entity(
         live_switches: live_switches.as_ref(),
         live_outdoor_temp,
     };
-    let hist = match database.get_device_history(&q) {
-        Ok(h) => h,
-        Err(err) => {
-            return json!({
-                "device": identifier,
-                "range": range_str,
-                "error": err.to_string(),
-            });
-        }
-    };
+    match database.get_device_history(&q) {
+        Ok(hist) => build_entity_analysis_json(database, identifier, range_str, &hist),
+        Err(err) => json!({ "device": identifier, "range": range_str, "error": err.to_string() }),
+    }
+}
+
+// =============================================================================
+/// Formats a retrieved history JSON object into a complete diagnostics entity summary.
+fn build_entity_analysis_json(
+    database: &Database,
+    identifier: &str,
+    range_str: &str,
+    hist: &Value,
+) -> Value {
     let cols: Vec<String> = hist
         .get("columns")
         .and_then(Value::as_array)
@@ -256,7 +278,6 @@ pub(super) fn analyze_single_entity(
         .and_then(Value::as_array)
         .map_or(&[][..], Vec::as_slice);
     let summary = summarize_history_points(&cols, pts);
-
     let dtype = hist
         .get("device_type")
         .and_then(Value::as_str)
@@ -268,12 +289,10 @@ pub(super) fn analyze_single_entity(
             device_types::THERMOSTAT | device_types::THERMOSTAT_GROUP
         ))
     .then(|| database.get_heating_ramp_diagnostics(identifier, None, Some(range_str)));
-
     json!({
         "device": hist.get("device").and_then(Value::as_str).unwrap_or(identifier),
         "device_type": hist.get("device_type").cloned().unwrap_or(Value::Null),
-        "range": range_str,
-        "curve_summary": summary,
+        "range": range_str, "curve_summary": summary,
         "efficiency": hist.get("efficiency").cloned().unwrap_or(Value::Null),
         "heating_forecast": hist.get("heating_forecast").cloned().unwrap_or(Value::Null),
         "energy_summary": hist.get("energy_summary").cloned().unwrap_or(Value::Null),
@@ -292,7 +311,33 @@ fn summarize_history_points(columns: &[String], points: &[Value]) -> Value {
         .enumerate()
         .map(|(i, name)| (name.as_str(), i))
         .collect();
+    let metrics = compute_watched_metric_stats(&col_idx, points);
+    let transitions = extract_transitions(&col_idx, points);
+    let tail_start = transitions.len().saturating_sub(MAX_TRANSITIONS);
+    let first_ts = points
+        .first()
+        .and_then(Value::as_array)
+        .and_then(|r| r.first())
+        .cloned()
+        .unwrap_or(Value::Null);
+    let last_ts = points
+        .last()
+        .and_then(Value::as_array)
+        .and_then(|r| r.first())
+        .cloned()
+        .unwrap_or(Value::Null);
+    json!({
+        "sample_count": points.len(), "first_timestamp": first_ts, "last_timestamp": last_ts,
+        "metrics": metrics, "state_transitions": &transitions[tail_start..],
+    })
+}
 
+// =============================================================================
+/// Computes `{start, end, min, max, avg, delta}` statistics across [`WATCHED_METRICS`].
+fn compute_watched_metric_stats(
+    col_idx: &HashMap<&str, usize>,
+    points: &[Value],
+) -> Map<String, Value> {
     let mut metrics = Map::new();
     for &metric in WATCHED_METRICS {
         let Some(&idx) = col_idx.get(metric) else {
@@ -310,39 +355,14 @@ fn summarize_history_points(columns: &[String], points: &[Value]) -> Value {
             metrics.insert(
                 metric.to_owned(),
                 json!({
-                    "start": round_decimals(first, 2),
-                    "end": round_decimals(last, 2),
-                    "min": round_decimals(min_v, 2),
-                    "max": round_decimals(max_v, 2),
-                    "avg": round_decimals(avg_v, 2),
-                    "delta": round_decimals(last - first, 2),
+                    "start": round_decimals(first, 2), "end": round_decimals(last, 2),
+                    "min": round_decimals(min_v, 2), "max": round_decimals(max_v, 2),
+                    "avg": round_decimals(avg_v, 2), "delta": round_decimals(last - first, 2),
                 }),
             );
         }
     }
-
-    let transitions = extract_transitions(&col_idx, points);
-    let tail_start = transitions.len().saturating_sub(MAX_TRANSITIONS);
-    let first_ts = points
-        .first()
-        .and_then(Value::as_array)
-        .and_then(|r| r.first())
-        .cloned()
-        .unwrap_or(Value::Null);
-    let last_ts = points
-        .last()
-        .and_then(Value::as_array)
-        .and_then(|r| r.first())
-        .cloned()
-        .unwrap_or(Value::Null);
-
-    json!({
-        "sample_count": points.len(),
-        "first_timestamp": first_ts,
-        "last_timestamp": last_ts,
-        "metrics": metrics,
-        "state_transitions": &transitions[tail_start..],
-    })
+    metrics
 }
 
 // =============================================================================

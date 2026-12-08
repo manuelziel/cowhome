@@ -202,9 +202,10 @@ pub(super) fn resolve_scope_base_temp(
         return sb;
     }
     for ain in &config.actor_ain {
-        if let Some(dev) = registry.get_device(ain)
-            && let Some(&saved) = previous_targets.get(&dev.ain)
-        {
+        let key = registry
+            .get_device(ain)
+            .map_or_else(|| normalize_ain(ain), |d| normalize_ain(&d.ain));
+        if let Some(&saved) = previous_targets.get(&key) {
             return saved;
         }
     }
@@ -235,8 +236,12 @@ pub(super) fn compute_stepdown_target(
     let start_ts = config
         .actor_ain
         .iter()
-        .filter_map(|a| registry.get_device(a))
-        .filter_map(|d| shielding_since.get(&d.ain).copied())
+        .map(|a| {
+            registry
+                .get_device(a)
+                .map_or_else(|| normalize_ain(a), |d| normalize_ain(&d.ain))
+        })
+        .filter_map(|key| shielding_since.get(&key).copied())
         .reduce(f64::min)
         .unwrap_or(now_ts);
     let dur_sec = (HUMIDITY_DURATION_MINUTES as f64) * 60.0;

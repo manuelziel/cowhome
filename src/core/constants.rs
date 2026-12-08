@@ -11,7 +11,7 @@ pub mod app_meta {
     /// Semantic version (`SemVer 2.0.0`) synchronized with `CHANGELOG.md`.
     pub const VERSION: &str = env!("CARGO_PKG_VERSION");
     /// Release date (`YYYY-MM-DD`) synchronized with `CHANGELOG.md`.
-    pub const LAST_MODIFIED: &str = "2026-11-24";
+    pub const LAST_MODIFIED: &str = "2026-12-08";
     /// Package author(s) from `Cargo.toml`.
     pub const AUTHORS: &str = env!("CARGO_PKG_AUTHORS");
     /// Short package summary displayed in CLI banners.
@@ -37,6 +37,16 @@ pub mod fhs_paths {
     pub const LOCAL_CONFIG_FILE: &str = "config.toml";
     /// Persistent application state and SQLite directory (`/var/lib/cowhome`).
     pub const STATE_DIR: &str = concat!("/var/lib/", env!("CARGO_PKG_NAME"));
+    /// Fixed FHS 3.0 SQLite database file path (`/var/lib/cowhome/cowhome.db`).
+    pub const DB_FILE: &str = concat!(
+        "/var/lib/",
+        env!("CARGO_PKG_NAME"),
+        "/",
+        env!("CARGO_PKG_NAME"),
+        ".db"
+    );
+    /// Local SQLite filename used when running uninstalled in development mode (`cowhome.db`).
+    pub const LOCAL_DB_FILE: &str = concat!(env!("CARGO_PKG_NAME"), ".db");
     /// Volatile `tmpfs` runtime directory (`/run/cowhome`).
     pub const RUN_DIR: &str = concat!("/run/", env!("CARGO_PKG_NAME"));
     /// Installed `systemd` service unit file path (`/etc/systemd/system/cowhome.service`).
@@ -53,6 +63,10 @@ pub mod fhs_paths {
     /// Optional XDG autostart entry cleaned up on uninstall.
     pub const XDG_AUTOSTART_PATH: &str =
         concat!("/etc/xdg/autostart/", env!("CARGO_PKG_NAME"), ".desktop");
+    /// Legacy `02_linux` Bash wrapper directory cleaned up during migration uninstalls.
+    pub const LEGACY_LIBEXEC_DIR: &str = concat!("/usr/local/libexec/", env!("CARGO_PKG_NAME"));
+    /// Legacy `02_linux` share directory cleaned up during migration uninstalls.
+    pub const LEGACY_SHARE_DIR: &str = concat!("/usr/local/share/", env!("CARGO_PKG_NAME"));
     /// Native `systemd-journald` Unix datagram socket.
     pub const JOURNALD_SOCKET_PATH: &str = "/run/systemd/journal/socket";
 }
@@ -245,8 +259,6 @@ pub mod service_defaults {
     pub const WORKER_STARTUP_DELAY_SECS: u64 = 2;
     /// Minimum sleep duration in seconds (`1 s`) between consecutive background worker cycles.
     pub const WORKER_MIN_SLEEP_SECS: u64 = 1;
-    /// Default relative SQLite filename inside `STATE_DIR`.
-    pub const DEFAULT_DB_FILENAME: &str = "cowhome.db";
 
     /// Public IPv4 target used for Setup TUI internet connectivity probes.
     pub const NET_PROBE_IP: &str = "1.1.1.1";
@@ -270,6 +282,16 @@ pub mod service_defaults {
     pub const ELEVATED_CONFIG_TIMEOUT_SECS: u64 = 1800;
     /// Polling interval in milliseconds for bounded subprocesses and signal waits.
     pub const SUBPROCESS_POLL_MS: u64 = 25;
+    /// Upper bound (`365d` in seconds) for interactive TUI interval prompts.
+    pub const MAX_INTERVAL_SECS: i64 = 31_536_000;
+    /// Upper bound for interactive TUI rate-limiter counter prompts.
+    pub const MAX_RATE_LIMIT_COUNT: i64 = 1_000_000;
+    /// Seconds per minute (`60`).
+    pub const SECS_PER_MINUTE_U64: u64 = 60;
+    /// Seconds per hour (`3600`).
+    pub const SECS_PER_HOUR_U64: u64 = 3_600;
+    /// Seconds per standard 24-hour day (`86400`).
+    pub const SECS_PER_DAY_U64: u64 = 86_400;
 
     /// Standard public directory permission mode (`rwxr-xr-x`).
     pub const DIR_MODE: u32 = 0o755;
@@ -301,8 +323,8 @@ pub mod database_defaults {
     pub const JOURNAL_MODE: &str = "WAL";
     /// Crash-safe fsync policy paired with `WAL` (`NORMAL` avoids double-fsync wear).
     pub const SYNCHRONOUS: &str = "NORMAL";
-    /// Lock contention busy-wait timeout in milliseconds (`30` seconds).
-    pub const BUSY_TIMEOUT_MS: u32 = 30_000;
+    /// Lock contention busy-wait timeout in milliseconds (`5` seconds).
+    pub const BUSY_TIMEOUT_MS: u32 = 5_000;
     /// Upper bound (`64 MiB`) on `-wal` file growth after checkpoints.
     pub const JOURNAL_SIZE_LIMIT_BYTES: i64 = 67_108_864;
     /// Page cache target (`16 MiB` in RAM via negative kibibytes).
@@ -334,6 +356,10 @@ pub mod diagnostics_defaults {
     pub const DISK_WARN_PERCENT: f64 = 85.0;
     /// Disk usage percentage triggering a `fail` health check (`ISA-18.2`).
     pub const DISK_FAIL_PERCENT: f64 = 95.0;
+    /// Bytes per mebibyte (`1 MiB`).
+    pub const BYTES_PER_MIB: f64 = 1_048_576.0;
+    /// Bytes per gibibyte (`1 GiB`).
+    pub const BYTES_PER_GIB: f64 = 1_073_741_824.0;
     /// Default historical aggregation window token (`24h` in CowHome).
     pub const DEFAULT_RANGE: &str = "24h";
     /// Supported historical time-range filter tokens (`assets/openapi.yaml` & history ranges).
@@ -393,12 +419,18 @@ pub mod cli_style {
     pub const SYM_ERR: &str = "✗";
     /// Informational indicator symbol.
     pub const SYM_INFO: &str = "ℹ";
+    /// Calm `ISA-18.2` active toggle indicator symbol (`●`).
+    pub const SYM_ACTIVE: &str = "●";
+    /// Calm `ISA-18.2` inactive toggle indicator symbol (`○`).
+    pub const SYM_INACTIVE: &str = "○";
     /// Decorative banner width (`63` columns).
     pub const BANNER_WIDTH: usize = 63;
     /// Left-aligned status label width (`15` chars including trailing colon).
     pub const STATUS_LABEL_WIDTH: usize = 15;
     /// Default page size for interactive CLI list pagination.
     pub const DEFAULT_PAGE_SIZE: usize = 10;
+    /// Maximum menu entries (`<= 9`) using `vim_mode` (`j`/`k`) before enabling live search.
+    pub const MENU_FILTER_THRESHOLD: usize = 9;
     /// ANSI clear-screen and cursor-home sequence for interactive TUI menus.
     pub const ANSI_CLEAR_SCREEN: &str = "\x1b[H\x1b[2J";
     /// ANSI green escape sequence.

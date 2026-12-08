@@ -37,7 +37,6 @@ use crate::models::group::format_group_id;
 use crate::models::registry::LiveSwitchTelemetry;
 
 impl Database {
-    // =========================================================================
     /// Reads the configured working electricity tariff (`EUR/kWh`, default `0.35`).
     #[must_use]
     pub fn get_electricity_price(&self) -> f64 {
@@ -50,7 +49,6 @@ impl Database {
         )
     }
 
-    // =========================================================================
     /// Validates (`0.0..=5.0 EUR/kWh`) and persists the electricity price with LWW protection.
     ///
     /// # Errors
@@ -74,7 +72,6 @@ impl Database {
         )
     }
 
-    // =========================================================================
     /// Reads the configured monthly electricity base fee (`EUR/month`, default `0.00`).
     #[must_use]
     pub fn get_electricity_base_fee(&self) -> f64 {
@@ -87,7 +84,6 @@ impl Database {
         )
     }
 
-    // =========================================================================
     /// Validates (`0.0..=500.0 EUR/month`) and persists the monthly base fee with LWW protection.
     ///
     /// # Errors
@@ -111,7 +107,6 @@ impl Database {
         )
     }
 
-    // =========================================================================
     /// Computes the [`EnergySummary`] (today, 7d, 30d, 365d + forecast) for a switch or group.
     #[must_use]
     pub fn get_energy_consumption_summary(
@@ -123,48 +118,26 @@ impl Database {
     ) -> Option<EnergySummary> {
         let trimmed = ain.trim();
         if trimmed.starts_with(GROUP_ID_PREFIX) {
-            let grp = self.get_software_group(trimmed).ok()??;
-            let gid_num = grp.get("id")?.as_str()?.parse::<i64>().ok()?;
-            let members: Vec<String> = grp
-                .get("members")?
-                .as_array()?
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect();
-            return self.aggregate_energy_for_ains(
-                &members,
-                &format_group_id(gid_num),
-                tz_name,
-                now_ts,
-                live_switches,
-            );
+            return self.get_group_energy_summary(trimmed, tz_name, now_ts, live_switches);
         }
-        let entity = self.resolve_entity(trimmed).ok()?;
+        let entity = self.log_db_opt("energy_entity", self.resolve_entity(trimmed))?;
         if entity.device_type != device_types::SWITCH {
             return None;
         }
         let eff_now = now_ts.unwrap_or_else(now_epoch_f64);
-        let start_365d = eff_now - YEAR_DAYS * SECONDS_PER_DAY;
-        let rows = self
-            .fetch_bounded_history_rows(entity.entity_id, start_365d, eff_now)
-            .ok()?;
+        let rows = self.log_db_opt(
+            "energy_history",
+            self.fetch_bounded_history_rows(
+                entity.entity_id,
+                eff_now - YEAR_DAYS * SECONDS_PER_DAY,
+                eff_now,
+            ),
+        )?;
         let mut samples: Vec<EnergySample> = rows
             .into_iter()
             .map(|(ts, map)| map_to_energy_sample(ts, &map))
             .collect();
-
-        let norm = normalize_ain(&entity.ain);
-        if let Some(live) = live_switches.and_then(|m| m.get(&norm))
-            && samples.last().is_none_or(|last| eff_now >= last.timestamp)
-        {
-            samples.push(EnergySample {
-                timestamp: eff_now,
-                present: live.present,
-                power_current_w: Some(live.power_current),
-                energy_total_wh: Some(live.energy_total),
-            });
-        }
+        append_live_switch_sample(&mut samples, &entity.ain, eff_now, live_switches);
         let eff_tz = self.resolve_home_tz_name(tz_name);
         Some(build_device_energy_summary(
             &entity.ain,
@@ -176,7 +149,32 @@ impl Database {
         ))
     }
 
-    // =========================================================================
+    /// Resolves members of `group_id` and aggregates their [`EnergySummary`] records.
+    fn get_group_energy_summary(
+        &self,
+        group_id: &str,
+        tz_name: Option<&str>,
+        now_ts: Option<f64>,
+        live_switches: Option<&HashMap<String, LiveSwitchTelemetry>>,
+    ) -> Option<EnergySummary> {
+        let grp = self.log_db_opt("energy_group", self.get_software_group(group_id))??;
+        let gid_num = grp.get("id")?.as_str()?.parse::<i64>().ok()?;
+        let members: Vec<String> = grp
+            .get("members")?
+            .as_array()?
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect();
+        self.aggregate_energy_for_ains(
+            &members,
+            &format_group_id(gid_num),
+            tz_name,
+            now_ts,
+            live_switches,
+        )
+    }
+
     /// Aggregates [`EnergySummary`] objects across `ains` (`identifier = "house"` or `"group-*"`).
     #[must_use]
     pub fn aggregate_energy_for_ains(
@@ -199,7 +197,6 @@ impl Database {
         )
     }
 
-    // =========================================================================
     /// Computes the house-wide [`EnergySummary`], prioritizing non-switchable optical grid
     /// meters (`FRITZ!Smart Energy 250`) over downstream smart plugs (`200/210`).
     #[must_use]
@@ -209,26 +206,7 @@ impl Database {
         now_ts: Option<f64>,
         live_switches: Option<&HashMap<String, LiveSwitchTelemetry>>,
     ) -> Option<EnergySummary> {
-        let raw_ains = self
-            .with_conn(|conn| {
-                let mut stmt = conn.prepare("SELECT ain FROM entities WHERE device_type = ?")?;
-                let rows = stmt
-                    .query_map(params![device_types::SWITCH], |r| r.get::<_, String>(0))?
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
-                Ok(rows)
-            })
-            .ok()?;
-        let ains = deduplicate_ains_by_norm(raw_ains);
-        let norm_set: HashSet<String> = ains.iter().map(|a| normalize_ain(a)).collect();
-        let filtered: Vec<String> = ains
-            .into_iter()
-            .filter(|a| {
-                !norm_set.contains(&format!("{}{SUBUNIT_DEFAULT_SUFFIX}", normalize_ain(a)))
-            })
-            .collect();
-        if filtered.is_empty() {
-            return None;
-        }
+        let filtered = self.query_deduped_switch_ains()?;
         let grid_meters: Vec<String> = filtered
             .iter()
             .filter(|a| self.is_grid_meter_device(a, live_switches))
@@ -248,7 +226,29 @@ impl Database {
         self.aggregate_energy_for_ains(&filtered, IDENTIFIER_HOUSE, tz_name, now_ts, live_switches)
     }
 
-    // =========================================================================
+    /// Queries all `switch` entities, deduplicating parent AINs that expose `-1` sub-units.
+    fn query_deduped_switch_ains(&self) -> Option<Vec<String>> {
+        let raw_ains = self.log_db_opt(
+            "house_switch_ains",
+            self.with_conn(|conn| {
+                let mut stmt = conn.prepare("SELECT ain FROM entities WHERE device_type = ?")?;
+                let rows = stmt
+                    .query_map(params![device_types::SWITCH], |r| r.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(rows)
+            }),
+        )?;
+        let ains = deduplicate_ains_by_norm(raw_ains);
+        let norm_set: HashSet<String> = ains.iter().map(|a| normalize_ain(a)).collect();
+        let filtered: Vec<String> = ains
+            .into_iter()
+            .filter(|a| {
+                !norm_set.contains(&format!("{}{SUBUNIT_DEFAULT_SUFFIX}", normalize_ain(a)))
+            })
+            .collect();
+        (!filtered.is_empty()).then_some(filtered)
+    }
+
     /// Resolves the effective IANA home timezone name (`Europe/Berlin` fallback).
     fn resolve_home_tz_name(&self, explicit: Option<&str>) -> String {
         if let Some(tz) = explicit
@@ -264,7 +264,6 @@ impl Database {
         TIMEZONE.to_owned()
     }
 
-    // =========================================================================
     /// Detects dedicated optical grid meters (`power_meter` without `switch`, or product `"250"`).
     fn is_grid_meter_device(
         &self,
@@ -280,7 +279,10 @@ impl Database {
                 return false;
             }
         }
-        let Some((snap, _)) = self.get_latest_state_snapshot(ain).ok().flatten() else {
+        let Some((snap, _)) = self
+            .log_db_opt("grid_meter_snapshot", self.get_latest_state_snapshot(ain))
+            .flatten()
+        else {
             return false;
         };
         let caps: Vec<String> = snap
@@ -295,6 +297,27 @@ impl Database {
             .unwrap_or_default();
         let prod = snap.get("product_name").and_then(Value::as_str);
         is_grid_meter_meta(&caps, prod)
+    }
+}
+
+// =============================================================================
+/// Appends the live in-memory telemetry sample if newer than the latest DB snapshot.
+fn append_live_switch_sample(
+    samples: &mut Vec<EnergySample>,
+    ain: &str,
+    eff_now: f64,
+    live_switches: Option<&HashMap<String, LiveSwitchTelemetry>>,
+) {
+    let norm = normalize_ain(ain);
+    if let Some(live) = live_switches.and_then(|m| m.get(&norm))
+        && samples.last().is_none_or(|last| eff_now >= last.timestamp)
+    {
+        samples.push(EnergySample {
+            timestamp: eff_now,
+            present: live.present,
+            power_current_w: Some(live.power_current),
+            energy_total_wh: Some(live.energy_total),
+        });
     }
 }
 

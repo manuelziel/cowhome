@@ -2,7 +2,7 @@
 //!
 //! Enforces Last-Write-Wins (`ignored_stale`), `300 s` Command TTL on physical relays/reboots,
 //! and automatic software-group escalation, delegating thermostat calibration & presets to
-//! [`super::device_thermostat`].
+//! `super::device_thermostat`.
 
 use std::sync::Arc;
 
@@ -13,8 +13,8 @@ use axum::response::Response;
 use serde_json::{Map, Value, json};
 
 use super::device_helpers::{
-    build_action_lww_keys, filter_group_action_members, is_action_stale, parse_bool_param,
-    parse_int_param, parse_name_param, validate_aha_action, validate_router_action,
+    apply_custom_device_name, build_action_lww_keys, filter_group_action_members, is_action_stale,
+    parse_bool_param, parse_int_param, validate_aha_action, validate_router_action,
 };
 use super::device_thermostat::{
     execute_offset_action, execute_preset_action, execute_thermostat_action,
@@ -100,6 +100,9 @@ pub async fn post_device_action(
 
 // =============================================================================
 /// Validates, LWW/TTL-checks, and executes a `ROUTER_01` TR-064 action.
+///
+/// # Errors
+/// Returns [`ApiError`] on invalid parameters or TR-064 SOAP failure.
 async fn execute_router_post(
     state: &AppState,
     device_id: &str,
@@ -116,34 +119,46 @@ async fn execute_router_post(
             "Stale router action ignored",
         ));
     }
+    dispatch_router_tr064_action(state, action, params, eff_ts).await?;
+    state.db.record_lww_mutation(&keys, eff_ts);
+    Ok(api_success(
+        json!({ "action": action, "device": device_id, "ignored_stale": false }),
+        "Router action executed",
+    ))
+}
 
+// =============================================================================
+/// Dispatches a validated `ROUTER_01` action to `FritzTr064Client` or SQLite custom-name storage.
+///
+/// # Errors
+/// Returns [`ApiError`] on TR-064 SOAP or SQLite failure.
+async fn dispatch_router_tr064_action(
+    state: &AppState,
+    action: &str,
+    params: &Map<String, Value>,
+    eff_ts: f64,
+) -> ApiResult<()> {
     match action {
         router_actions::RECONNECT => state
             .tr064
             .reconnect_internet()
             .await
-            .map_err(|e| ApiError::logged(e, &state.logger))?,
+            .map_err(|e| ApiError::logged(e, &state.logger)),
         router_actions::REBOOT => state
             .tr064
             .reboot_router()
             .await
-            .map_err(|e| ApiError::logged(e, &state.logger))?,
-        router_actions::SET_WLAN => {
-            let en = parse_bool_param(params, "enabled")?;
-            state
-                .tr064
-                .set_wlan(en)
-                .await
-                .map_err(|e| ApiError::logged(e, &state.logger))?;
-        }
-        router_actions::SET_GUEST_WLAN => {
-            let en = parse_bool_param(params, "enabled")?;
-            state
-                .tr064
-                .set_guest_wlan(en)
-                .await
-                .map_err(|e| ApiError::logged(e, &state.logger))?;
-        }
+            .map_err(|e| ApiError::logged(e, &state.logger)),
+        router_actions::SET_WLAN => state
+            .tr064
+            .set_wlan(parse_bool_param(params, "enabled")?)
+            .await
+            .map_err(|e| ApiError::logged(e, &state.logger)),
+        router_actions::SET_GUEST_WLAN => state
+            .tr064
+            .set_guest_wlan(parse_bool_param(params, "enabled")?)
+            .await
+            .map_err(|e| ApiError::logged(e, &state.logger)),
         router_actions::WAKE_ON_LAN => {
             let mac = params
                 .get("mac_address")
@@ -154,32 +169,20 @@ async fn execute_router_post(
                 .tr064
                 .wake_on_lan(mac)
                 .await
-                .map_err(|e| ApiError::logged(e, &state.logger))?;
+                .map_err(|e| ApiError::logged(e, &state.logger))
         }
         router_actions::SET_NAME => {
-            let clean = parse_name_param(params)?;
-            let name_clone = clean.clone();
-            let applied = state
-                .db
-                .run_blocking(move |db| db.set_custom_name(ROUTER_AIN, &name_clone, Some(eff_ts)))
-                .await
-                .map_err(|e| ApiError::logged(e, &state.logger))?;
-            if applied {
-                state.registry.mutate_device(ROUTER_AIN, |d| d.name = clean);
-            }
+            apply_custom_device_name(state, ROUTER_AIN, params, eff_ts).await
         }
-        _ => {}
+        _ => Ok(()),
     }
-
-    state.db.record_lww_mutation(&keys, eff_ts);
-    Ok(api_success(
-        json!({ "action": action, "device": device_id, "ignored_stale": false }),
-        "Router action executed",
-    ))
 }
 
 // =============================================================================
 /// Validates, LWW/TTL-checks, and executes an action on a single AHA Smart Home device.
+///
+/// # Errors
+/// Returns [`ApiError`] on invalid parameters, AHA gateway failure, or SQLite error.
 async fn execute_single_device_post(
     state: &AppState,
     ain: &str,
@@ -206,6 +209,9 @@ async fn execute_single_device_post(
 
 // =============================================================================
 /// Attempts to resolve `group_id` as a software group and fan out `action` across members.
+///
+/// # Errors
+/// Returns [`ApiError`] on `409 Conflict` (`set_offset`), validation error, or DB failure.
 async fn try_software_group_action(
     state: &AppState,
     group_id: &str,
@@ -215,12 +221,12 @@ async fn try_software_group_action(
     is_explicit: bool,
 ) -> ApiResult<Option<Response>> {
     let raw_id = group_id.trim_start_matches(GROUP_ID_PREFIX).to_owned();
-    let group_opt = state
+    let Some(group) = state
         .db
         .run_blocking(move |db| db.get_software_group(&raw_id))
         .await
-        .map_err(|e| ApiError::logged(e, &state.logger))?;
-    let Some(group) = group_opt else {
+        .map_err(|e| ApiError::logged(e, &state.logger))?
+    else {
         return Ok(None);
     };
     if action == device_actions::SET_OFFSET {
@@ -232,8 +238,41 @@ async fn try_software_group_action(
         .into());
     }
     validate_aha_action(action, params)?;
+    let (gid_str, targets) = extract_filtered_group_targets(state, &group, action);
+    let prefixed_gid = format!("{GROUP_ID_PREFIX}{gid_str}");
+    let keys = build_action_lww_keys(state, &prefixed_gid, action, &targets).await;
+    if eff_ts > 0.0 && is_action_stale(state, &keys, action, eff_ts, is_explicit) {
+        return Ok(Some(build_group_action_response(
+            action,
+            &gid_str,
+            targets.len(),
+            true,
+        )));
+    }
+    fan_out_group_action(state, &prefixed_gid, &targets, action, params, eff_ts).await?;
+    if eff_ts > 0.0 {
+        state.db.record_lww_mutation(&keys, eff_ts);
+    }
+    Ok(Some(build_group_action_response(
+        action,
+        &gid_str,
+        targets.len(),
+        false,
+    )))
+}
 
-    let gid_str = group.get("id").and_then(Value::as_str).unwrap_or("");
+// =============================================================================
+/// Extracts `(group_id, compatible_member_ains)` from a software-group JSON record.
+fn extract_filtered_group_targets(
+    state: &AppState,
+    group: &Value,
+    action: &str,
+) -> (String, Vec<String>) {
+    let gid_str = group
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
     let raw_members: Vec<String> = group
         .get("members")
         .and_then(Value::as_array)
@@ -244,57 +283,74 @@ async fn try_software_group_action(
                 .collect()
         })
         .unwrap_or_default();
-    let targets = filter_group_action_members(state, &raw_members, action);
-    let prefixed_gid = format!("{GROUP_ID_PREFIX}{gid_str}");
-    let keys = build_action_lww_keys(state, &prefixed_gid, action, &targets).await;
+    (
+        gid_str,
+        filter_group_action_members(state, &raw_members, action),
+    )
+}
 
-    if eff_ts > 0.0 && is_action_stale(state, &keys, action, eff_ts, is_explicit) {
-        return Ok(Some(api_success(
-            json!({
-                "action": action,
-                "group_id": gid_str,
-                "members_count": targets.len(),
-                "ignored_stale": true,
-            }),
-            "Stale group action ignored",
-        )));
-    }
-
+// =============================================================================
+/// Executes `action` across `targets` (or `set_presets` on `prefixed_gid`) and triggers engine sync.
+///
+/// # Errors
+/// Propagates [`ApiError`] if `set_presets` or member parameter validation fails.
+async fn fan_out_group_action(
+    state: &AppState,
+    prefixed_gid: &str,
+    targets: &[String],
+    action: &str,
+    params: &Map<String, Value>,
+    eff_ts: f64,
+) -> ApiResult<()> {
     if action == device_actions::SET_PRESETS {
-        execute_preset_action(state, &prefixed_gid, params, eff_ts).await?;
-    } else {
-        for member_ain in &targets {
-            if let Err(err) =
-                dispatch_aha_action(state, member_ain, action, params, eff_ts, false).await
-            {
-                if matches!(err.err, AppError::Validation(_)) {
-                    return Err(err);
-                }
-                state.logger.warning(&format!(
-                    "Action '{action}' failed on group member {member_ain}: {}",
-                    err.err
-                ));
+        return execute_preset_action(state, prefixed_gid, params, eff_ts).await;
+    }
+    for member_ain in targets {
+        if let Err(err) =
+            dispatch_aha_action(state, member_ain, action, params, eff_ts, false).await
+        {
+            if matches!(err.err, AppError::Validation(_)) {
+                return Err(err);
             }
+            state.logger.warning(&format!(
+                "Action '{action}' failed on group member {member_ain}: {}",
+                err.err
+            ));
         }
-        notify_and_evaluate_manual_action(state, &targets, action).await;
     }
+    notify_and_evaluate_manual_action(state, targets, action).await;
+    Ok(())
+}
 
-    if eff_ts > 0.0 {
-        state.db.record_lww_mutation(&keys, eff_ts);
-    }
-    Ok(Some(api_success(
+// =============================================================================
+/// Builds the standardized JSON response for software-group actions (`ignored_stale` or executed).
+fn build_group_action_response(
+    action: &str,
+    gid_str: &str,
+    members_count: usize,
+    ignored_stale: bool,
+) -> Response {
+    let msg = if ignored_stale {
+        String::from("Stale group action ignored")
+    } else {
+        format!("Group action executed on {members_count} devices")
+    };
+    api_success(
         json!({
             "action": action,
             "group_id": gid_str,
-            "members_count": targets.len(),
-            "ignored_stale": false,
+            "members_count": members_count,
+            "ignored_stale": ignored_stale,
         }),
-        &format!("Group action executed on {} devices", targets.len()),
-    )))
+        &msg,
+    )
 }
 
 // =============================================================================
 /// Routes a validated Smart Home `action` to `FritzAhaClient` and updates `StateRegistry`.
+///
+/// # Errors
+/// Returns [`ApiError`] on invalid parameters, AHA gateway failure, or SQLite error.
 async fn dispatch_aha_action(
     state: &AppState,
     ain: &str,
@@ -311,24 +367,39 @@ async fn dispatch_aha_action(
             execute_thermostat_action(state, ain, action, params, eff_ts, trigger_engine).await
         }
         device_actions::SET_PRESETS => execute_preset_action(state, ain, params, eff_ts).await,
+        device_actions::SET_NAME => apply_custom_device_name(state, ain, params, eff_ts).await,
+        device_actions::SET_OFFSET => execute_offset_action(state, ain, params, eff_ts).await,
+        _ => dispatch_aha_lighting_or_blind(state, ain, action, params).await,
+    }
+}
+
+// =============================================================================
+/// Executes `set_blind`, `set_level`, `set_color`, or `set_color_temp` on `FritzAhaClient`.
+///
+/// # Errors
+/// Returns [`ApiError`] on unknown action, parameter error, or AHA HTTP failure.
+async fn dispatch_aha_lighting_or_blind(
+    state: &AppState,
+    ain: &str,
+    action: &str,
+    params: &Map<String, Value>,
+) -> ApiResult<()> {
+    let res = match action {
         device_actions::SET_BLIND => {
-            let st = params.get("state").and_then(Value::as_str).unwrap_or("");
             state
                 .aha
-                .set_blind_state(ain, st)
+                .set_blind_state(
+                    ain,
+                    params.get("state").and_then(Value::as_str).unwrap_or(""),
+                )
                 .await
-                .map_err(|e| ApiError::logged(e, &state.logger))
         }
         device_actions::SET_LEVEL => {
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
             let lvl = parse_int_param(params, "level")?
                 .clamp(i64::from(MIN_LEVEL_PERCENT), i64::from(MAX_LEVEL_PERCENT))
                 as u8;
-            state
-                .aha
-                .set_level(ain, lvl)
-                .await
-                .map_err(|e| ApiError::logged(e, &state.logger))
+            state.aha.set_level(ain, lvl).await
         }
         device_actions::SET_COLOR => {
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -340,11 +411,7 @@ async fn dispatch_aha_action(
                 i64::from(MIN_COLOR_SATURATION),
                 i64::from(MAX_COLOR_SATURATION),
             ) as u8;
-            state
-                .aha
-                .set_color(ain, hue, sat)
-                .await
-                .map_err(|e| ApiError::logged(e, &state.logger))
+            state.aha.set_color(ain, hue, sat).await
         }
         device_actions::SET_COLOR_TEMP | device_actions::SET_COLOR_TEMP_ALIAS => {
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -352,33 +419,18 @@ async fn dispatch_aha_action(
                 i64::from(MIN_COLOR_TEMP_KELVIN),
                 i64::from(MAX_COLOR_TEMP_KELVIN),
             ) as u16;
-            state
-                .aha
-                .set_color_temperature(ain, kelvin)
-                .await
-                .map_err(|e| ApiError::logged(e, &state.logger))
+            state.aha.set_color_temperature(ain, kelvin).await
         }
-        device_actions::SET_NAME => {
-            let clean = parse_name_param(params)?;
-            let ain_owned = ain.to_owned();
-            let name_clone = clean.clone();
-            let applied = state
-                .db
-                .run_blocking(move |db| db.set_custom_name(&ain_owned, &name_clone, Some(eff_ts)))
-                .await
-                .map_err(|e| ApiError::logged(e, &state.logger))?;
-            if applied {
-                state.registry.mutate_device(ain, |d| d.name = clean);
-            }
-            Ok(())
-        }
-        device_actions::SET_OFFSET => execute_offset_action(state, ain, params, eff_ts).await,
-        _ => Err(AppError::Validation(format!("Unknown device action: {action}")).into()),
-    }
+        _ => return Err(AppError::Validation(format!("Unknown device action: {action}")).into()),
+    };
+    res.map_err(|e| ApiError::logged(e, &state.logger))
 }
 
 // =============================================================================
 /// Executes `set_switch` or `toggle_switch`, rejecting read-only power meters (`HTTP 400`).
+///
+/// # Errors
+/// Returns [`ApiError`] on read-only meter rejection, bad `state` param, or AHA error.
 async fn execute_switch_action(
     state: &AppState,
     ain: &str,
@@ -386,8 +438,7 @@ async fn execute_switch_action(
     params: &Map<String, Value>,
     trigger_engine: bool,
 ) -> ApiResult<()> {
-    let dev = state.registry.get_device(ain);
-    if let Some(ref d) = dev
+    if let Some(d) = state.registry.get_device(ain)
         && !d.capabilities.is_empty()
         && !d
             .capabilities
@@ -399,30 +450,27 @@ async fn execute_switch_action(
         ))
         .into());
     }
-    if action == device_actions::SET_SWITCH {
+    let next_on = if action == device_actions::SET_SWITCH {
         let on = parse_bool_param(params, "state")?;
         state
             .aha
             .set_switch(ain, on)
             .await
             .map_err(|e| ApiError::logged(e, &state.logger))?;
-        state.registry.mutate_device(ain, |d| {
-            if let Some(sw) = d.as_switch_mut() {
-                sw.state = on;
-            }
-        });
+        Some(on)
     } else {
         state
             .aha
             .toggle_switch(ain)
             .await
             .map_err(|e| ApiError::logged(e, &state.logger))?;
-        state.registry.mutate_device(ain, |d| {
-            if let Some(sw) = d.as_switch_mut() {
-                sw.state = !sw.state;
-            }
-        });
-    }
+        None
+    };
+    state.registry.mutate_device(ain, |d| {
+        if let Some(sw) = d.as_switch_mut() {
+            sw.state = next_on.unwrap_or(!sw.state);
+        }
+    });
     if trigger_engine {
         notify_and_evaluate_manual_action(state, &[ain.to_owned()], action).await;
     }

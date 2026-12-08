@@ -95,56 +95,64 @@ impl RawAhaDevice {
     /// Resolves CowHome's canonical `capabilities` list for this device.
     #[must_use]
     pub fn resolve_capabilities(&self, resolved_humidity: Option<f64>) -> Vec<String> {
-        let mask = self.bitmask;
-        let has_thermo = (mask & fritz_bitmask::THERMOSTAT) != 0 || self.hkr_temp.is_some();
+        let m = self.bitmask;
+        let has_thermo = (m & fritz_bitmask::THERMOSTAT) != 0 || self.hkr_temp.is_some();
         let has_temp = has_thermo
-            || (mask & fritz_bitmask::TEMPERATURE_SENSOR) != 0
+            || (m & fritz_bitmask::TEMPERATURE_SENSOR) != 0
             || self.temperature.is_some();
-        let has_bat = has_thermo || self.battery_level.is_some() || self.battery_low;
-        let has_pm = self.has_powermeter || (mask & fritz_bitmask::POWER_METER) != 0;
-        let has_sw = (mask & fritz_bitmask::SWITCH) != 0;
-        let has_hum = (mask & fritz_bitmask::HUMIDITY_SENSOR) != 0 || resolved_humidity.is_some();
-        let has_win = has_thermo || (mask & fritz_bitmask::ALARM_SENSOR) != 0;
-        let has_btn = (mask & fritz_bitmask::BUTTON) != 0 || self.has_button;
-
         let pairs = [
             (has_thermo, device_capabilities::THERMOSTAT),
-            (has_sw, device_capabilities::SWITCH),
-            (has_pm, device_capabilities::POWER_METER),
-            (has_temp, device_capabilities::TEMPERATURE_SENSOR),
-            (has_hum, device_capabilities::HUMIDITY_SENSOR),
-            (has_bat, device_capabilities::BATTERY),
-            (has_win, device_capabilities::WINDOW_DETECTION),
-            (has_btn, device_capabilities::BUTTON),
             (
-                (mask & fritz_bitmask::LIGHTBULB) != 0,
+                (m & fritz_bitmask::SWITCH) != 0,
+                device_capabilities::SWITCH,
+            ),
+            (
+                self.has_powermeter || (m & fritz_bitmask::POWER_METER) != 0,
+                device_capabilities::POWER_METER,
+            ),
+            (has_temp, device_capabilities::TEMPERATURE_SENSOR),
+            (
+                (m & fritz_bitmask::HUMIDITY_SENSOR) != 0 || resolved_humidity.is_some(),
+                device_capabilities::HUMIDITY_SENSOR,
+            ),
+            (
+                has_thermo || self.battery_level.is_some() || self.battery_low,
+                device_capabilities::BATTERY,
+            ),
+            (
+                has_thermo || (m & fritz_bitmask::ALARM_SENSOR) != 0,
+                device_capabilities::WINDOW_DETECTION,
+            ),
+            (
+                (m & fritz_bitmask::BUTTON) != 0 || self.has_button,
+                device_capabilities::BUTTON,
+            ),
+            (
+                (m & fritz_bitmask::LIGHTBULB) != 0,
                 device_capabilities::LIGHTBULB,
             ),
             (
-                (mask & fritz_bitmask::COLOR_CONTROL) != 0,
+                (m & fritz_bitmask::COLOR_CONTROL) != 0,
                 device_capabilities::COLOR_CONTROL,
             ),
             (
-                (mask & fritz_bitmask::LEVEL_CONTROL) != 0,
+                (m & fritz_bitmask::LEVEL_CONTROL) != 0,
                 device_capabilities::LEVEL_CONTROL,
             ),
+            ((m & fritz_bitmask::BLIND) != 0, device_capabilities::BLIND),
             (
-                (mask & fritz_bitmask::BLIND) != 0,
-                device_capabilities::BLIND,
-            ),
-            (
-                (mask & fritz_bitmask::ALARM_SENSOR) != 0,
+                (m & fritz_bitmask::ALARM_SENSOR) != 0,
                 device_capabilities::ALARM_SENSOR,
             ),
             (
-                (mask & fritz_bitmask::REPEATER) != 0,
+                (m & fritz_bitmask::REPEATER) != 0,
                 device_capabilities::REPEATER,
             ),
         ];
         pairs
             .into_iter()
-            .filter(|&(active, _)| active)
-            .map(|(_, cap)| cap.to_owned())
+            .filter(|&(on, _)| on)
+            .map(|(_, c)| c.to_owned())
             .collect()
     }
 }
@@ -352,7 +360,6 @@ fn cross_link_hanfun_units(map: &mut BTreeMap<String, RawAhaDevice>) {
         .iter()
         .filter_map(|(ain, d)| d.device_id.as_ref().map(|id| (id.clone(), ain.clone())))
         .collect();
-
     let pairs: Vec<(String, String)> = map
         .iter()
         .filter_map(|(ain, dev)| {
@@ -368,45 +375,39 @@ fn cross_link_hanfun_units(map: &mut BTreeMap<String, RawAhaDevice>) {
             (parent != *ain && map.contains_key(&parent)).then_some((parent, ain.clone()))
         })
         .collect();
-
     for (parent_ain, child_ain) in pairs {
-        let (Some(p_snap), Some(c_snap)) =
-            (map.get(&parent_ain).cloned(), map.get(&child_ain).cloned())
-        else {
-            continue;
-        };
-        if let Some(child) = map.get_mut(&child_ain) {
-            child.parent_ain = Some(parent_ain.clone());
-            if child.battery_level.is_none() {
-                child.battery_level = p_snap.battery_level;
-            }
-            child.battery_low = child.battery_low || p_snap.battery_low;
-            if child.product_name.is_none() {
-                child.product_name = p_snap.product_name.clone();
-            }
-            if matches!(child.fw_version.as_deref(), None | Some("" | "0.0")) {
-                child.fw_version = p_snap.fw_version.clone();
-            }
+        merge_hanfun_pair(map, &parent_ain, &child_ain);
+    }
+}
+
+// =============================================================================
+/// Copies inherited metadata onto `child_ain` and merges sub-unit telemetry onto `parent_ain`.
+fn merge_hanfun_pair(map: &mut BTreeMap<String, RawAhaDevice>, parent_ain: &str, child_ain: &str) {
+    let (Some(p_snap), Some(c_snap)) = (map.get(parent_ain).cloned(), map.get(child_ain).cloned())
+    else {
+        return;
+    };
+    if let Some(child) = map.get_mut(child_ain) {
+        child.parent_ain = Some(parent_ain.to_owned());
+        child.battery_level = child.battery_level.or(p_snap.battery_level);
+        child.battery_low = child.battery_low || p_snap.battery_low;
+        if child.product_name.is_none() {
+            child.product_name.clone_from(&p_snap.product_name);
         }
-        if p_snap.raw_bitmask == fritz_bitmask::HAN_FUN_DEVICE
-            && let Some(parent) = map.get_mut(&parent_ain)
-        {
-            parent.subunit_ain = Some(child_ain);
-            parent.bitmask |= c_snap.bitmask;
-            parent.has_powermeter = parent.has_powermeter || c_snap.has_powermeter;
-            if parent.power_mw.is_none() {
-                parent.power_mw = c_snap.power_mw;
-            }
-            if parent.energy_wh.is_none() {
-                parent.energy_wh = c_snap.energy_wh;
-            }
-            if parent.voltage.is_none() {
-                parent.voltage = c_snap.voltage;
-            }
-            if parent.switch_state.is_none() {
-                parent.switch_state = c_snap.switch_state;
-            }
+        if matches!(child.fw_version.as_deref(), None | Some("" | "0.0")) {
+            child.fw_version.clone_from(&p_snap.fw_version);
         }
+    }
+    if p_snap.raw_bitmask == fritz_bitmask::HAN_FUN_DEVICE
+        && let Some(parent) = map.get_mut(parent_ain)
+    {
+        parent.subunit_ain = Some(child_ain.to_owned());
+        parent.bitmask |= c_snap.bitmask;
+        parent.has_powermeter = parent.has_powermeter || c_snap.has_powermeter;
+        parent.power_mw = parent.power_mw.or(c_snap.power_mw);
+        parent.energy_wh = parent.energy_wh.or(c_snap.energy_wh);
+        parent.voltage = parent.voltage.or(c_snap.voltage);
+        parent.switch_state = parent.switch_state.or(c_snap.switch_state);
     }
 }
 

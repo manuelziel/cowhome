@@ -8,10 +8,12 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 
 use crate::core::constants::fhs_paths::{
-    BINARY_PATH, CONFIG_DIR, CONFIG_FILE, DESKTOP_ENTRY_PATH, STATE_DIR,
+    BINARY_PATH, CONFIG_DIR, CONFIG_FILE, DESKTOP_ENTRY_PATH, LEGACY_LIBEXEC_DIR, LEGACY_SHARE_DIR,
+    RUN_DIR, STATE_DIR, SYSTEMD_UNIT_PATH, XDG_AUTOSTART_PATH,
 };
+use crate::core::constants::service_defaults::{SERVICE_CREATE_USER, SERVICE_USER};
 use crate::core::process::run_command_captured;
-use crate::core::security::{PathPresence, probe_path_presence};
+use crate::core::security::{PathPresence, lookup_passwd_by_name, probe_path_presence};
 use crate::core::time_util::format_epoch_local_human;
 use crate::setup::deps::{DependencyReport, check_internet_connected, inspect_dependencies};
 use crate::setup::systemd::{ServiceUnitStatus, query_unit_status};
@@ -55,10 +57,34 @@ pub struct SetupStatusReport {
 }
 
 // =============================================================================
-/// Returns `true` if `/usr/local/bin/<name>` is currently installed on the system.
+/// Returns `true` if `/usr/local/bin/<name>` exists (including broken legacy symlinks).
 #[must_use]
 pub fn is_installed() -> bool {
-    Path::new(BINARY_PATH).exists()
+    fs::symlink_metadata(BINARY_PATH).is_ok()
+}
+
+// =============================================================================
+/// Returns `true` if any binary, unit/desktop starter, FHS directory, or service user remains.
+#[must_use]
+pub fn has_residual_install_state() -> bool {
+    let residual_paths = [
+        CONFIG_DIR,
+        STATE_DIR,
+        RUN_DIR,
+        SYSTEMD_UNIT_PATH,
+        DESKTOP_ENTRY_PATH,
+        XDG_AUTOSTART_PATH,
+        LEGACY_LIBEXEC_DIR,
+        LEGACY_SHARE_DIR,
+    ];
+    let service_user_exists = SERVICE_CREATE_USER
+        && SERVICE_USER != "root"
+        && lookup_passwd_by_name(SERVICE_USER).is_ok();
+    is_installed()
+        || service_user_exists
+        || residual_paths
+            .into_iter()
+            .any(|p| probe_path_presence(Path::new(p)) != PathPresence::Missing)
 }
 
 // =============================================================================
@@ -82,19 +108,15 @@ pub fn inspect_setup_status(probe_internet: bool) -> SetupStatusReport {
     let binary_installed = is_installed();
     let installed_info = binary_installed.then(|| read_installed_binary_info(bin_path));
 
-    let cfg_presence = probe_path_presence(Path::new(CONFIG_FILE));
-    let config_installed = cfg_presence == PathPresence::Accessible
-        || (cfg_presence == PathPresence::PermissionDenied && Path::new(CONFIG_DIR).exists());
-    let state_presence = probe_path_presence(Path::new(STATE_DIR));
-
     SetupStatusReport {
         binary_installed,
         installed_info,
         installed_binary_path: bin_path.to_path_buf(),
-        config_installed,
+        config_installed: probe_path_presence(Path::new(CONFIG_FILE)) != PathPresence::Missing,
         config_path: PathBuf::from(CONFIG_FILE),
-        state_dir_exists: state_presence != PathPresence::Missing,
-        desktop_entry_installed: Path::new(DESKTOP_ENTRY_PATH).exists(),
+        state_dir_exists: probe_path_presence(Path::new(STATE_DIR)) != PathPresence::Missing,
+        desktop_entry_installed: probe_path_presence(Path::new(DESKTOP_ENTRY_PATH))
+            != PathPresence::Missing,
         internet_connected: probe_internet && check_internet_connected(),
         dependencies: inspect_dependencies(),
         service: query_unit_status(),

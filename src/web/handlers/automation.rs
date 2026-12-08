@@ -241,6 +241,9 @@ fn extract_scope(
 
 // =============================================================================
 /// Extracts and validates feature map entries from a batch `PUT /api/v1/automation` body.
+///
+/// # Errors
+/// Returns [`ApiError`] (`400 Bad Request`) on unknown features, non-object configs, or empty maps.
 fn extract_batch_features(payload: &Map<String, Value>) -> ApiResult<Map<String, Value>> {
     let mut features = Map::new();
     for (raw_name, val) in payload {
@@ -269,6 +272,9 @@ fn extract_batch_features(payload: &Map<String, Value>) -> ApiResult<Map<String,
 
 // =============================================================================
 /// Extracts `(is_active, config)` from a single-feature `PUT` body (including schedule shorthands).
+///
+/// # Errors
+/// Returns [`ApiError`] (`400 Bad Request`) if neither `is_active` nor `config` is supplied.
 fn parse_single_feature_update(
     payload: &Map<String, Value>,
 ) -> ApiResult<(Option<bool>, Option<Value>)> {

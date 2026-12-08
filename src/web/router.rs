@@ -47,8 +47,23 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             Arc::clone(&state),
             docs_guard_middleware,
         ));
+    let protected_routes = build_protected_api_routes(Arc::clone(&state));
+    Router::new()
+        .merge(docs_routes)
+        .merge(protected_routes)
+        .fallback(not_found_handler)
+        .layer(DefaultBodyLimit::max(MAX_HTTP_BODY_BYTES))
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            security_headers_and_logging,
+        ))
+        .with_state(state)
+}
 
-    let protected_routes = Router::new()
+// =============================================================================
+/// Builds the API-key-protected `/api/v1/*` route tree.
+fn build_protected_api_routes(state: Arc<AppState>) -> Router<Arc<AppState>> {
+    Router::new()
         .route(STATE, get(get_state))
         .route(DEVICE_ACTION, post(post_device_action))
         .route(GROUPS, get(list_groups).post(create_group))
@@ -66,6 +81,14 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             AUTOMATION_FEATURE,
             get(get_automation_feature).put(put_automation_feature),
         )
+        .merge(build_system_api_routes())
+        .route_layer(middleware::from_fn_with_state(state, auth_middleware))
+}
+
+// =============================================================================
+/// Builds the `/api/v1/system/*` and `/api/v1/openapi.yaml` route subset.
+fn build_system_api_routes() -> Router<Arc<AppState>> {
+    Router::new()
         .route(SYSTEM_STATUS, get(get_system_status))
         .route(SYSTEM_STORAGE, get(get_system_storage))
         .route(SYSTEM_HOSTS, get(get_system_hosts))
@@ -78,21 +101,6 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route(SYSTEM_DIAGNOSTICS, get(get_system_diagnostics))
         .route(SYSTEM_AI_DIAGNOSTICS, get(get_system_diagnostics))
         .route(OPENAPI_SPEC, get(get_openapi_spec))
-        .route_layer(middleware::from_fn_with_state(
-            Arc::clone(&state),
-            auth_middleware,
-        ));
-
-    Router::new()
-        .merge(docs_routes)
-        .merge(protected_routes)
-        .fallback(not_found_handler)
-        .layer(DefaultBodyLimit::max(MAX_HTTP_BODY_BYTES))
-        .layer(middleware::from_fn_with_state(
-            Arc::clone(&state),
-            security_headers_and_logging,
-        ))
-        .with_state(state)
 }
 
 // =============================================================================

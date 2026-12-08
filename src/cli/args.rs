@@ -1,78 +1,207 @@
-//! Zero-bloat POSIX / `clig.dev` command-line argument parser and help output.
+//! Declarative `POSIX.1-2017` / `clig.dev` CLI parser built on `clap` (`derive`).
 //!
-//! Parses runtime subcommands (`daemon`, `start`, `stop`, `restart`, `status`, `test`,
-//! `diagnostics`, `config`, `validate`, `export`, `import`, `setup`, `help`, `version`),
-//! supports both `--flag value` and `--flag=value`, and delegates `setup` to [`super::setup_args`].
+//! Defines global flags (`-v`/`--verbose`, `-d`/`--debug`, `-q`/`--quiet`, `-i`/`--interactive`,
+//! `--color`, `-h`/`--help`, `-V`/`--version`), runtime subcommands, and `setup` delegation.
 
+use std::io::IsTerminal;
 use std::path::PathBuf;
+
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum, error::ErrorKind};
 
 use crate::cli::import_export::ConfigFormat;
 use crate::cli::output::write_stdout_line;
-use crate::cli::setup_args::{SetupAction, parse_setup_invocation};
-use crate::core::constants::{
-    app_meta::{NAME, SOFTWARE_NAME, VERSION},
-    diagnostics_defaults::{DEFAULT_LOG_LIMIT, MAX_LOG_LIMIT},
-    fhs_paths::SYSTEMD_UNIT_NAME,
-};
+pub use crate::cli::output::{peek_raw_flags, print_version};
+use crate::cli::setup_args::{SetupAction, SetupCliArgs};
+use crate::core::constants::app_meta::{DESCRIPTION, NAME, SYSLOG_IDENTIFIER, VERSION};
+use crate::core::constants::diagnostics_defaults::MAX_LOG_LIMIT;
+use crate::core::constants::service_defaults::CREATE_SERVICE;
 use crate::core::diagnostics::DiagnosticsQuery;
 use crate::core::error::{AppError, AppResult};
+use crate::core::logger::{ColorChoice, resolve_color_mode};
 
 // =============================================================================
-/// Parsed CLI invocation combining the target subcommand with global flags.
+/// `--color` CLI flag values mapped onto [`ColorChoice`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
+enum CliColorChoice {
+    /// Respect `NO_COLOR`, `TERM=dumb`, TTY attachment, and `debug.console_colors`.
+    #[default]
+    Auto,
+    /// Force ANSI color output on `stderr`.
+    Always,
+    /// Disable all ANSI color sequences (`--color=never`).
+    Never,
+}
+
+impl From<CliColorChoice> for ColorChoice {
+    /// Converts the `clap` [`CliColorChoice`] value into [`ColorChoice`].
+    fn from(val: CliColorChoice) -> Self {
+        match val {
+            CliColorChoice::Auto => Self::Auto,
+            CliColorChoice::Always => Self::Always,
+            CliColorChoice::Never => Self::Never,
+        }
+    }
+}
+
+// =============================================================================
+/// Shared `-f` / `--file` configuration path flag flattened across CLI commands.
+#[derive(Debug, Clone, Default, clap::Args)]
+struct FileArg {
+    /// Explicit configuration file path (`--file` / `-f`).
+    #[arg(short = 'f', long = "file", value_name = "PATH")]
+    file: Option<PathBuf>,
+}
+
+// =============================================================================
+/// Declarative root CLI definition parsed via [`clap::Parser`].
+#[derive(Debug, Parser)]
+#[command(
+    name = NAME,
+    version = VERSION,
+    about = DESCRIPTION,
+    propagate_version = true
+)]
+struct RootCli {
+    /// Optional subcommand (launches interactive Runtime TUI when omitted on a TTY).
+    #[command(subcommand)]
+    command: Option<RootSubcommand>,
+    /// Optional top-level configuration file path for interactive Runtime TUI or `--info`.
+    #[command(flatten)]
+    file_arg: FileArg,
+    /// Enable verbose `DEBUG` logging (`-v` / `--verbose` / `-d` / `--debug`).
+    #[arg(
+        short = 'v',
+        short_alias = 'd',
+        long = "verbose",
+        alias = "debug",
+        global = true
+    )]
+    debug: bool,
+    /// Suppress non-error progress notices (`-q` / `--quiet`).
+    #[arg(short = 'q', long = "quiet", global = true)]
+    quiet: bool,
+    /// Launch interactive Runtime TUI explicitly (`-i` / `--interactive`).
+    #[arg(short = 'i', long = "interactive", global = true)]
+    interactive: bool,
+    /// Control ANSI color output (`auto`, `always`, `never`).
+    #[arg(long = "color", value_enum, default_value_t = CliColorChoice::Auto, global = true)]
+    color: CliColorChoice,
+    /// Alias for `status` (`--info`).
+    #[arg(long = "info")]
+    info_flag: bool,
+}
+
+// =============================================================================
+/// Subcommands exposed on `<name> <COMMAND>`.
+#[derive(Debug, Subcommand)]
+enum RootSubcommand {
+    /// Display active configuration, service health, storage, and live device status.
+    Status(FileArg),
+    /// Probe live FritzBox `TR-064` & `AHA` credentials without daemon (`test`).
+    Test(FileArg),
+    /// Open the interactive `inquire` configuration & admin manager.
+    Config(FileArg),
+    /// Strictly validate TOML syntax, schema, security bounds, and symlinks.
+    Validate(FileArg),
+    /// Export CowHome backup (`JSON`, `YAML`) or `config.toml` (`TOML`).
+    Export {
+        /// Output serialization format (`json`, `yaml`, `toml`).
+        #[arg(long = "format", value_enum, default_value_t = ConfigFormat::Json)]
+        format: ConfigFormat,
+        /// Optional destination file path (`stdout` when omitted).
+        #[arg(short = 'o', long = "output")]
+        output: Option<PathBuf>,
+        /// Overwrite an existing destination file (`--overwrite` / `--force` / `-y`).
+        #[arg(short = 'y', long = "overwrite", alias = "force", alias = "yes")]
+        overwrite: bool,
+        #[command(flatten)]
+        file_arg: FileArg,
+    },
+    /// Validate and atomically import a `JSON`, `YAML`, or `TOML` backup.
+    Import {
+        /// Input backup file path.
+        source: PathBuf,
+        /// Overwrite existing entries or target `config.toml` (`--overwrite` / `--force` / `-y`).
+        #[arg(short = 'y', long = "overwrite", alias = "force", alias = "yes")]
+        overwrite: bool,
+        #[command(flatten)]
+        file_arg: FileArg,
+    },
+    /// Emit sanitized Universal Diagnostics Schema v1.0 JSON to `stdout`.
+    Diagnostics {
+        #[command(flatten)]
+        file_arg: FileArg,
+        /// Time window (`24h`, `7d`, `30d`, `90d`, `180d`, `365d`, `1y`, `all`).
+        #[arg(long = "range")]
+        range: Option<String>,
+        /// Maximum log entries (`1..=200`).
+        #[arg(long = "limit", value_parser = clap::value_parser!(u16).range(1..=(MAX_LOG_LIMIT as i64)))]
+        limit: Option<u16>,
+        /// Optional device or subsystem filter.
+        #[arg(long = "device")]
+        device: Option<String>,
+    },
+    /// Run foreground service loop (`systemd` `ExecStart=` target).
+    #[command(hide = !CREATE_SERVICE)]
+    Daemon(FileArg),
+    /// Start `<name>.service` via `systemctl`.
+    #[command(hide = !CREATE_SERVICE)]
+    Start,
+    /// Stop `<name>.service` via `systemctl`.
+    #[command(hide = !CREATE_SERVICE)]
+    Stop,
+    /// Restart `<name>.service` via `systemctl`.
+    #[command(hide = !CREATE_SERVICE)]
+    Restart,
+    /// Reload `<name>.service` (`SIGHUP`) via `systemctl`.
+    #[command(hide = !CREATE_SERVICE)]
+    Reload,
+    /// System installation, update, uninstall, purge, requirements, or setup status.
+    Setup(SetupCliArgs),
+    /// Print software version (`<name> <version>`) to `stdout`.
+    Version,
+}
+
+// =============================================================================
+/// Parsed CLI invocation combining the normalized [`CliCommand`] with global flags.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedCli {
     /// Selected subcommand or TUI entrypoint.
     pub command: CliCommand,
-    /// Override log threshold to `DEBUG` (`--debug`).
+    /// Override log threshold to `DEBUG` (`-v` / `--verbose` / `-d` / `--debug`).
     pub debug: bool,
-    /// Suppress non-error status output (`--quiet` / `-q`).
+    /// Suppress non-error status output (`-q` / `--quiet`).
     pub quiet: bool,
+    /// ANSI color mode (`--color=auto|always|never`).
+    pub color: ColorChoice,
 }
 
 // =============================================================================
-/// Top-level parsed CLI command dispatched by `main`.
+/// Normalized top-level CLI command dispatched by `main`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CliCommand {
-    /// Launch interactive runtime TUI menu (no arguments or `--interactive` / `-i`).
-    InteractiveMenu,
-    /// Run foreground service loop (`daemon` / `--daemon` / `-d`, `systemd` `ExecStart=`).
-    Daemon {
-        /// Optional explicit configuration file (`--file <path>`).
-        config_file: Option<PathBuf>,
-    },
+    /// Launch interactive Runtime TUI menu (no arguments or `-i` / `--interactive`).
+    InteractiveMenu(Option<PathBuf>),
+    /// Run foreground service loop (`daemon`).
+    Daemon(Option<PathBuf>),
     /// Start `<name>.service` via `systemctl`.
     Start,
     /// Stop `<name>.service` via `systemctl`.
     Stop,
     /// Restart `<name>.service` via `systemctl`.
     Restart,
-    /// Display configuration, service, storage, and device status (`status` / `--info`).
-    Status {
-        /// Optional explicit configuration file (`--file <path>`).
-        config_file: Option<PathBuf>,
-    },
+    /// Reload `<name>.service` (`SIGHUP`) via `systemctl`.
+    Reload,
+    /// Display configuration, service, storage, and live device status (`status` / `--info`).
+    Status(Option<PathBuf>),
     /// Probe live FritzBox `TR-064` & `AHA` credentials without daemon (`test`).
-    Test {
-        /// Optional explicit configuration file (`--file <path>`).
-        config_file: Option<PathBuf>,
-    },
+    Test(Option<PathBuf>),
     /// Emit sanitized Universal Diagnostics Schema v1.0 JSON to `stdout`.
-    Diagnostics {
-        /// Optional explicit configuration file (`--file <path>`).
-        config_file: Option<PathBuf>,
-        /// Optional query filter parameters (`--range`, `--limit`, `--device`).
-        query: DiagnosticsQuery,
-    },
-    /// Open interactive configuration & sysadmin editor (`config`).
-    Config {
-        /// Optional explicit configuration file (`--file <path>`).
-        config_file: Option<PathBuf>,
-    },
+    Diagnostics(Option<PathBuf>, DiagnosticsQuery),
+    /// Open interactive configuration & admin editor (`config`).
+    Config(Option<PathBuf>),
     /// Strictly validate TOML syntax, schema, security bounds, and symlinks.
-    Validate {
-        /// Optional explicit configuration file (`--file <path>`).
-        config_file: Option<PathBuf>,
-    },
+    Validate(Option<PathBuf>),
     /// Export CowHome backup (`JSON`, `YAML`) or `config.toml` (`TOML`).
     Export {
         /// Serialization format (`json`, `yaml`, `toml`).
@@ -84,7 +213,7 @@ pub enum CliCommand {
         /// Optional explicit source configuration file (`--file <path>`).
         config_file: Option<PathBuf>,
     },
-    /// Validate and atomically import a CowHome backup or `config.toml`.
+    /// Validate and atomically import `JSON`, `YAML`, or `TOML` backup/configuration.
     Import {
         /// Input backup file path.
         source: PathBuf,
@@ -95,388 +224,235 @@ pub enum CliCommand {
     },
     /// System installation, update, uninstall, purge, requirements, or setup status.
     Setup(SetupAction),
-    /// Print general CLI usage help.
-    Help,
-    /// Print binary name and semantic version to `stdout`.
+    /// Render pre-formatted `clap` help text to `stdout` (`0`).
+    Help(String),
+    /// Print binary name and semantic version to `stdout` (`0`).
     Version,
+}
+
+// =============================================================================
+/// Builds the root [`clap::Command`] with the canonical `journalctl` footer.
+fn build_root_command() -> clap::Command {
+    RootCli::command().after_help(format!("Logs: journalctl -t {SYSLOG_IDENTIFIER} -f"))
+}
+
+// =============================================================================
+/// Formats a `clap` [`clap::builder::StyledStr`] honoring `--color`, `NO_COLOR`, and `stdout` TTY.
+fn format_clap_styled(styled: &clap::builder::StyledStr, color: ColorChoice) -> String {
+    if resolve_color_mode(true, std::io::stdout().is_terminal(), color) {
+        styled.ansi().to_string()
+    } else {
+        styled.to_string()
+    }
 }
 
 // =============================================================================
 /// Parses command-line arguments (excluding `argv[0]`) into a [`ParsedCli`].
 ///
 /// # Errors
-/// Returns [`AppError::Usage`] on unknown subcommands, unknown flags, or missing values.
+/// Returns [`AppError::Usage`] (exit code `2`) on invalid flags, values, or subcommands.
 pub fn parse_cli_args(args: &[String]) -> AppResult<ParsedCli> {
-    if args.first().map(String::as_str) == Some("setup") {
-        let setup = parse_setup_invocation(&args[1..])?;
-        return Ok(ParsedCli {
-            command: CliCommand::Setup(setup.action),
-            debug: setup.debug,
-            quiet: setup.quiet,
-        });
-    }
-    let normalized = expand_inline_equals_flags(args);
-    let (mut debug, mut quiet, mut interactive) = (false, false, false);
-    let mut filtered = Vec::with_capacity(normalized.len());
-
-    for token in normalized {
-        match token.as_str() {
-            "--debug" => debug = true,
-            "--quiet" | "-q" => quiet = true,
-            "--interactive" | "-i" => interactive = true,
-            _ => filtered.push(token),
-        }
-    }
-    let command = parse_filtered_command(&filtered, interactive)?;
+    let (_, pre_color) = peek_raw_flags(args);
+    let argv = std::iter::once(NAME.to_owned()).chain(args.iter().cloned());
+    let root = match build_root_command()
+        .try_get_matches_from(argv)
+        .and_then(|m| RootCli::from_arg_matches(&m))
+    {
+        Ok(parsed) => parsed,
+        Err(err) => return map_clap_error(&err, pre_color),
+    };
+    let color = ColorChoice::from(root.color);
+    let command = normalize_root_command(
+        root.command,
+        root.file_arg.file,
+        root.interactive,
+        root.info_flag,
+    )?;
     Ok(ParsedCli {
         command,
-        debug,
-        quiet,
+        debug: root.debug,
+        quiet: root.quiet,
+        color,
     })
 }
 
 // =============================================================================
-/// Splits `--flag=value` (and `-f=value` / `-o=value`) tokens into `[flag, value]` pairs.
-fn expand_inline_equals_flags(args: &[String]) -> Vec<String> {
-    let mut out = Vec::with_capacity(args.len() + 2);
-    for token in args {
-        if let Some((flag, val)) = token.split_once('=')
-            && matches!(
-                flag,
-                "--file"
-                    | "-f"
-                    | "--format"
-                    | "--output"
-                    | "-o"
-                    | "--range"
-                    | "--limit"
-                    | "--device"
-            )
-        {
-            out.push(flag.to_owned());
-            out.push(val.to_owned());
-            continue;
-        }
-        out.push(token.clone());
-    }
-    out
-}
-
-// =============================================================================
-/// Dispatches the primary runtime subcommand token from `filtered` arguments.
+/// Maps `clap` `--help` / `--version` display signals to exit-`0` commands and errors to `Usage`.
 ///
 /// # Errors
-/// Returns [`AppError::Usage`] on conflicting `--interactive` or unknown options.
-fn parse_filtered_command(filtered: &[String], interactive: bool) -> AppResult<CliCommand> {
-    let Some(first) = filtered.first().map(String::as_str) else {
-        return Ok(CliCommand::InteractiveMenu);
+/// Returns [`AppError::Usage`] for all genuine CLI syntax or value errors.
+fn map_clap_error(err: &clap::Error, color: ColorChoice) -> AppResult<ParsedCli> {
+    let ok_cmd = |command| ParsedCli {
+        command,
+        debug: false,
+        quiet: false,
+        color,
     };
-    if matches!(first, "help" | "--help" | "-h") {
-        return Ok(CliCommand::Help);
-    }
-    if matches!(first, "version" | "--version" | "-V" | "-v") {
-        return Ok(CliCommand::Version);
-    }
-    if interactive {
-        return Err(AppError::Usage(format!(
-            "'--interactive' cannot be combined with '{first}'"
-        )));
-    }
-    let rest = &filtered[1..];
-    match first {
-        "start" => parse_flagless_cmd("start", rest, CliCommand::Start),
-        "stop" => parse_flagless_cmd("stop", rest, CliCommand::Stop),
-        "restart" => parse_flagless_cmd("restart", rest, CliCommand::Restart),
-        "diagnostics" => parse_diagnostics_args(rest),
-        "export" => parse_export_args(rest),
-        "import" => parse_import_args(rest),
-        other => parse_file_backed_command(other, rest),
-    }
-}
-
-// =============================================================================
-/// Dispatches subcommands accepting `--file <path>` (`daemon`, `status`, `test`, `config`, `validate`).
-///
-/// # Errors
-/// Returns [`AppError::Usage`] on unknown commands or invalid flags.
-fn parse_file_backed_command(first: &str, rest: &[String]) -> AppResult<CliCommand> {
-    match first {
-        "daemon" | "--daemon" | "-d" => {
-            map_file_cmd("daemon", rest, |f| CliCommand::Daemon { config_file: f })
-        }
-        "status" | "--info" => {
-            map_file_cmd("status", rest, |f| CliCommand::Status { config_file: f })
-        }
-        "test" => map_file_cmd("test", rest, |f| CliCommand::Test { config_file: f }),
-        "config" => map_file_cmd("config", rest, |f| CliCommand::Config { config_file: f }),
-        "validate" => map_file_cmd("validate", rest, |f| CliCommand::Validate {
-            config_file: f,
-        }),
-        unknown => Err(AppError::Usage(format!(
-            "Unknown command or option '{unknown}'"
-        ))),
-    }
-}
-
-// =============================================================================
-/// Parses subcommands that accept only `-h` / `--help` (`start`, `stop`, `restart`).
-///
-/// # Errors
-/// Returns [`AppError::Usage`] if unexpected arguments are passed.
-fn parse_flagless_cmd(name: &str, args: &[String], cmd: CliCommand) -> AppResult<CliCommand> {
-    if args.iter().any(|a| matches!(a.as_str(), "--help" | "-h")) {
-        return Ok(CliCommand::Help);
-    }
-    if let Some(extra) = args.first() {
-        return Err(AppError::Usage(format!(
-            "Unexpected option '{extra}' for '{name}'"
-        )));
-    }
-    Ok(cmd)
-}
-
-// =============================================================================
-/// Parses optional `--file <path>` (`-f <path>`) or `--help` (`-h`) on runtime commands.
-///
-/// # Errors
-/// Returns [`AppError::Usage`] on missing `--file` value or unexpected option.
-fn map_file_cmd<F>(cmd_name: &str, args: &[String], ctor: F) -> AppResult<CliCommand>
-where
-    F: FnOnce(Option<PathBuf>) -> CliCommand,
-{
-    let mut config_file: Option<PathBuf> = None;
-    let mut idx = 0;
-    while idx < args.len() {
-        match args[idx].as_str() {
-            "--help" | "-h" => return Ok(CliCommand::Help),
-            "--file" | "-f" => {
-                config_file = Some(PathBuf::from(next_flag_value(args, idx, "--file")?));
-                idx += 2;
-            }
-            other => {
-                return Err(AppError::Usage(format!(
-                    "Unexpected option '{other}' for '{cmd_name}'"
-                )));
-            }
-        }
-    }
-    Ok(ctor(config_file))
-}
-
-// =============================================================================
-/// Parses `diagnostics [--file <cfg>] [--range <...>] [--limit <1..200>] [--device <id>]`.
-///
-/// # Errors
-/// Returns [`AppError::Usage`] on malformed options or out-of-bounds `--limit`.
-fn parse_diagnostics_args(args: &[String]) -> AppResult<CliCommand> {
-    let mut config_file: Option<PathBuf> = None;
-    let mut query = DiagnosticsQuery::default();
-    let mut idx = 0;
-
-    while idx < args.len() {
-        match args[idx].as_str() {
-            "--help" | "-h" => return Ok(CliCommand::Help),
-            flag @ ("--file" | "-f" | "--range" | "--limit" | "--device") => {
-                let val = next_flag_value(args, idx, flag)?;
-                apply_diagnostics_flag(flag, val, &mut config_file, &mut query)?;
-                idx += 2;
-            }
-            other => {
-                return Err(AppError::Usage(format!(
-                    "Unexpected option '{other}' for 'diagnostics'"
-                )));
-            }
-        }
-    }
-    Ok(CliCommand::Diagnostics { config_file, query })
-}
-
-// =============================================================================
-/// Applies a single valued option onto `diagnostics` CLI state.
-///
-/// # Errors
-/// Returns [`AppError::Usage`] if `--limit` is not an integer in `1..=200`.
-fn apply_diagnostics_flag(
-    flag: &str,
-    val: &str,
-    config_file: &mut Option<PathBuf>,
-    query: &mut DiagnosticsQuery,
-) -> AppResult<()> {
-    match flag {
-        "--file" | "-f" => *config_file = Some(PathBuf::from(val)),
-        "--range" => query.range = Some(val.to_owned()),
-        "--device" => query.device = Some(val.to_owned()),
+    match err.kind() {
+        ErrorKind::DisplayHelp | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand => Ok(ok_cmd(
+            CliCommand::Help(format_clap_styled(&err.render(), color)),
+        )),
+        ErrorKind::DisplayVersion => Ok(ok_cmd(CliCommand::Version)),
         _ => {
-            let parsed: usize = val.parse().map_err(|_| {
-                AppError::Usage(format!(
-                    "Invalid '--limit' integer '{val}' (expected 1..{MAX_LOG_LIMIT})"
-                ))
-            })?;
-            if !(1..=MAX_LOG_LIMIT).contains(&parsed) {
-                return Err(AppError::Usage(format!(
-                    "'--limit' must be between 1 and {MAX_LOG_LIMIT}"
-                )));
-            }
-            query.limit = Some(parsed);
+            let msg = err.to_string();
+            let line = msg.lines().next().unwrap_or("Invalid CLI arguments");
+            Err(AppError::Usage(
+                line.trim_start_matches("error: ").to_owned(),
+            ))
         }
     }
-    Ok(())
 }
 
 // =============================================================================
-/// Parses `export [--format json|yaml|toml] [--output <file>] [--overwrite] [--file <cfg>]`.
+/// Normalizes parsed [`RootSubcommand`] variants into [`CliCommand`].
 ///
 /// # Errors
-/// Returns [`AppError::Usage`] on unsupported formats, missing values, or unknown flags.
-fn parse_export_args(args: &[String]) -> AppResult<CliCommand> {
-    let mut format = ConfigFormat::default();
-    let (mut output, mut config_file, mut overwrite, mut idx) = (None, None, false, 0);
+/// Returns [`AppError::Usage`] on conflicting flags or disabled service commands.
+fn normalize_root_command(
+    sub: Option<RootSubcommand>,
+    top_file: Option<PathBuf>,
+    interactive: bool,
+    info_flag: bool,
+) -> AppResult<CliCommand> {
+    if info_flag && sub.is_some() {
+        return Err(AppError::Usage(
+            "'--info' cannot be combined with another subcommand".into(),
+        ));
+    }
+    let Some(cmd) = sub else {
+        return Ok(if info_flag {
+            CliCommand::Status(top_file)
+        } else {
+            CliCommand::InteractiveMenu(top_file)
+        });
+    };
+    if interactive && !matches!(cmd, RootSubcommand::Setup(_)) {
+        return Err(AppError::Usage(
+            "'--interactive' cannot be combined with an explicit subcommand".into(),
+        ));
+    }
+    convert_subcommand(cmd, top_file)
+}
 
-    while idx < args.len() {
-        match args[idx].as_str() {
-            "--help" | "-h" => return Ok(CliCommand::Help),
-            "--overwrite" => {
-                overwrite = true;
-                idx += 1;
-            }
-            flag @ ("--format" | "--output" | "-o" | "--file" | "-f") => {
-                let val = next_flag_value(args, idx, flag)?;
-                apply_export_value_flag(flag, val, &mut format, &mut output, &mut config_file)?;
-                idx += 2;
-            }
-            other => {
-                return Err(AppError::Usage(format!(
-                    "Unexpected export option '{other}'"
-                )));
-            }
+// =============================================================================
+/// Rejects `--file` passed both before and after a subcommand.
+///
+/// # Errors
+/// Returns [`AppError::Usage`] if both `top_file` and `sub_file` are `Some`.
+fn merge_file(top_file: Option<PathBuf>, sub_file: Option<PathBuf>) -> AppResult<Option<PathBuf>> {
+    match (top_file, sub_file) {
+        (Some(_), Some(_)) => Err(AppError::Usage(
+            "'--file' cannot be specified both before and after a subcommand".into(),
+        )),
+        (top, sub) => Ok(sub.or(top)),
+    }
+}
+
+// =============================================================================
+/// Converts a non-empty [`RootSubcommand`] into its [`CliCommand`] counterpart.
+///
+/// # Errors
+/// Returns [`AppError::Usage`] on conflicting `--file` or disabled service commands.
+fn convert_subcommand(cmd: RootSubcommand, top_file: Option<PathBuf>) -> AppResult<CliCommand> {
+    match cmd {
+        RootSubcommand::Status(fa) => Ok(CliCommand::Status(merge_file(top_file, fa.file)?)),
+        RootSubcommand::Test(fa) => Ok(CliCommand::Test(merge_file(top_file, fa.file)?)),
+        RootSubcommand::Config(fa) => Ok(CliCommand::Config(merge_file(top_file, fa.file)?)),
+        RootSubcommand::Validate(fa) => Ok(CliCommand::Validate(merge_file(top_file, fa.file)?)),
+        RootSubcommand::Diagnostics {
+            file_arg,
+            range,
+            limit,
+            device,
+        } => Ok(CliCommand::Diagnostics(
+            merge_file(top_file, file_arg.file)?,
+            DiagnosticsQuery {
+                range,
+                limit: limit.map(usize::from),
+                device,
+            },
+        )),
+        RootSubcommand::Setup(s) if top_file.is_none() => Ok(CliCommand::Setup(s.into_action()?)),
+        RootSubcommand::Version if top_file.is_none() => Ok(CliCommand::Version),
+        RootSubcommand::Setup(_) | RootSubcommand::Version => Err(AppError::Usage(
+            "'--file' cannot be combined with 'setup' or 'version'".into(),
+        )),
+        other @ (RootSubcommand::Export { .. } | RootSubcommand::Import { .. }) => {
+            convert_backup_subcommand(other, top_file)
         }
+        service_cmd => convert_service_subcommand(service_cmd, top_file),
     }
-    Ok(CliCommand::Export {
-        format,
-        output,
-        overwrite,
-        config_file,
-    })
 }
 
 // =============================================================================
-/// Applies `--format`, `--output`, `--file`, or legacy `-f <json|yaml|toml>` on `export`.
+/// Maps `export` and `import` subcommands into [`CliCommand`].
 ///
 /// # Errors
-/// Returns [`AppError::Usage`] if `--format` receives an unrecognized format token.
-fn apply_export_value_flag(
-    flag: &str,
-    val: &str,
-    format: &mut ConfigFormat,
-    output: &mut Option<PathBuf>,
-    config_file: &mut Option<PathBuf>,
-) -> AppResult<()> {
-    match flag {
-        "--format" => *format = ConfigFormat::parse_flag(val)?,
-        "--output" | "-o" => *output = Some(PathBuf::from(val)),
-        "-f" if matches!(
-            val.to_ascii_lowercase().as_str(),
-            "json" | "yaml" | "yml" | "toml"
-        ) =>
-        {
-            *format = ConfigFormat::parse_flag(val)?;
-        }
-        _ => *config_file = Some(PathBuf::from(val)),
+/// Returns [`AppError::Usage`] if `--file` was provided twice.
+fn convert_backup_subcommand(
+    cmd: RootSubcommand,
+    top_file: Option<PathBuf>,
+) -> AppResult<CliCommand> {
+    match cmd {
+        RootSubcommand::Export {
+            format,
+            output,
+            overwrite,
+            file_arg,
+        } => Ok(CliCommand::Export {
+            format,
+            output,
+            overwrite,
+            config_file: merge_file(top_file, file_arg.file)?,
+        }),
+        RootSubcommand::Import {
+            source,
+            overwrite,
+            file_arg,
+        } => Ok(CliCommand::Import {
+            source,
+            overwrite,
+            config_file: merge_file(top_file, file_arg.file)?,
+        }),
+        _ => Ok(CliCommand::InteractiveMenu(top_file)),
     }
-    Ok(())
 }
 
 // =============================================================================
-/// Parses `import <source_file> [--overwrite] [--file <target_cfg>]`.
+/// Converts `daemon` / `start` / `stop` / `restart` / `reload`, guarding on [`CREATE_SERVICE`].
 ///
 /// # Errors
-/// Returns [`AppError::Usage`] if `<source_file>` is missing or unknown flags are passed.
-fn parse_import_args(args: &[String]) -> AppResult<CliCommand> {
-    let (mut source, mut config_file, mut overwrite, mut idx) = (None, None, false, 0);
-
-    while idx < args.len() {
-        match args[idx].as_str() {
-            "--help" | "-h" => return Ok(CliCommand::Help),
-            "--overwrite" => {
-                overwrite = true;
-                idx += 1;
-            }
-            "--file" | "-f" => {
-                config_file = Some(PathBuf::from(next_flag_value(args, idx, "--file")?));
-                idx += 2;
-            }
-            arg if !arg.starts_with('-') && source.is_none() => {
-                source = Some(PathBuf::from(arg));
-                idx += 1;
-            }
-            other => {
-                return Err(AppError::Usage(format!(
-                    "Unexpected import option '{other}'"
-                )));
-            }
-        }
+/// Returns [`AppError::Usage`] when `CREATE_SERVICE` is `false` or `--file` conflicts.
+fn convert_service_subcommand(
+    cmd: RootSubcommand,
+    top_file: Option<PathBuf>,
+) -> AppResult<CliCommand> {
+    if !CREATE_SERVICE {
+        return Err(AppError::Usage(format!(
+            "'{NAME}' is an on-demand CLI tool without a background systemd service"
+        )));
     }
-    let source = source
-        .ok_or_else(|| AppError::Usage(format!("'{NAME} import <file>' requires a file path")))?;
-    Ok(CliCommand::Import {
-        source,
-        overwrite,
-        config_file,
-    })
-}
-
-// =============================================================================
-/// Fetches the value argument immediately following `flag_name` at `idx + 1`.
-///
-/// # Errors
-/// Returns [`AppError::Usage`] if `idx + 1` is missing, empty, or starts with `'-'`.
-fn next_flag_value<'a>(args: &'a [String], idx: usize, flag_name: &str) -> AppResult<&'a str> {
-    match args.get(idx + 1) {
-        Some(val) if !val.is_empty() && !val.starts_with('-') => Ok(val.as_str()),
-        _ => Err(AppError::Usage(format!(
-            "Option '{flag_name}' requires a value argument"
-        ))),
+    if let RootSubcommand::Daemon(fa) = cmd {
+        return Ok(CliCommand::Daemon(merge_file(top_file, fa.file)?));
+    }
+    if top_file.is_some() {
+        return Err(AppError::Usage(
+            "'--file' cannot be combined with service unit control commands".into(),
+        ));
+    }
+    match cmd {
+        RootSubcommand::Start => Ok(CliCommand::Start),
+        RootSubcommand::Stop => Ok(CliCommand::Stop),
+        RootSubcommand::Restart => Ok(CliCommand::Restart),
+        RootSubcommand::Reload => Ok(CliCommand::Reload),
+        _ => Ok(CliCommand::InteractiveMenu(None)),
     }
 }
 
 // =============================================================================
-/// Writes `<name> <version>` to `stdout` without panicking on closed pipes (`EPIPE`).
-pub fn print_version() {
-    write_stdout_line(&format!("{NAME} {VERSION}"));
-}
-
-// =============================================================================
-/// Writes general CLI usage documentation (`<= 78` cols) consistently to `stdout`.
-pub fn print_help() {
-    write_stdout_line(&format!(
-        "\
-═══ {SOFTWARE_NAME} v{VERSION} ═══
-
-Usage: {NAME} [ACTION] [OPTIONS]
-
-Actions:
-  status, --info                Show service, storage, & live device status
-  test [--file <path>]          Test FritzBox TR-064 & AHA credentials
-  config [--file <path>]        Open interactive configuration & admin menu
-  validate [--file <path>]      Validate configuration syntax & security
-  export [--format F] [-o FILE] Export backup (json, yaml) or config (toml)
-  import <file> [--overwrite]   Import CowHome backup or configuration
-  diagnostics [options]         Emit sanitized JSON diagnostics (Schema v1.0)
-  daemon [--file <path>]        Run foreground daemon (systemd target)
-  start | stop | restart        Control {SYSTEMD_UNIT_NAME} via systemctl
-  setup [ACTION]                Install, update, uninstall, or purge
-  help, --help, -h              Show this help
-  version, --version, -v        Show version information
-
-Options:
-  --file, -f <path>             Use explicit configuration file path
-  --range <window>              Range: 24h|7d|30d|90d|180d|365d|1y|all
-  --limit <1..{MAX_LOG_LIMIT}>              Diagnostics log line limit (default: {DEFAULT_LOG_LIMIT})
-  --device <filter>             Diagnostics optional device filter
-  --interactive, -i             Launch interactive runtime menu
-  --quiet, -q                   Suppress non-error output
-  --debug                       Enable debug output
-
-Logs: sudo journalctl -u {SYSTEMD_UNIT_NAME} -f"
-    ));
+/// Writes general CLI usage documentation generated by `clap` to `stdout`.
+pub fn print_help(color: ColorChoice) {
+    let mut cmd = build_root_command();
+    let rendered = format_clap_styled(&cmd.render_help(), color);
+    write_stdout_line(rendered.trim_end());
 }

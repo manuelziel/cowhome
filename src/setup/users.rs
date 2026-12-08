@@ -107,6 +107,11 @@ fn create_secure_dir(
             "Directory created: {}",
             dir.display()
         )));
+    } else if !dir.is_dir() {
+        return Err(AppError::Setup(format!(
+            "FHS directory path '{}' exists as a non-directory",
+            dir.display()
+        )));
     }
     fs::set_permissions(dir, Permissions::from_mode(mode))
         .map_err(|err| AppError::io(format!("Failed chmod on '{}'", dir.display()), err))?;

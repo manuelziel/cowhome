@@ -33,6 +33,9 @@ pub(super) struct UpsertParams<'a> {
 
 // =============================================================================
 /// Loads and harmonizes all 7 feature rows for `(norm_type, norm_id)` on `conn`.
+///
+/// # Errors
+/// Returns [`AppError::Database`] if querying `automation_config` fails.
 pub(super) fn load_scope_configs_on(
     conn: &Connection,
     norm_type: &str,
@@ -160,6 +163,9 @@ pub(super) fn parse_preheat_bool(val: &Value) -> bool {
 
 // =============================================================================
 /// Executes a single feature upsert + optional `Pre-Heat` mirror on `conn`.
+///
+/// # Errors
+/// Returns [`AppError`] if SQLite statement execution or JSON serialization fails.
 pub(super) fn execute_feature_upsert_on(
     conn: &Connection,
     p: &UpsertParams<'_>,
@@ -204,6 +210,9 @@ type PreparedUpsert = (Option<bool>, Option<Map<String, Value>>);
 
 // =============================================================================
 /// Synchronizes `enabled`, merges `HeatingSchedule`/`AdaptiveStart` maps, and strips legacy keys.
+///
+/// # Errors
+/// Returns [`AppError`] if loading existing feature JSON from `automation_config` fails.
 fn prepare_config_for_upsert(
     conn: &Connection,
     feature: &str,
@@ -253,6 +262,9 @@ fn prepare_config_for_upsert(
 
 // =============================================================================
 /// Runs the `INSERT ... ON CONFLICT DO UPDATE` statement for `automation_config`.
+///
+/// # Errors
+/// Returns [`AppError::Database`] if JSON serialization or SQLite execution fails.
 fn run_upsert_statement(
     conn: &Connection,
     feature: &str,
@@ -268,7 +280,7 @@ fn run_upsert_statement(
                 .map_err(|e| AppError::Database(format!("Config serialize failed: {e}")))?;
             conn.execute(
                 "INSERT INTO automation_config (feature_name, scope_type, scope_id, is_active, config_json, updated_at)
-                 VALUES (?, ?, ?, ?, ?, datetime(?, 'unixepoch'))
+                 VALUES (?, ?, ?, ?, ?, datetime(?, 'unixepoch', 'subsec'))
                  ON CONFLICT(feature_name, scope_type, scope_id) DO UPDATE
                  SET is_active = excluded.is_active, config_json = excluded.config_json, updated_at = excluded.updated_at",
                 params![feature, scope_type, scope_id, i64::from(act), s, eff_ts],
@@ -277,7 +289,7 @@ fn run_upsert_statement(
         (Some(act), None) => {
             conn.execute(
                 "INSERT INTO automation_config (feature_name, scope_type, scope_id, is_active, updated_at)
-                 VALUES (?, ?, ?, ?, datetime(?, 'unixepoch'))
+                 VALUES (?, ?, ?, ?, datetime(?, 'unixepoch', 'subsec'))
                  ON CONFLICT(feature_name, scope_type, scope_id) DO UPDATE
                  SET is_active = excluded.is_active,
                      config_json = CASE WHEN json_valid(config_json) AND json_type(config_json, '$.enabled') IS NOT NULL
@@ -292,7 +304,7 @@ fn run_upsert_statement(
                 .map_err(|e| AppError::Database(format!("Config serialize failed: {e}")))?;
             conn.execute(
                 "INSERT INTO automation_config (feature_name, scope_type, scope_id, config_json, updated_at)
-                 VALUES (?, ?, ?, ?, datetime(?, 'unixepoch'))
+                 VALUES (?, ?, ?, ?, datetime(?, 'unixepoch', 'subsec'))
                  ON CONFLICT(feature_name, scope_type, scope_id) DO UPDATE
                  SET config_json = excluded.config_json, updated_at = excluded.updated_at",
                 params![feature, scope_type, scope_id, s, eff_ts],
@@ -305,66 +317,96 @@ fn run_upsert_statement(
 
 // =============================================================================
 /// Mirrors `Pre-Heat` state between `HeatingSchedule` and `AdaptiveStart` on `conn`.
+///
+/// # Errors
+/// Returns [`AppError`] if reading or updating the mirrored feature row fails.
 fn mirror_preheat_on(conn: &Connection, p: &UpsertParams<'_>) -> AppResult<Option<String>> {
     if p.feature == HEATING_SCHEDULE {
-        let Some(cfg_obj) = p.config.and_then(Value::as_object) else {
-            return Ok(None);
-        };
-        let has_key = cfg_obj.contains_key("preheat_enabled")
-            || PREHEAT_LEGACY_ENABLED_KEYS
-                .iter()
-                .any(|&k| cfg_obj.contains_key(k));
-        if !has_key {
-            return Ok(None);
-        }
-        let sched = fetch_scope_feature_cfg_on(conn, p.scope_type, p.scope_id, HEATING_SCHEDULE)?;
-        let preheat_on = sched.get("preheat_enabled").is_some_and(parse_preheat_bool);
-        let mut a_cfg = fetch_scope_feature_cfg_on(conn, p.scope_type, p.scope_id, ADAPTIVE_START)?;
-        for &k in PREHEAT_LEGACY_STRIP_KEYS {
-            a_cfg.remove(k);
-        }
-        run_upsert_statement(
-            conn,
-            ADAPTIVE_START,
-            p.scope_type,
-            p.scope_id,
-            Some(preheat_on),
-            Some(&a_cfg),
-            p.eff_ts,
-        )?;
-        return Ok(Some(build_automation_lww_key(
-            p.scope_type,
-            p.scope_id,
-            ADAPTIVE_START,
-        )));
+        return mirror_schedule_to_adaptive(conn, p);
     }
     if p.feature == ADAPTIVE_START
         && let Some(act) = p.is_active
     {
-        let mut s_cfg =
-            fetch_scope_feature_cfg_on(conn, p.scope_type, p.scope_id, HEATING_SCHEDULE)?;
-        s_cfg.insert(String::from("preheat_enabled"), json!(act));
-        promote_and_strip_preheat_keys(&mut s_cfg);
-        run_upsert_statement(
-            conn,
-            HEATING_SCHEDULE,
-            p.scope_type,
-            p.scope_id,
-            None,
-            Some(&s_cfg),
-            p.eff_ts,
-        )?;
-        return Ok(Some(build_automation_lww_key(
-            p.scope_type,
-            p.scope_id,
-            HEATING_SCHEDULE,
-        )));
+        return mirror_adaptive_to_schedule(conn, p, act);
     }
     Ok(None)
 }
 
 // =============================================================================
+/// Mirrors `HeatingSchedule.preheat_enabled` into `AdaptiveStart.is_active` on `conn`.
+///
+/// # Errors
+/// Returns [`AppError`] if reading or updating `AdaptiveStart` fails.
+fn mirror_schedule_to_adaptive(
+    conn: &Connection,
+    p: &UpsertParams<'_>,
+) -> AppResult<Option<String>> {
+    let Some(cfg_obj) = p.config.and_then(Value::as_object) else {
+        return Ok(None);
+    };
+    let has_key = cfg_obj.contains_key("preheat_enabled")
+        || PREHEAT_LEGACY_ENABLED_KEYS
+            .iter()
+            .any(|&k| cfg_obj.contains_key(k));
+    if !has_key {
+        return Ok(None);
+    }
+    let sched = fetch_scope_feature_cfg_on(conn, p.scope_type, p.scope_id, HEATING_SCHEDULE)?;
+    let preheat_on = sched.get("preheat_enabled").is_some_and(parse_preheat_bool);
+    let mut a_cfg = fetch_scope_feature_cfg_on(conn, p.scope_type, p.scope_id, ADAPTIVE_START)?;
+    for &k in PREHEAT_LEGACY_STRIP_KEYS {
+        a_cfg.remove(k);
+    }
+    run_upsert_statement(
+        conn,
+        ADAPTIVE_START,
+        p.scope_type,
+        p.scope_id,
+        Some(preheat_on),
+        Some(&a_cfg),
+        p.eff_ts,
+    )?;
+    Ok(Some(build_automation_lww_key(
+        p.scope_type,
+        p.scope_id,
+        ADAPTIVE_START,
+    )))
+}
+
+// =============================================================================
+/// Mirrors `AdaptiveStart.is_active` into `HeatingSchedule.preheat_enabled` on `conn`.
+///
+/// # Errors
+/// Returns [`AppError`] if reading or updating `HeatingSchedule` fails.
+fn mirror_adaptive_to_schedule(
+    conn: &Connection,
+    p: &UpsertParams<'_>,
+    act: bool,
+) -> AppResult<Option<String>> {
+    let mut s_cfg = fetch_scope_feature_cfg_on(conn, p.scope_type, p.scope_id, HEATING_SCHEDULE)?;
+    s_cfg.insert(String::from("preheat_enabled"), json!(act));
+    promote_and_strip_preheat_keys(&mut s_cfg);
+    run_upsert_statement(
+        conn,
+        HEATING_SCHEDULE,
+        p.scope_type,
+        p.scope_id,
+        None,
+        Some(&s_cfg),
+        p.eff_ts,
+    )?;
+    Ok(Some(build_automation_lww_key(
+        p.scope_type,
+        p.scope_id,
+        HEATING_SCHEDULE,
+    )))
+}
+
+// =============================================================================
 /// Fetches `config_json` as a `Map` for `(scope_type, scope_id, feature)` on `conn`.
+///
+/// # Errors
+/// Returns [`AppError::Database`] if querying `automation_config` fails.
 pub(super) fn fetch_scope_feature_cfg_on(
     conn: &Connection,
     scope_type: &str,
@@ -431,6 +473,9 @@ pub(super) fn extract_active_flag(data: &Map<String, Value>) -> Option<bool> {
 
 // =============================================================================
 /// Resolves per-feature `client_timestamp` / `timestamp` inside a batch entry.
+///
+/// # Errors
+/// Returns [`AppError::Validation`] if an explicit timestamp field is malformed.
 pub(super) fn extract_feature_ts(data: &Map<String, Value>, fallback: f64) -> AppResult<f64> {
     if let Some(raw) = data
         .get("client_timestamp")

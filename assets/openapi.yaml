@@ -2,7 +2,7 @@ openapi: 3.0.3
 info:
   title: CowHome API
   description: REST API for the CowHome Smart Home Hub. Acts as a digital twin for FritzBox connected devices.
-  version: 0.0.2
+  version: 0.0.3
   contact:
     name: Manuel Ziel
     email: ManuelZiel@gmail.com
@@ -294,9 +294,9 @@ components:
           example: 13.2
           description: Perceived outdoor temperature in °C
         humidity:
-          type: integer
+          type: number
           nullable: true
-          example: 68
+          example: 68.0
           description: Relative outdoor humidity in %
         dew_point_c:
           type: number
@@ -390,8 +390,9 @@ components:
       properties:
         status:
           type: string
+          enum: [online, loading, error, unknown]
           example: "online"
-          description: Weather service operational status (online, loading, error)
+          description: Weather service operational status (online, loading, error, unknown)
         last_update:
           type: number
           nullable: true
@@ -1086,7 +1087,7 @@ components:
               example: CowHome
             version:
               type: string
-              example: "0.0.2"
+              example: "0.0.3"
             syslog_identifier:
               type: string
               example: cowhome
@@ -1143,6 +1144,9 @@ components:
                 attached:
                   type: boolean
                   example: true
+                restricted:
+                  type: boolean
+                  example: false
                 db_size_mb:
                   type: number
                 wal_size_mb:
@@ -1184,6 +1188,12 @@ components:
                 newest_record:
                   type: string
                   nullable: true
+                note:
+                  type: string
+                  description: Informational hint when offline SQLite metrics are protected by 0750/0640 permissions.
+                error:
+                  type: string
+                  description: Error detail when opening or querying the SQLite database fails.
             storage:
               type: object
               properties:
@@ -1200,6 +1210,9 @@ components:
                   type: string
                 disk_used_percent:
                   type: number
+                error:
+                  type: string
+                  description: Error detail when POSIX statvfs filesystem probing is unavailable.
             systemd_service:
               type: object
               properties:
@@ -1250,7 +1263,18 @@ components:
                 devices:
                   type: array
                   items:
-                    $ref: '#/components/schemas/DeviceState'
+                    allOf:
+                      - $ref: '#/components/schemas/DeviceState'
+                      - type: object
+                        properties:
+                          target_hold_until:
+                            type: number
+                            example: 0.0
+                            description: Live-registry UNIX epoch timestamp (seconds) until which software setpoint overrides DECT-ULE poll lag (present on thermostats when source is live_registry).
+                          offset_control_active:
+                            type: boolean
+                            example: false
+                            description: True during active dynamic room-sensor offset control cycles (present on thermostats when source is live_registry).
                 software_groups:
                   type: array
                   items:
@@ -1393,8 +1417,12 @@ components:
                     type: string
                   device_type:
                     type: string
+                    nullable: true
                   range:
                     type: string
+                  error:
+                    type: string
+                    description: Diagnostic error message if SQLite or entity history lookup failed for this identifier.
                   curve_summary:
                     type: object
                     description: Compact statistical summary (start, end, min, max, avg, delta) and discrete state transitions (temperature_target, hardware_target_temperature, window_open, state, humidity_guard_active, preheat_active).
@@ -1514,7 +1542,7 @@ components:
                               enum: [boiler_dead_time, plateau_dead_time_shift, rate_out_of_bounds, exceeds_max_duration]
         recent_errors:
           type: array
-          description: "Sanitized recent WARNING, ERR, CRIT, ALERT, and EMERG journal/ringbuffer log entries (filtered without INFO polling or request log noise)."
+          description: "Sanitized recent WARNING, ERROR, and CRITICAL journal/ringbuffer log entries (filtered without INFO/DEBUG polling or request log noise)."
           items:
             type: object
             properties:
@@ -1522,12 +1550,13 @@ components:
                 type: string
               priority:
                 type: string
+                enum: [WARNING, ERROR, CRITICAL]
                 example: WARNING
               message:
                 type: string
         recent_logs:
           type: array
-          description: "Block 5: Sanitized recent systemd journalctl log entries (with ?api_key= query parameters masked)."
+          description: "Block 5: Sanitized recent systemd journalctl / ringbuffer log entries (with ?api_key= query parameters and secrets masked)."
           items:
             type: object
             properties:
@@ -1535,6 +1564,8 @@ components:
                 type: string
               priority:
                 type: string
+                enum: [DEBUG, INFO, WARNING, ERROR, CRITICAL]
+                example: INFO
               message:
                 type: string
 
@@ -1601,6 +1632,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: Service Unavailable - database analytics service unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
   
   /devices/{device_id}/action:
     post:
@@ -1645,6 +1682,7 @@ paths:
                     - set_level
                     - set_color
                     - set_color_temperature
+                    - set_color_temp
                     - set_name
                     - set_offset
                     - reconnect_internet
@@ -1665,40 +1703,58 @@ paths:
                       description: Boolean switch state (for set_switch) or blind state ('open', 'close', 'stop' for set_blind)
                     temperature:
                       type: number
+                      minimum: 0.0
+                      maximum: 28.0
                       example: 21.5
-                      description: Target temperature in °C (for set_temperature, or optional preset override for set_comfort / set_eco)
+                      description: Target temperature in °C (0.0 = OFF, or 8.0–28.0 °C for set_temperature; optional 8.0–28.0 °C preset override for set_comfort / set_eco)
                     comfort_temperature:
                       type: number
+                      minimum: 8.0
+                      maximum: 28.0
                       example: 22.0
-                      description: Backend comfort preset temperature in °C (for set_presets or set_comfort; also accepted as 'comfort_temp')
+                      description: Backend comfort preset temperature in °C (8.0–28.0 °C for set_presets or set_comfort; also accepted as 'comfort_temp')
                     comfort_temp:
                       type: number
+                      minimum: 8.0
+                      maximum: 28.0
                       example: 22.0
                       description: Optional alias for comfort_temperature in °C (8.0–28.0 °C)
                     eco_temperature:
                       type: number
+                      minimum: 8.0
+                      maximum: 28.0
                       example: 18.0
-                      description: Backend eco/setback preset temperature in °C (for set_presets or set_eco; also accepted as 'eco_temp')
+                      description: Backend eco/setback preset temperature in °C (8.0–28.0 °C for set_presets or set_eco; also accepted as 'eco_temp')
                     eco_temp:
                       type: number
+                      minimum: 8.0
+                      maximum: 28.0
                       example: 18.0
                       description: Optional alias for eco_temperature in °C (8.0–28.0 °C)
                     level:
                       type: integer
+                      minimum: 0
+                      maximum: 100
                       example: 80
                       description: Brightness/level 0-100 (for set_level)
                     hue:
                       type: integer
+                      minimum: 0
+                      maximum: 359
                       example: 180
                       description: Color hue 0-359 (for set_color)
                     saturation:
                       type: integer
+                      minimum: 0
+                      maximum: 255
                       example: 100
                       description: Color saturation 0-255 (for set_color)
                     kelvin:
                       type: integer
+                      minimum: 2700
+                      maximum: 6500
                       example: 4000
-                      description: Color temperature 2700-6500 K (for set_color_temperature)
+                      description: Color temperature 2700-6500 K (for set_color_temperature / set_color_temp)
                     name:
                       type: string
                       example: "Living Room Thermostat"
@@ -1875,6 +1931,7 @@ paths:
                     properties:
                       router_info:
                         type: object
+                        nullable: true
                         properties:
                           model:
                             type: string
@@ -1924,9 +1981,8 @@ paths:
                             type: string
                             example: "FRITZ!Box 7590"
                           channel:
-                            oneOf:
-                              - type: integer
-                              - type: string
+                            type: integer
+                            minimum: 0
                             example: 6
                       wlan_guest:
                         type: object
@@ -1945,12 +2001,6 @@ paths:
                 $ref: '#/components/schemas/ErrorResponse'
         '429':
           description: Too Many Requests - rate limit or brute-force lockout exceeded
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorResponse'
-        '503':
-          description: Service Unavailable - FritzBox TR-064 unreachable
           content:
             application/json:
               schema:
@@ -2093,12 +2143,6 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
-        '503':
-          description: Service Unavailable - FritzBox TR-064 unreachable
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorResponse'
 
   /system/storage:
     get:
@@ -2160,6 +2204,27 @@ paths:
                           entities_count:
                             type: integer
                             example: 5
+                          row_counts:
+                            type: object
+                            additionalProperties:
+                              type: integer
+                            properties:
+                              entities:
+                                type: integer
+                              state_history:
+                                type: integer
+                              automation_config:
+                                type: integer
+                              device_custom_names:
+                                type: integer
+                              presence_history:
+                                type: integer
+                              software_groups:
+                                type: integer
+                              software_group_members:
+                                type: integer
+                              system_settings:
+                                type: integer
                           oldest_record:
                             type: string
                             nullable: true
@@ -2274,6 +2339,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: Service Unavailable - diagnostics collector worker failed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
 
   /system/ai-diagnostics:
     get:
@@ -2341,6 +2412,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: Service Unavailable - diagnostics collector worker failed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
 
   /system/energy:
     get:
@@ -2391,6 +2468,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: Service Unavailable - database service unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
     put:
       tags:
         - System
@@ -2428,6 +2511,10 @@ paths:
                   type: number
                   example: 1729685400123
                   description: Optional client creation timestamp in Unix seconds or milliseconds (also accepted as 'timestamp')
+                timestamp:
+                  type: number
+                  example: 1729685400
+                  description: Optional alias for client_timestamp in Unix seconds or milliseconds
       responses:
         '200':
           description: Electricity tariff and/or base fee updated (or ignored as stale with ignored_stale=true)
@@ -2475,6 +2562,12 @@ paths:
                 $ref: '#/components/schemas/ErrorResponse'
         '429':
           description: Too Many Requests - rate limit or brute-force lockout exceeded
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: Service Unavailable - database service unavailable
           content:
             application/json:
               schema:
@@ -2529,6 +2622,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: Service Unavailable - database service unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
     put:
       tags:
         - System
@@ -2566,6 +2665,10 @@ paths:
                   type: number
                   example: 1729685400123
                   description: Optional client creation timestamp in Unix seconds or milliseconds (also accepted as 'timestamp')
+                timestamp:
+                  type: number
+                  example: 1729685400
+                  description: Optional alias for client_timestamp in Unix seconds or milliseconds
       responses:
         '200':
           description: Energy settings updated
@@ -2617,6 +2720,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: Service Unavailable - database service unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
 
   /history:
     get:
@@ -2638,6 +2747,7 @@ paths:
           required: false
           schema:
             type: integer
+            minimum: 0
             example: 1728669600
           description: UNIX timestamp (seconds or milliseconds). If provided, only data points recorded after this timestamp are returned (differential offline-first sync).
         - in: query
@@ -2654,6 +2764,8 @@ paths:
           required: false
           schema:
             type: integer
+            minimum: 0
+            maximum: 100000
             default: 5000
             example: 5000
           description: Maximum number of data points to return (0 = unlimited, up to 100000). Defaults to 5000.
@@ -2813,16 +2925,16 @@ paths:
               type: object
               required:
                 - name
-                - members
               properties:
                 name:
                   type: string
                   example: "Living Room"
                 members:
                   type: array
+                  default: []
                   items:
                     type: string
-                  description: Array of device AINs belonging to this group
+                  description: Optional array of device AINs belonging to this group (defaults to empty array)
                 client_timestamp:
                   type: number
                   example: 1729685400123
@@ -3208,6 +3320,27 @@ paths:
             schema:
               type: object
               description: Map of automation feature names to AutomationFeatureConfig objects (may also include top-level 'scope', 'scope_type', 'scope_id', 'client_timestamp', or 'timestamp').
+              properties:
+                scope:
+                  type: string
+                  enum: [global, group, device]
+                  description: Optional target scope override in request body.
+                scope_type:
+                  type: string
+                  enum: [global, group, device]
+                  description: Optional alias for 'scope' in request body.
+                scope_id:
+                  type: string
+                  example: "group-1"
+                  description: Optional target scope_id override in request body.
+                client_timestamp:
+                  type: number
+                  example: 1729685400123
+                  description: Optional batch client creation timestamp in Unix seconds or milliseconds.
+                timestamp:
+                  type: number
+                  example: 1729685400
+                  description: Optional alias for client_timestamp in Unix seconds or milliseconds.
               additionalProperties:
                 $ref: '#/components/schemas/AutomationFeatureConfig'
       responses:
@@ -3445,11 +3578,15 @@ paths:
                   type: object
                   example:
                     outdoor_temp_threshold: 16.0
-                  description: Feature configuration dictionary (for HeatingSchedule / PowerSchedule, a top-level 'days' object is also accepted directly).
+                  description: Feature configuration dictionary (for HeatingSchedule / PowerSchedule, top-level shorthand keys 'days', 'schedule', 'preheat_enabled', 'comfort_temp', and 'eco_temp' are also accepted without an outer 'config' wrapper).
                 scope:
                   type: string
                   enum: [global, group, device]
                   description: Optional target scope override in request body (also accepted as 'scope_type').
+                scope_type:
+                  type: string
+                  enum: [global, group, device]
+                  description: Optional alias for 'scope' in request body.
                 scope_id:
                   type: string
                   example: "group-1"
@@ -3551,7 +3688,7 @@ paths:
               schema:
                 type: string
         '401':
-          description: Unauthorized - missing or invalid API key
+          description: Unauthorized - server API key is missing or uses an insecure default in configuration
           content:
             application/json:
               schema:
@@ -3579,12 +3716,6 @@ paths:
                 type: string
         '401':
           description: Unauthorized - missing or invalid API key
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorResponse'
-        '404':
-          description: Specification file not found
           content:
             application/json:
               schema:

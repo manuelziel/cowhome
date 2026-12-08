@@ -228,6 +228,9 @@ impl Database {
     }
 
     /// Ensures `(comparison_map, last_saved_ts)` is loaded into `recorder_caches.state_saved`.
+    ///
+    /// # Errors
+    /// Returns [`AppError`] if registering the entity or querying `state_history` fails.
     fn ensure_device_baseline_on(
         &self,
         conn: &Connection,
@@ -251,6 +254,9 @@ impl Database {
     }
 
     /// Writes optional Pre-Edge Anchor + current snapshot and updates `recorder_caches`.
+    ///
+    /// # Errors
+    /// Returns [`AppError`] if registering the entity or inserting into `state_history` fails.
     fn commit_device_snapshot_on(
         &self,
         conn: &Connection,
@@ -284,6 +290,9 @@ impl Database {
 
 // =============================================================================
 /// Inserts a JSON state snapshot into `state_history` on `conn`.
+///
+/// # Errors
+/// Returns [`AppError::Database`] if JSON serialization or SQLite insertion fails.
 pub(super) fn insert_state_history_on(
     conn: &Connection,
     entity_id: i64,
@@ -309,6 +318,9 @@ pub(super) fn insert_state_history_on(
 
 // =============================================================================
 /// Queries the newest `state_history` row for `entity_id`, stripping `last_updated`.
+///
+/// # Errors
+/// Returns [`AppError::Database`] if querying `state_history` fails.
 fn query_latest_snapshot_on(
     conn: &Connection,
     entity_id: i64,

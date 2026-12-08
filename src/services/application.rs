@@ -4,12 +4,13 @@
 //! FritzBox `AHA` & `TR-064` clients, `WeatherService`, `FritzPollingWorker`, and
 //! `RulesEngine` strictly within `Layer 4` (`services`) without upward `web` imports.
 
+use std::path::Path;
 use std::sync::Arc;
 
-use crate::core::config::AppConfig;
+use crate::core::config::{AppConfig, resolve_database_path};
 use crate::core::error::AppResult;
 use crate::core::logger::Logger;
-use crate::core::validation::is_api_key_secure;
+use crate::core::validation::{format_host_port, is_api_key_secure};
 use crate::db::Database;
 use crate::models::registry::StateRegistry;
 use crate::services::automation::RulesEngine;
@@ -45,48 +46,27 @@ impl RuntimeStack {
     ///
     /// # Errors
     /// Returns [`crate::core::error::AppError`] if opening SQLite or building TLS HTTP clients fails.
-    pub fn build(config: &AppConfig, logger: &Logger) -> AppResult<Self> {
-        if !is_api_key_secure(&config.api.api_key) {
-            logger.warning(
-                "Insecure or placeholder API key configured! REST API requests will fail closed.",
-            );
-        }
-        let db_path = config.resolved_database_path();
-        let db = Database::open(&db_path, &config.weather.timezone, logger.clone())?;
+    pub fn build(
+        config: &AppConfig,
+        config_path: Option<&Path>,
+        logger: &Logger,
+    ) -> AppResult<Self> {
+        let db_path = resolve_database_path(config_path);
+        let db = Database::open(db_path, &config.weather.timezone, logger.clone())?;
         let registry = Arc::new(StateRegistry::new());
         let rate_limiter = Arc::new(RateLimiter::new(logger.clone()));
         let (aha, tr064, weather_service) = build_gateway_clients(config, &db, &registry, logger)?;
-
-        let rules_engine = Arc::new(RulesEngine::new(
-            config.automation.interval,
-            db.clone(),
-            Arc::clone(&registry),
-            Arc::clone(&aha),
-            Arc::clone(&tr064),
-            Some(Arc::clone(&weather_service)),
-            logger.clone(),
-        ));
-
-        let poller = Arc::new(FritzPollingWorker::new(PollingWorkerDeps {
-            poll_interval_secs: config.fritzbox.poll_interval,
-            rate_limit_window_secs: config.rate_limit.window,
-            registry: Arc::clone(&registry),
-            db: db.clone(),
-            aha: Arc::clone(&aha),
-            tr064: Arc::clone(&tr064),
-            rate_limiter: Some(Arc::clone(&rate_limiter)),
-            weather_service: Some(Arc::clone(&weather_service)),
-            logger: logger.clone(),
-        }));
-
-        logger.info(&format!(
-            "CowHome stack initialized (bind: {}:{}, fritzbox: {}, poll: {}s, rules: {}s)",
-            config.server.host,
-            config.server.port,
-            config.fritzbox.host,
-            config.fritzbox.poll_interval,
-            config.automation.interval
-        ));
+        let (poller, rules_engine) = build_workers_and_engine(
+            config,
+            &db,
+            &registry,
+            &rate_limiter,
+            &aha,
+            &tr064,
+            &weather_service,
+            logger,
+        );
+        log_stack_initialized(config, logger);
 
         Ok(Self {
             db,
@@ -102,7 +82,7 @@ impl RuntimeStack {
 
     /// Hot-reloads credentials, intervals, coordinates, and rate limits on `SIGHUP`.
     pub async fn apply_reload(&self, new_cfg: &AppConfig, logger: &Logger) {
-        if !is_api_key_secure(&new_cfg.api.api_key) {
+        if !is_api_key_secure(new_cfg.api.api_key_str()) {
             logger.warning("Reloaded configuration contains an insecure or placeholder API key!");
         }
         self.db.set_default_timezone(&new_cfg.weather.timezone);
@@ -110,14 +90,14 @@ impl RuntimeStack {
             .reconfigure(
                 &new_cfg.fritzbox.host,
                 &new_cfg.fritzbox.username,
-                &new_cfg.fritzbox.password,
+                new_cfg.fritzbox.password_str(),
             )
             .await;
         self.tr064
             .reconfigure(
                 &new_cfg.fritzbox.host,
                 &new_cfg.fritzbox.username,
-                &new_cfg.fritzbox.password,
+                new_cfg.fritzbox.password_str(),
             )
             .await;
         self.weather_service.reconfigure(new_cfg.weather.clone());
@@ -153,13 +133,13 @@ fn build_gateway_clients(
     let aha = Arc::new(FritzAhaClient::new(
         &config.fritzbox.host,
         &config.fritzbox.username,
-        &config.fritzbox.password,
+        config.fritzbox.password_str(),
         logger.clone(),
     )?);
     let tr064 = Arc::new(FritzTr064Client::new(
         &config.fritzbox.host,
         &config.fritzbox.username,
-        &config.fritzbox.password,
+        config.fritzbox.password_str(),
         logger.clone(),
     )?);
     let weather = Arc::new(WeatherService::new(
@@ -169,4 +149,55 @@ fn build_gateway_clients(
         logger.clone(),
     )?);
     Ok((aha, tr064, weather))
+}
+
+// =============================================================================
+/// Constructs the background [`FritzPollingWorker`] and 5-tier [`RulesEngine`].
+#[allow(clippy::too_many_arguments)]
+fn build_workers_and_engine(
+    config: &AppConfig,
+    db: &Database,
+    registry: &Arc<StateRegistry>,
+    rate_limiter: &Arc<RateLimiter>,
+    aha: &Arc<FritzAhaClient>,
+    tr064: &Arc<FritzTr064Client>,
+    weather_service: &Arc<WeatherService>,
+    logger: &Logger,
+) -> (Arc<FritzPollingWorker>, Arc<RulesEngine>) {
+    let rules_engine = Arc::new(RulesEngine::new(
+        config.automation.interval,
+        db.clone(),
+        Arc::clone(registry),
+        Arc::clone(aha),
+        Arc::clone(tr064),
+        Some(Arc::clone(weather_service)),
+        logger.clone(),
+    ));
+    let poller = Arc::new(FritzPollingWorker::new(PollingWorkerDeps {
+        poll_interval_secs: config.fritzbox.poll_interval,
+        rate_limit_window_secs: config.rate_limit.window,
+        registry: Arc::clone(registry),
+        db: db.clone(),
+        aha: Arc::clone(aha),
+        tr064: Arc::clone(tr064),
+        rate_limiter: Some(Arc::clone(rate_limiter)),
+        weather_service: Some(Arc::clone(weather_service)),
+        logger: logger.clone(),
+    }));
+    (poller, rules_engine)
+}
+
+// =============================================================================
+/// Warns on weak API keys and emits the structured `INFO` startup summary.
+fn log_stack_initialized(config: &AppConfig, logger: &Logger) {
+    if !is_api_key_secure(config.api.api_key_str()) {
+        logger.warning(
+            "Insecure or placeholder API key configured! REST API requests will fail closed.",
+        );
+    }
+    let listen = format_host_port(&config.server.host, config.server.port);
+    logger.info(&format!(
+        "CowHome stack initialized (bind: {listen}, fritzbox: {}, poll: {}s, rules: {}s)",
+        config.fritzbox.host, config.fritzbox.poll_interval, config.automation.interval
+    ));
 }

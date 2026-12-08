@@ -4,6 +4,7 @@
 //! empty directives cleanly, reloads `systemd`, and supports `start` / `stop` / `restart`.
 
 use std::fs;
+use std::io::IsTerminal;
 use std::path::Path;
 use std::time::Duration;
 
@@ -13,12 +14,12 @@ use crate::core::constants::fhs_paths::{
     BINARY_PATH, RUN_DIR, STATE_DIR, SYSTEMD_UNIT_NAME, SYSTEMD_UNIT_PATH,
 };
 use crate::core::constants::service_defaults::{
-    CREATE_SERVICE, PUBLIC_FILE_MODE, SERVICE_ENVIRONMENT, SERVICE_EXEC_STOP,
-    SERVICE_EXEC_SUBCOMMAND, SERVICE_GROUP, SERVICE_NO_NEW_PRIVILEGES, SERVICE_PART_OF,
-    SERVICE_PRIVATE_DEVICES, SERVICE_PRIVATE_TMP, SERVICE_PROTECT_HOME, SERVICE_PROTECT_SYSTEM,
-    SERVICE_READ_WRITE_PATHS, SERVICE_RESTART, SERVICE_RESTART_SEC, SERVICE_SUPPLEMENTARY_GROUPS,
-    SERVICE_TIMEOUT_START_SEC, SERVICE_TIMEOUT_STOP_SEC, SERVICE_TYPE, SERVICE_UMASK, SERVICE_USER,
-    SUBPROCESS_TIMEOUT_SECS, SUDO_TIMEOUT_SECS,
+    CREATE_SERVICE, DIR_MODE, PRIVATE_DIR_MODE, PUBLIC_FILE_MODE, SERVICE_ENVIRONMENT,
+    SERVICE_EXEC_STOP, SERVICE_EXEC_SUBCOMMAND, SERVICE_GROUP, SERVICE_NO_NEW_PRIVILEGES,
+    SERVICE_PART_OF, SERVICE_PRIVATE_DEVICES, SERVICE_PRIVATE_TMP, SERVICE_PROTECT_HOME,
+    SERVICE_PROTECT_SYSTEM, SERVICE_READ_WRITE_PATHS, SERVICE_RESTART, SERVICE_RESTART_SEC,
+    SERVICE_SUPPLEMENTARY_GROUPS, SERVICE_TIMEOUT_START_SEC, SERVICE_TIMEOUT_STOP_SEC,
+    SERVICE_TYPE, SERVICE_UMASK, SERVICE_USER, SUBPROCESS_TIMEOUT_SECS, SUDO_TIMEOUT_SECS,
 };
 use crate::core::error::{AppError, AppResult};
 use crate::core::logger::Logger;
@@ -124,7 +125,13 @@ fn unit_placeholder_pairs<'a>(
 // =============================================================================
 /// Drops optional `Key=` lines whose value evaluated to empty so `systemd` emits zero warnings.
 fn strip_empty_unit_directives(unit_body: &str) -> String {
+    let dir_mode = if SERVICE_USER == "root" && SERVICE_GROUP == "root" {
+        format!("{DIR_MODE:04o}")
+    } else {
+        format!("{PRIVATE_DIR_MODE:04o}")
+    };
     let with_dirs = unit_body
+        .replace("{{SERVICE_DIR_MODE}}", &dir_mode)
         .replace("{{STATE_DIR}}", STATE_DIR)
         .replace("{{RUN_DIR}}", RUN_DIR);
     let mut out = String::with_capacity(with_dirs.len());
@@ -151,7 +158,7 @@ pub fn install_or_update_unit(
     on_event: &mut dyn FnMut(SetupEvent),
 ) -> AppResult<()> {
     if !CREATE_SERVICE {
-        return Ok(());
+        return stop_disable_and_remove_unit(logger, on_event);
     }
     let rendered = render_systemd_unit();
     atomic_write_file(
@@ -172,11 +179,27 @@ pub fn install_or_update_unit(
 /// # Errors
 /// Returns [`AppError`] if the unit is not installed or `systemctl` fails.
 pub fn control_service_unit(verb: &str, logger: &Logger) -> AppResult<()> {
+    if !CREATE_SERVICE {
+        return Err(AppError::Service(format!(
+            "{SOFTWARE_NAME} runs on-demand without a systemd service"
+        )));
+    }
     if !Path::new(SYSTEMD_UNIT_PATH).exists() {
         return Err(AppError::Service(format!(
             "Service unit '{SYSTEMD_UNIT_PATH}' is not installed (run 'sudo ./setup.sh install')"
         )));
     }
+    run_systemctl_unit_verb(verb)?;
+    logger.info(&format!("Executed 'systemctl {verb} {SYSTEMD_UNIT_NAME}'"));
+    Ok(())
+}
+
+// =============================================================================
+/// Invokes `systemctl <verb> <unit>` directly as `root` or via `sudo` when unprivileged.
+///
+/// # Errors
+/// Returns [`AppError`] if subprocess execution or `systemctl` fails.
+fn run_systemctl_unit_verb(verb: &str) -> AppResult<()> {
     if is_root() {
         let timeout = Duration::from_secs(SUBPROCESS_TIMEOUT_SECS);
         let out = run_command_captured("systemctl", &[verb, SYSTEMD_UNIT_NAME], timeout)?;
@@ -186,25 +209,32 @@ pub fn control_service_unit(verb: &str, logger: &Logger) -> AppResult<()> {
                 out.stderr.trim()
             )));
         }
-    } else {
-        let timeout = Duration::from_secs(SUDO_TIMEOUT_SECS);
-        if !run_command_inherited(
-            "sudo",
-            &["--", "systemctl", verb, SYSTEMD_UNIT_NAME],
-            timeout,
-        )? {
-            return Err(AppError::Service(format!(
-                "'sudo systemctl {verb} {SYSTEMD_UNIT_NAME}' failed"
-            )));
-        }
+        return Ok(());
     }
-    logger.info(&format!("Executed 'systemctl {verb} {SYSTEMD_UNIT_NAME}'"));
+    if !std::io::stdin().is_terminal() {
+        return Err(AppError::Auth(format!(
+            "Root privileges required for 'systemctl {verb} {SYSTEMD_UNIT_NAME}' (run with sudo)"
+        )));
+    }
+    let timeout = Duration::from_secs(SUDO_TIMEOUT_SECS);
+    if !run_command_inherited(
+        "sudo",
+        &["--", "systemctl", verb, SYSTEMD_UNIT_NAME],
+        timeout,
+    )? {
+        return Err(AppError::Service(format!(
+            "'sudo systemctl {verb} {SYSTEMD_UNIT_NAME}' failed"
+        )));
+    }
     Ok(())
 }
 
 // =============================================================================
 /// Stops `<name>.service` before an update when currently active, returning `true` if stopped.
 pub fn stop_unit_for_update(logger: &Logger, on_event: &mut dyn FnMut(SetupEvent)) -> bool {
+    if !CREATE_SERVICE {
+        return false;
+    }
     let status = query_unit_status();
     if !status.systemd_available || status.active_state != "active" {
         return false;
@@ -285,6 +315,14 @@ pub fn stop_disable_and_remove_unit(
 /// Queries non-privileged `systemd` unit installation, enablement, and active state.
 #[must_use]
 pub fn query_unit_status() -> ServiceUnitStatus {
+    if !CREATE_SERVICE {
+        return ServiceUnitStatus {
+            unit_file_installed: false,
+            systemd_available: is_systemd_running(),
+            enabled_state: String::from("not-applicable"),
+            active_state: String::from("not-applicable"),
+        };
+    }
     let unit_file_installed = Path::new(SYSTEMD_UNIT_PATH).exists();
     if !is_systemd_running() {
         return ServiceUnitStatus {

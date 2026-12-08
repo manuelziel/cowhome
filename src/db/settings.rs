@@ -139,11 +139,14 @@ impl Database {
     }
 
     /// Performs a zero-write upsert into `system_settings` only when `setting_value` changes.
+    ///
+    /// # Errors
+    /// Returns [`AppError::Database`] if upserting `system_settings` fails.
     fn upsert_system_setting(&self, key: &str, value: &str, eff_ts: f64) -> AppResult<()> {
         self.with_conn(|conn| {
             conn.execute(
                 "INSERT INTO system_settings (setting_key, setting_value, updated_at)
-                 VALUES (?, ?, datetime(?, 'unixepoch'))
+                 VALUES (?, ?, datetime(?, 'unixepoch', 'subsec'))
                  ON CONFLICT(setting_key) DO UPDATE
                  SET setting_value = excluded.setting_value, updated_at = excluded.updated_at
                  WHERE system_settings.setting_value IS NOT excluded.setting_value",
@@ -156,6 +159,9 @@ impl Database {
 
 // =============================================================================
 /// Parses a JSON scalar into `f64`, explicitly rejecting booleans and `null`.
+///
+/// # Errors
+/// Returns [`AppError::Validation`] if `raw` is not a finite numeric scalar.
 fn parse_strict_f64(raw: &Value, field_name: &str) -> AppResult<f64> {
     let val = match raw {
         Value::Number(num) => num
@@ -181,6 +187,9 @@ fn parse_strict_f64(raw: &Value, field_name: &str) -> AppResult<f64> {
 
 // =============================================================================
 /// Validates that a thermostat offset lies in `[-5.0, +5.0] °C` in `0.5 °C` steps.
+///
+/// # Errors
+/// Returns [`AppError::Validation`] if `raw` is out of range or not a `0.5 °C` increment.
 fn validate_thermostat_offset(raw: &Value) -> AppResult<f64> {
     let val = parse_strict_f64(raw, "offset")?;
     if !(MIN_THERMOSTAT_OFFSET..=MAX_THERMOSTAT_OFFSET).contains(&val) {

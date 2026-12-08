@@ -1,24 +1,32 @@
 //! Digital Twin device, software group, efficiency, & energy CLI formatters (`cowhome status`).
 //!
-//! Follows `_project-resources/docs/design_guidelines.md` (`ANSI/ISA-18.2` Calm UI & § 9.2):
-//! renders aligned device tables via [`ConsolePrinter::print_table`], uses `20.8°C -> 21.0°C`
-//! setpoint notation, highlights anomalies (`Offline`, `Low battery`, `Valve`), and hides
-//! routine background noise such as nominal battery percentages (`> 20%`).
+//! Follows `_project-resources/docs/design_guidelines.md` (`ANSI/ISA-18.2` Calm UI & § 8):
+//! renders aligned device tables via [`ConsolePrinter::print_table_aligned`], uses
+//! `20.8°C -> 21.0°C` setpoint notation, pairs anomalies with explicit symbols (`✓`/`✗`),
+//! and hides routine background noise such as nominal battery percentages (`> 20%`).
 
 use std::collections::HashMap;
 
 use serde_json::Value;
 
-use crate::cli::output::ConsolePrinter;
-use crate::core::constants::cli_style::{ANSI_CYAN, ANSI_GREEN, ANSI_RED, ANSI_YELLOW};
-use crate::core::domain_constants::{
-    analytics::energy_defaults::WH_PER_KWH,
-    hardware::{device_capabilities, device_types, fritz_api::LOW_BATTERY_THRESHOLD},
+use crate::cli::output::{ColumnAlign, ConsolePrinter};
+use crate::core::constants::cli_style::{
+    ANSI_CYAN, ANSI_GREEN, ANSI_RED, ANSI_YELLOW, SYM_ERR, SYM_OK,
 };
-use crate::core::psychrometrics::round_decimals;
+use crate::core::domain_constants::hardware::{
+    device_capabilities, device_types, fritz_api::LOW_BATTERY_THRESHOLD,
+};
 
-/// Column headers used by [`ConsolePrinter::print_table`] for Smart Home device lists.
+/// Column headers used by [`ConsolePrinter::print_table_aligned`] for Smart Home device lists.
 const DEVICE_TABLE_HEADERS: &[&str] = &["Device", "Type", "AIN", "Telemetry"];
+
+/// Column alignments (`Left` text, `Right` numeric/AIN identifier).
+const DEVICE_TABLE_ALIGN: &[ColumnAlign] = &[
+    ColumnAlign::Left,
+    ColumnAlign::Left,
+    ColumnAlign::Right,
+    ColumnAlign::Left,
+];
 
 // =============================================================================
 /// Renders 24h Heating Efficiency, Smart Energy, Software Groups, & Smart Home Devices.
@@ -57,23 +65,14 @@ fn render_heating_efficiency_line(eff_opt: Option<&Value>, printer: ConsolePrint
         .get("score_percent")
         .and_then(Value::as_i64)
         .unwrap_or(0);
-    let dem = eff
-        .get("heating_demand_minutes")
-        .and_then(Value::as_f64)
-        .unwrap_or(0.0);
-    let out_t = eff
-        .get("avg_outdoor_temp")
-        .and_then(Value::as_f64)
-        .unwrap_or(0.0);
-    let sav = eff
-        .get("estimated_savings_percent")
-        .and_then(Value::as_f64)
-        .unwrap_or(0.0);
+    let dem = f64_or_zero(eff, "heating_demand_minutes");
+    let out_t = f64_or_zero(eff, "avg_outdoor_temp");
+    let sav = f64_or_zero(eff, "estimated_savings_percent");
     let rate_sfx = eff
         .get("heating_rate_c_per_hour")
         .and_then(Value::as_f64)
         .map_or_else(String::new, |r| format!("Rate +{r}°C/h · "));
-    let badge = printer.colorize(&format!("{pct}%"), ANSI_GREEN);
+    let badge = printer.colorize(&format!("{SYM_OK} {pct}%"), ANSI_GREEN);
     eprintln!(
         "\n  Heating Efficiency: {badge} · Demand {dem}m · {rate_sfx}Outdoor Ø {out_t}°C · Savings ~{sav}%"
     );
@@ -85,29 +84,20 @@ fn render_energy_summary_line(en_opt: Option<&Value>, printer: ConsolePrinter) {
     let Some(en) = en_opt.filter(|v| v.get("today_kwh").is_some()) else {
         return;
     };
-    let pw = en
-        .get("power_current_w")
-        .and_then(Value::as_f64)
-        .unwrap_or(0.0);
-    let tk = en.get("today_kwh").and_then(Value::as_f64).unwrap_or(0.0);
-    let te = en
-        .get("today_cost_eur")
-        .and_then(Value::as_f64)
-        .unwrap_or(0.0);
-    let mk = en.get("month_kwh").and_then(Value::as_f64).unwrap_or(0.0);
-    let me = en
-        .get("month_cost_eur")
-        .and_then(Value::as_f64)
-        .unwrap_or(0.0);
-    let pm = en
-        .get("projected_month_kwh")
-        .and_then(Value::as_f64)
-        .unwrap_or(0.0);
-    let pe = en
-        .get("projected_month_cost_eur")
-        .and_then(Value::as_f64)
-        .unwrap_or(0.0);
-    let badge = printer.colorize(&format!("{pw} W"), ANSI_GREEN);
+    let pw = f64_or_zero(en, "power_current_w");
+    let (tk, te) = (
+        f64_or_zero(en, "today_kwh"),
+        f64_or_zero(en, "today_cost_eur"),
+    );
+    let (mk, me) = (
+        f64_or_zero(en, "month_kwh"),
+        f64_or_zero(en, "month_cost_eur"),
+    );
+    let (pm, pe) = (
+        f64_or_zero(en, "projected_month_kwh"),
+        f64_or_zero(en, "projected_month_cost_eur"),
+    );
+    let badge = printer.colorize(&format!("{SYM_OK} {pw} W"), ANSI_GREEN);
     eprintln!(
         "  Smart Energy:       {badge} · Today {tk} kWh ({te:.2} €) · 30d {mk} kWh ({me:.2} €) · Forecast {pm} kWh ({pe:.2} €)"
     );
@@ -146,9 +136,7 @@ fn render_device_group(gid: &str, members: &[&Value], printer: ConsolePrinter) {
     let gname = first
         .and_then(|m| m.get("managed_by").and_then(Value::as_str))
         .unwrap_or(gid);
-    let target = first
-        .and_then(|m| m.get("temperature_target").and_then(Value::as_f64))
-        .unwrap_or(0.0);
+    let target = first.map_or(0.0, |m| f64_or_zero(m, "temperature_target"));
     let badge_sfx = format_group_badges(members, target);
     let title = printer.colorize(&format!("Room Group: {gname}"), ANSI_GREEN);
     eprintln!("  {title} · {gid} · Target {target}°C{badge_sfx}");
@@ -177,7 +165,7 @@ fn format_group_badges(members: &[&Value], fallback_target: f64) -> String {
         .iter()
         .any(|m| m.get("humidity_guard_active").and_then(Value::as_bool) == Some(true))
     {
-        badges.push(String::from("Guard active"));
+        badges.push(format!("{SYM_ERR} Guard active"));
     }
     if badges.is_empty() {
         String::new()
@@ -187,7 +175,7 @@ fn format_group_badges(members: &[&Value], fallback_target: f64) -> String {
 }
 
 // =============================================================================
-/// Formats `"Pre-Heat -> 21.0°C (06:30)"` from a thermostat JSON object.
+/// Formats `"Pre-Heat -> 21.0°C at 06:30"` from a thermostat JSON object.
 fn format_preheat_badge(dev: &Value, fallback_target: f64) -> String {
     let tgt = dev
         .get("preheat_target_temp")
@@ -217,7 +205,12 @@ fn render_device_table(devices: &[&Value], printer: ConsolePrinter) {
             ]
         })
         .collect();
-    printer.print_table(DEVICE_TABLE_HEADERS, &rows, Some(&[16, 10, 14, 24]));
+    printer.print_table_aligned(
+        DEVICE_TABLE_HEADERS,
+        &rows,
+        Some(&[16, 10, 14, 24]),
+        DEVICE_TABLE_ALIGN,
+    );
 }
 
 // =============================================================================
@@ -231,16 +224,10 @@ fn format_device_metrics(dev: &Value, printer: ConsolePrinter) -> String {
 }
 
 // =============================================================================
-/// Formats `thermostat` metrics (`20.8°C -> 21.0°C` + active modes & anomalies only).
+/// Formats `thermostat` metrics (`20.8°C -> 21.0°C` + symbol-prefixed active modes & anomalies).
 fn format_thermostat_metrics(dev: &Value, printer: ConsolePrinter) -> String {
-    let cur = dev
-        .get("temperature_current")
-        .and_then(Value::as_f64)
-        .unwrap_or(0.0);
-    let tgt = dev
-        .get("temperature_target")
-        .and_then(Value::as_f64)
-        .unwrap_or(0.0);
+    let cur = f64_or_zero(dev, "temperature_current");
+    let tgt = f64_or_zero(dev, "temperature_target");
     let tgt_str = if tgt <= 0.0 {
         String::from("OFF")
     } else {
@@ -248,8 +235,21 @@ fn format_thermostat_metrics(dev: &Value, printer: ConsolePrinter) -> String {
     };
     let mut parts = vec![format!("{cur}°C -> {tgt_str}")];
     if dev.get("present").and_then(Value::as_bool) == Some(false) {
-        parts.push(printer.colorize("Offline", ANSI_RED));
+        parts.push(printer.status_badge(false, "Online", "Offline"));
     }
+    append_thermostat_mode_badges(dev, tgt, &mut parts, printer);
+    append_climate_and_anomaly_badges(dev, &mut parts, printer);
+    parts.join(" · ")
+}
+
+// =============================================================================
+/// Appends `Pre-Heat`, `Pre-Heat paused`, and `Guard active` badges onto thermostat `parts`.
+fn append_thermostat_mode_badges(
+    dev: &Value,
+    tgt: f64,
+    parts: &mut Vec<String>,
+    printer: ConsolePrinter,
+) {
     if dev.get("preheat_active").and_then(Value::as_bool) == Some(true) {
         parts.push(format_preheat_badge(dev, tgt));
     } else if let Some(r) = dev
@@ -260,10 +260,8 @@ fn format_thermostat_metrics(dev: &Value, printer: ConsolePrinter) -> String {
         parts.push(format!("Pre-Heat paused: {r}"));
     }
     if dev.get("humidity_guard_active").and_then(Value::as_bool) == Some(true) {
-        parts.push(printer.colorize("Guard active", ANSI_YELLOW));
+        parts.push(printer.colorize(&format!("{SYM_ERR} Guard active"), ANSI_YELLOW));
     }
-    append_climate_and_anomaly_badges(dev, &mut parts, printer);
-    parts.join(" · ")
 }
 
 // =============================================================================
@@ -281,55 +279,39 @@ fn append_climate_and_anomaly_badges(
     append_low_battery_if_needed(dev, parts, printer);
     if dev.get("error_code").and_then(Value::as_i64).unwrap_or(0) > 0 {
         let desc = str_or_default(dev, "error_description", "Valve fault");
-        parts.push(printer.colorize(&format!("Valve: {desc}"), ANSI_RED));
+        parts.push(printer.colorize(&format!("{SYM_ERR} Valve: {desc}"), ANSI_RED));
     }
 }
 
 // =============================================================================
-/// Formats `switch` or optical `power_meter` metrics (`✓ ON`/`✗ OFF`, `W`, `kWh`, `V`).
+/// Formats `switch` or optical `power_meter` Calm-UI overview metrics (`● ON`/`○ OFF` + `W`).
 fn format_switch_metrics(dev: &Value, printer: ConsolePrinter) -> String {
+    let mut parts = vec![resolve_switch_state_badge(dev, printer)];
+    let pw = f64_or_zero(dev, "power_current");
+    if pw != 0.0 || has_capability(dev, device_capabilities::POWER_METER) {
+        parts.push(format!("{pw} W"));
+    }
+    append_low_battery_if_needed(dev, &mut parts, printer);
+    parts.join(" · ")
+}
+
+// =============================================================================
+/// Resolves the symbol-prefixed primary state badge (`● ON`, `○ OFF`, `✓ Online`, `✗ Offline`).
+fn resolve_switch_state_badge(dev: &Value, printer: ConsolePrinter) -> String {
     let present = dev.get("present").and_then(Value::as_bool).unwrap_or(true);
+    if !present {
+        return printer.status_badge(false, "Online", "Offline");
+    }
     let is_sw = has_capability(dev, device_capabilities::SWITCH)
         || dev
             .get("capabilities")
             .and_then(Value::as_array)
             .is_none_or(Vec::is_empty);
-    let state_txt = if !present {
-        printer.status_badge(false, "ONLINE", "Offline")
-    } else if is_sw {
-        let is_on = dev.get("state").and_then(Value::as_bool) == Some(true);
-        if is_on {
-            printer.colorize("ON", ANSI_GREEN)
-        } else {
-            String::from("OFF")
-        }
-    } else {
-        printer.status_badge(true, "Online", "Offline")
-    };
-    let mut parts = vec![state_txt];
-    let pw = dev
-        .get("power_current")
-        .and_then(Value::as_f64)
-        .unwrap_or(0.0);
-    if pw != 0.0 || has_capability(dev, device_capabilities::POWER_METER) {
-        parts.push(format!("{pw} W"));
+    if !is_sw {
+        return printer.status_badge(true, "Online", "Offline");
     }
-    let wh = dev
-        .get("energy_total")
-        .and_then(Value::as_f64)
-        .unwrap_or(0.0);
-    if wh > 0.0 {
-        parts.push(format!("{} kWh", round_decimals(wh / WH_PER_KWH, 2)));
-    }
-    if let Some(v) = dev
-        .get("voltage")
-        .and_then(Value::as_f64)
-        .filter(|&v| v > 0.0)
-    {
-        parts.push(format!("{v} V"));
-    }
-    append_low_battery_if_needed(dev, &mut parts, printer);
-    parts.join(" · ")
+    let is_on = dev.get("state").and_then(Value::as_bool) == Some(true);
+    printer.enabled_badge(is_on, "ON", "OFF")
 }
 
 // =============================================================================
@@ -350,18 +332,20 @@ fn format_sensor_or_router_metrics(dev: &Value, printer: ConsolePrinter) -> Stri
 }
 
 // =============================================================================
-/// Emits `Low battery X%` only when `battery_low == true` or `battery_level <= 20%`.
+/// Emits `✗ Low battery X%` only when `battery_low == true` or `battery_level <= 20%`.
 fn append_low_battery_if_needed(dev: &Value, parts: &mut Vec<String>, printer: ConsolePrinter) {
     let low_flag = dev.get("battery_low").and_then(Value::as_bool) == Some(true);
     let bat_opt = dev.get("battery_level").and_then(Value::as_i64);
     match (low_flag, bat_opt) {
         (_, Some(pct)) if pct <= i64::from(LOW_BATTERY_THRESHOLD) => {
-            parts.push(printer.colorize(&format!("Low battery {pct}%"), ANSI_YELLOW));
+            parts.push(printer.colorize(&format!("{SYM_ERR} Low battery {pct}%"), ANSI_YELLOW));
         }
         (true, Some(pct)) => {
-            parts.push(printer.colorize(&format!("Low battery {pct}%"), ANSI_YELLOW));
+            parts.push(printer.colorize(&format!("{SYM_ERR} Low battery {pct}%"), ANSI_YELLOW));
         }
-        (true, None) => parts.push(printer.colorize("Low battery", ANSI_YELLOW)),
+        (true, None) => {
+            parts.push(printer.colorize(&format!("{SYM_ERR} Low battery"), ANSI_YELLOW))
+        }
         _ => {}
     }
 }
@@ -372,6 +356,12 @@ fn has_capability(dev: &Value, cap_name: &str) -> bool {
     dev.get("capabilities")
         .and_then(Value::as_array)
         .is_some_and(|arr| arr.iter().any(|c| c.as_str() == Some(cap_name)))
+}
+
+// =============================================================================
+/// Extracts a floating-point field from `v`, defaulting to `0.0`.
+fn f64_or_zero(v: &Value, key: &str) -> f64 {
+    v.get(key).and_then(Value::as_f64).unwrap_or(0.0)
 }
 
 // =============================================================================

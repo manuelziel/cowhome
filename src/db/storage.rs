@@ -3,7 +3,6 @@
 //! Serves daily `00:00` retention cleanup (`state_history` & `presence_history`), `POST`
 //! maintenance operations, and `GET /api/v1/system/storage` file/sidecar/disk metrics.
 
-use std::ffi::CString;
 use std::fs;
 use std::path::Path;
 
@@ -12,10 +11,9 @@ use serde_json::{Map, Value, json};
 
 use super::Database;
 use super::schema::sidecar_path;
-use crate::core::constants::fhs_paths::STATE_DIR;
+use crate::core::diagnostics::{query_disk_space, resolve_storage_probe_dir};
 use crate::core::domain_constants::analytics::efficiency_defaults::SECONDS_PER_DAY;
 use crate::core::error::{AppError, AppResult};
-use crate::core::psychrometrics::round_decimals;
 use crate::core::time_util::now_epoch_f64;
 
 /// Binary byte-unit labels used by [`format_bytes_human`].
@@ -87,15 +85,8 @@ impl Database {
         let (db_sz, wal_sz, shm_sz) = read_sidecar_sizes(db_path);
         let total_sz = db_sz + wal_sz + shm_sz;
         let (row_counts, oldest, newest) = self.query_table_stats()?;
-        let hist_cnt = row_counts
-            .get("state_history")
-            .and_then(Value::as_i64)
-            .unwrap_or(0);
-        let ent_cnt = row_counts
-            .get("entities")
-            .and_then(Value::as_i64)
-            .unwrap_or(0);
-        let mount_dir = resolve_mount_dir(db_path);
+        let cnt_of = |k: &str| row_counts.get(k).and_then(Value::as_i64).unwrap_or(0);
+        let probe_dir = resolve_storage_probe_dir(db_path);
 
         Ok(json!({
             "database": {
@@ -108,17 +99,20 @@ impl Database {
                 "shm_size_human": format_bytes_human(shm_sz),
                 "total_size_bytes": total_sz,
                 "total_size_human": format_bytes_human(total_sz),
-                "history_records_count": hist_cnt,
-                "entities_count": ent_cnt,
+                "history_records_count": cnt_of("state_history"),
+                "entities_count": cnt_of("entities"),
                 "row_counts": row_counts,
                 "oldest_record": oldest,
                 "newest_record": newest,
             },
-            "disk": query_disk_space_stats(&mount_dir),
+            "disk": query_disk_space_stats(probe_dir),
         }))
     }
 
     /// Queries per-table row counts and `MIN`/`MAX` timestamps in `state_history`.
+    ///
+    /// # Errors
+    /// Returns [`AppError::Database`] if querying `state_history` timestamps fails.
     fn query_table_stats(&self) -> AppResult<TableStatsSummary> {
         self.with_conn(|conn| {
             let mut counts = Map::new();
@@ -142,7 +136,7 @@ fn read_sidecar_sizes(db_path: &Path) -> (u64, u64, u64) {
     if db_path.as_os_str() == ":memory:" {
         return (0, 0, 0);
     }
-    let sz = |p: &Path| fs::metadata(p).map_or(0, |m| m.len());
+    let sz = |p: &Path| fs::symlink_metadata(p).map_or(0, |m| m.len());
     (
         sz(db_path),
         sz(&sidecar_path(db_path, "-wal")),
@@ -151,49 +145,19 @@ fn read_sidecar_sizes(db_path: &Path) -> (u64, u64, u64) {
 }
 
 // =============================================================================
-/// Resolves a valid existing directory to pass into `statvfs`.
-fn resolve_mount_dir(db_path: &Path) -> String {
-    if db_path.as_os_str() != ":memory:"
-        && let Some(parent) = db_path.parent().filter(|p| p.exists())
-    {
-        return parent.display().to_string();
-    }
-    if Path::new(STATE_DIR).exists() {
-        STATE_DIR.to_owned()
-    } else {
-        String::from(".")
-    }
-}
-
-// =============================================================================
-/// Queries POSIX `statvfs` filesystem capacity and usage percentage for `mount_dir`.
-fn query_disk_space_stats(mount_dir: &str) -> Value {
-    let Ok(c_path) = CString::new(mount_dir) else {
-        return empty_disk_stats(mount_dir);
-    };
-    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
-    // SAFETY: `c_path` is a valid NUL-terminated path and `stat` is stack-allocated.
-    let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) };
-    if rc != 0 {
-        return empty_disk_stats(mount_dir);
-    }
-    let frsize = stat.f_frsize as u64;
-    let free_bytes = (stat.f_bavail as u64).saturating_mul(frsize);
-    let total_bytes = (stat.f_blocks as u64).saturating_mul(frsize);
-    let bfree_bytes = (stat.f_bfree as u64).saturating_mul(frsize);
-    let used_bytes = total_bytes.saturating_sub(bfree_bytes);
-    let used_pct = if total_bytes > 0 {
-        round_decimals((used_bytes as f64 / total_bytes as f64) * 100.0, 1)
-    } else {
-        0.0
+/// Queries POSIX `statvfs` filesystem capacity and usage percentage via [`query_disk_space`].
+fn query_disk_space_stats(probe_dir: &Path) -> Value {
+    let mount_dir = probe_dir.display().to_string();
+    let Some(disk) = query_disk_space(probe_dir) else {
+        return empty_disk_stats(&mount_dir);
     };
     json!({
         "mount_point": mount_dir,
-        "free_bytes": free_bytes,
-        "free_human": format_bytes_human(free_bytes),
-        "total_bytes": total_bytes,
-        "total_human": format_bytes_human(total_bytes),
-        "used_percent": used_pct,
+        "free_bytes": disk.free_bytes,
+        "free_human": format_bytes_human(disk.free_bytes),
+        "total_bytes": disk.total_bytes,
+        "total_human": format_bytes_human(disk.total_bytes),
+        "used_percent": disk.used_percent,
     })
 }
 

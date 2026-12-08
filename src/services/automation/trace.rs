@@ -132,7 +132,40 @@ pub(super) fn sync_scope_preheat_paused_reasons(
 /// Aggregates the first non-null member `preheat_paused_reason` onto `thermostat_group` twins.
 pub(super) fn sync_thermostat_group_paused_reasons(groups: &[Value], registry: &StateRegistry) {
     let all_devs = registry.get_all_devices();
-    let db_members: HashMap<String, HashSet<String>> = groups
+    let db_members = map_group_norm_members(groups);
+    for grp_dev in &all_devs {
+        if grp_dev.device_type != device_types::THERMOSTAT_GROUP {
+            continue;
+        }
+        let reason = if grp_dev.as_thermostat().is_some_and(|t| t.preheat_active) {
+            None
+        } else {
+            let g_norm = normalize_ain(&grp_dev.ain);
+            let known = db_members.get(&g_norm);
+            all_devs
+                .iter()
+                .filter(|m| m.ain != grp_dev.ain)
+                .filter(|m| {
+                    let m_norm = normalize_ain(&m.ain);
+                    known.is_some_and(|s| s.contains(&m_norm))
+                        || m.group_id
+                            .as_deref()
+                            .is_some_and(|gid| normalize_ain(gid) == g_norm)
+                })
+                .find_map(|m| m.as_thermostat()?.preheat_paused_reason.clone())
+        };
+        registry.mutate_device(&grp_dev.ain, |d| {
+            if let Some(t) = d.as_thermostat_mut() {
+                t.preheat_paused_reason = reason;
+            }
+        });
+    }
+}
+
+// =============================================================================
+/// Maps normalized `group-<id>` identifiers to their normalized member AIN sets.
+fn map_group_norm_members(groups: &[Value]) -> HashMap<String, HashSet<String>> {
+    groups
         .iter()
         .filter_map(|g| {
             let gid = g.get("id")?.as_str()?;
@@ -150,39 +183,7 @@ pub(super) fn sync_thermostat_group_paused_reasons(groups: &[Value], registry: &
                 .collect();
             Some((normalize_ain(&pref), set))
         })
-        .collect();
-
-    for grp_dev in &all_devs {
-        if grp_dev.device_type != device_types::THERMOSTAT_GROUP {
-            continue;
-        }
-        if grp_dev.as_thermostat().is_some_and(|t| t.preheat_active) {
-            registry.mutate_device(&grp_dev.ain, |d| {
-                if let Some(t) = d.as_thermostat_mut() {
-                    t.preheat_paused_reason = None;
-                }
-            });
-            continue;
-        }
-        let g_norm = normalize_ain(&grp_dev.ain);
-        let known = db_members.get(&g_norm);
-        let member_reason = all_devs
-            .iter()
-            .filter(|m| m.ain != grp_dev.ain)
-            .filter(|m| {
-                let m_norm = normalize_ain(&m.ain);
-                known.is_some_and(|s| s.contains(&m_norm))
-                    || m.group_id
-                        .as_deref()
-                        .is_some_and(|gid| normalize_ain(gid) == g_norm)
-            })
-            .find_map(|m| m.as_thermostat()?.preheat_paused_reason.clone());
-        registry.mutate_device(&grp_dev.ain, |d| {
-            if let Some(t) = d.as_thermostat_mut() {
-                t.preheat_paused_reason = member_reason;
-            }
-        });
-    }
+        .collect()
 }
 
 // =============================================================================
@@ -346,19 +347,6 @@ async fn build_scope_rules_map(
     weather_service: Option<&WeatherService>,
     now_dt: DateTime<Tz>,
 ) -> Value {
-    let norm_targets: HashSet<String> = targets.iter().map(|a| normalize_ain(a)).collect();
-    let (sch_on, sch_cfg) = parse_feature_cfg::<HeatingScheduleConfig>(configs, HEATING_SCHEDULE);
-    let (slot_id, slot_t) = HeatingScheduleRule::resolve_active_slot(&sch_cfg, now_dt);
-    let overrides = if sch_on {
-        sorted_vec(
-            &norm_targets
-                .intersection(&rules.schedule.manual_override_ains())
-                .cloned()
-                .collect(),
-        )
-    } else {
-        Vec::new()
-    };
     if !targets.is_empty() {
         adp_map.insert(String::from("target_ains"), json!(targets));
     }
@@ -376,7 +364,43 @@ async fn build_scope_rules_map(
             weather_service,
         )
         .await;
+    assemble_scope_rules_json(
+        rules,
+        configs,
+        targets,
+        preheat_on,
+        adp_trace,
+        sched_base,
+        registry,
+        weather_service,
+        now_dt,
+    )
+}
 
+// =============================================================================
+/// Serializes the synchronous 7-feature trace entries alongside pre-computed `adp_trace`.
+#[allow(clippy::too_many_arguments)]
+fn assemble_scope_rules_json(
+    rules: &RuleSet,
+    configs: &ScopeConfigMap,
+    targets: &[String],
+    preheat_on: bool,
+    adp_trace: Value,
+    sched_base: Option<f64>,
+    registry: &StateRegistry,
+    weather_service: Option<&WeatherService>,
+    now_dt: DateTime<Tz>,
+) -> Value {
+    let norm_targets: HashSet<String> = targets.iter().map(|a| normalize_ain(a)).collect();
+    let intersect_sorted =
+        |s: &HashSet<String>| sorted_vec(&norm_targets.intersection(s).cloned().collect());
+    let (sch_on, sch_cfg) = parse_feature_cfg::<HeatingScheduleConfig>(configs, HEATING_SCHEDULE);
+    let (slot_id, slot_t) = HeatingScheduleRule::resolve_active_slot(&sch_cfg, now_dt);
+    let overrides = if sch_on {
+        intersect_sorted(&rules.schedule.manual_override_ains())
+    } else {
+        Vec::new()
+    };
     let (wea_on, wea_cfg) =
         parse_feature_cfg::<WeatherSmartHeatingConfig>(configs, WEATHER_SMART_HEATING);
     let (app_on, app_cfg) =
@@ -385,26 +409,10 @@ async fn build_scope_rules_map(
     let (vac_on, vac_cfg) = parse_feature_cfg::<VacationModeConfig>(configs, VACATION_MODE);
     let (prs_on, prs_cfg) =
         parse_feature_cfg::<PresenceProfilingConfig>(configs, PRESENCE_PROFILING);
-
-    let vac_locked = sorted_vec(
-        &norm_targets
-            .intersection(&rules.vacation.locked_ains)
-            .cloned()
-            .collect(),
-    );
-    let prs_away = sorted_vec(
-        &norm_targets
-            .intersection(&rules.presence.last_setback_ains)
-            .cloned()
-            .collect(),
-    );
-
     json!({
         HEATING_SCHEDULE: {
-            "is_active": sch_on,
-            "active_slot": sch_on.then_some(slot_id),
-            "target_temp": sch_on.then_some(slot_t),
-            "manual_override_ains": overrides,
+            "is_active": sch_on, "active_slot": sch_on.then_some(slot_id),
+            "target_temp": sch_on.then_some(slot_t), "manual_override_ains": overrides,
             "preheat_enabled": preheat_on,
         },
         ADAPTIVE_START: adp_trace,
@@ -414,16 +422,12 @@ async fn build_scope_rules_map(
             &hum_cfg.sanitized(), hum_on, targets, registry, weather_service, sched_base
         ),
         VACATION_MODE: {
-            "is_active": vac_on,
-            "frost_protection_temp": vac_cfg.frost_protection_temp,
-            "end_date_timestamp": vac_cfg.end_date_timestamp,
-            "locked_ains": vac_locked,
+            "is_active": vac_on, "frost_protection_temp": vac_cfg.frost_protection_temp,
+            "end_date_timestamp": vac_cfg.end_date_timestamp, "locked_ains": intersect_sorted(&rules.vacation.locked_ains),
         },
         PRESENCE_PROFILING: {
-            "is_active": prs_on,
-            "learning_mode_only": prs_cfg.learning_mode_only,
-            "away_temp_offset": prs_cfg.away_temp_offset,
-            "away_ains": prs_away,
+            "is_active": prs_on, "learning_mode_only": prs_cfg.learning_mode_only,
+            "away_temp_offset": prs_cfg.away_temp_offset, "away_ains": intersect_sorted(&rules.presence.last_setback_ains),
         },
     })
 }

@@ -109,6 +109,8 @@ pub struct LogRecord {
 struct LoggerInner {
     /// Active minimum severity threshold.
     min_level: LogLevel,
+    /// Explicit CLI color override (`--color`).
+    color_choice: ColorChoice,
     /// Pre-evaluated ANSI terminal color support flag.
     colors_enabled: bool,
     /// Configured secrets scrubbed from every log message (`api_key`, `fritzbox.password`).
@@ -118,13 +120,54 @@ struct LoggerInner {
 }
 
 // =============================================================================
+/// CLI `--color` override controlling ANSI styling on `stderr` and `inquire` prompts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ColorChoice {
+    /// Respect `NO_COLOR`, `TERM=dumb`, TTY detection, and `debug.console_colors`.
+    #[default]
+    Auto,
+    /// Force ANSI color output unless `TERM=dumb`.
+    Always,
+    /// Disable all ANSI color sequences (`--color=never`).
+    Never,
+}
+
+impl ColorChoice {
+    /// Returns the canonical `--color=<value>` token for child `sudo` invocations.
+    #[must_use]
+    pub const fn as_cli_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Always => "always",
+            Self::Never => "never",
+        }
+    }
+}
+
+// =============================================================================
+/// Evaluates `ColorChoice`, `NO_COLOR`, `TERM=dumb`, TTY attachment, and config preference.
+#[must_use]
+pub fn resolve_color_mode(
+    config_colors_enabled: bool,
+    stream_is_tty: bool,
+    choice: ColorChoice,
+) -> bool {
+    let term_dumb = std::env::var("TERM").is_ok_and(|t| t.eq_ignore_ascii_case("dumb"));
+    match choice {
+        ColorChoice::Never => false,
+        ColorChoice::Always => !term_dumb,
+        ColorChoice::Auto => should_use_colors(config_colors_enabled, stream_is_tty),
+    }
+}
+
+// =============================================================================
 /// Evaluates `NO_COLOR`, `TERM=dumb`, TTY attachment, and configuration preference.
 #[must_use]
 pub fn should_use_colors(config_colors_enabled: bool, stream_is_tty: bool) -> bool {
     if !config_colors_enabled || !stream_is_tty {
         return false;
     }
-    if std::env::var_os("NO_COLOR").is_some() {
+    if std::env::var_os("NO_COLOR").is_some_and(|val| !val.is_empty()) {
         return false;
     }
     if let Ok(term) = std::env::var("TERM")
@@ -147,10 +190,21 @@ impl Logger {
     /// Constructs a logger configured for the current `stderr` terminal environment.
     #[must_use]
     pub fn new(min_level: LogLevel, config_colors_enabled: bool) -> Self {
+        Self::new_with_color(min_level, config_colors_enabled, ColorChoice::Auto)
+    }
+
+    /// Constructs a logger applying an explicit [`ColorChoice`] override (`--color`).
+    #[must_use]
+    pub fn new_with_color(
+        min_level: LogLevel,
+        config_colors_enabled: bool,
+        choice: ColorChoice,
+    ) -> Self {
         let stderr_is_tty = std::io::stderr().is_terminal();
         let inner = LoggerInner {
             min_level,
-            colors_enabled: should_use_colors(config_colors_enabled, stderr_is_tty),
+            color_choice: choice,
+            colors_enabled: resolve_color_mode(config_colors_enabled, stderr_is_tty, choice),
             redacted_secrets: Vec::new(),
             ring_buffer: VecDeque::with_capacity(RING_BUFFER_CAPACITY),
         };
@@ -165,6 +219,14 @@ impl Logger {
         self.inner.lock().is_ok_and(|guard| guard.colors_enabled)
     }
 
+    /// Returns the active CLI [`ColorChoice`] override.
+    #[must_use]
+    pub fn color_choice(&self) -> ColorChoice {
+        self.inner
+            .lock()
+            .map_or(ColorChoice::Auto, |guard| guard.color_choice)
+    }
+
     /// Returns the active minimum severity threshold.
     #[must_use]
     pub fn min_level(&self) -> LogLevel {
@@ -175,10 +237,23 @@ impl Logger {
 
     /// Updates `min_level`, `console_colors`, and redacted `secrets` on live `SIGHUP` reload.
     pub fn reconfigure(&self, min_level: LogLevel, config_colors_enabled: bool, secrets: &[&str]) {
+        let choice = self.color_choice();
+        self.reconfigure_with_color(min_level, config_colors_enabled, choice, secrets);
+    }
+
+    /// Updates logger thresholds, [`ColorChoice`], and secret redaction atomically.
+    pub fn reconfigure_with_color(
+        &self,
+        min_level: LogLevel,
+        config_colors_enabled: bool,
+        choice: ColorChoice,
+        secrets: &[&str],
+    ) {
         let stderr_is_tty = std::io::stderr().is_terminal();
         if let Ok(mut guard) = self.inner.lock() {
             guard.min_level = min_level;
-            guard.colors_enabled = should_use_colors(config_colors_enabled, stderr_is_tty);
+            guard.color_choice = choice;
+            guard.colors_enabled = resolve_color_mode(config_colors_enabled, stderr_is_tty, choice);
             guard.redacted_secrets = secrets
                 .iter()
                 .map(|s| s.trim())
@@ -211,6 +286,18 @@ impl Logger {
     /// Records a `CRITICAL` entry.
     pub fn critical(&self, message: &str) {
         self.log(LogLevel::Critical, message);
+    }
+
+    /// Scrubs URI credentials and all configured secrets from `raw_message`.
+    #[must_use]
+    pub fn sanitize_message(&self, raw_message: &str) -> String {
+        let mut clean = sanitize_log_uri(raw_message);
+        if let Ok(guard) = self.inner.lock() {
+            for secret in &guard.redacted_secrets {
+                clean = redact_text(&clean, Some(secret.as_str()));
+            }
+        }
+        clean
     }
 
     /// Sanitizes `message`, appends to the ring buffer, and sends a `journald` datagram.

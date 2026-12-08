@@ -2,7 +2,7 @@
 //!
 //! Enforces the Single-Authority Pattern (`global` / `group` / `device`), rejects standalone
 //! device mutations when locked by a software group (`HTTP 409 Conflict`), manages comfort/eco
-//! presets, and delegates SQL upsert & `Pre-Heat` mirroring to [`super::automation_sql`].
+//! presets, and delegates SQL upsert & `Pre-Heat` mirroring to `super::automation_sql`.
 
 use std::collections::HashMap;
 
@@ -337,29 +337,21 @@ impl Database {
     #[must_use]
     pub(super) fn resolve_scope_forecast_rules(&self, ain: &str) -> ForecastScopeRules {
         let (scope_type, scope_id) = self
-            .resolve_preset_scope(ain)
-            .unwrap_or_else(|_| (SCOPE_DEVICE.to_owned(), ain.to_owned()));
-        let global_map = self
-            .get_all_automation_configs(SCOPE_GLOBAL, SCOPE_GLOBAL)
-            .ok()
-            .map(value_map_to_snapshots)
-            .unwrap_or_default();
+            .log_db_opt("resolve_preset_scope", self.resolve_preset_scope(ain))
+            .unwrap_or_else(|| (SCOPE_DEVICE.to_owned(), ain.to_owned()));
+        let global_map = self.load_scope_snapshots(SCOPE_GLOBAL, SCOPE_GLOBAL);
         let vac = global_map.get(VACATION_MODE).cloned();
         if scope_type == SCOPE_GLOBAL {
             return (None, global_map, vac);
         }
-        let mut rules = self
-            .get_all_automation_configs(&scope_type, &scope_id)
-            .ok()
-            .map(value_map_to_snapshots)
-            .unwrap_or_default();
+        let mut rules = self.load_scope_snapshots(&scope_type, &scope_id);
         let norm_ain = normalize_ain(ain);
         for feat in [WEATHER_SMART_HEATING, HEATING_SCHEDULE] {
-            let local_on = rules.get(feat).is_some_and(|r| r.is_active);
-            let Some(g_rule) = global_map.get(feat).filter(|r| r.is_active) else {
-                continue;
-            };
-            if !local_on && global_affects_ain(&g_rule.config, &norm_ain) {
+            if !rules.get(feat).is_some_and(|r| r.is_active)
+                && let Some(g_rule) = global_map
+                    .get(feat)
+                    .filter(|r| r.is_active && global_affects_ain(&r.config, &norm_ain))
+            {
                 rules.insert(feat.to_owned(), g_rule.clone());
             }
         }
@@ -367,6 +359,20 @@ impl Database {
             .then(|| scope_id.parse::<i64>().ok().map(format_group_id))
             .flatten();
         (gid, rules, vac)
+    }
+
+    /// Loads `RuleSnapshot` entries for `(scope_type, scope_id)` with logged DB fallback.
+    fn load_scope_snapshots(
+        &self,
+        scope_type: &str,
+        scope_id: &str,
+    ) -> HashMap<String, RuleSnapshot> {
+        self.log_db_opt(
+            "get_all_automation_configs",
+            self.get_all_automation_configs(scope_type, scope_id),
+        )
+        .map(value_map_to_snapshots)
+        .unwrap_or_default()
     }
 
     /// Reads a raw parsed JSON `config` map for `(scope_type, scope_id, feature)`.

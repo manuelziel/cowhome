@@ -7,22 +7,24 @@ use std::path::Path;
 
 use crate::cli::output::{ConsolePrinter, write_stdout_line};
 use crate::cli::status_live::render_live_cowhome_telemetry;
-use crate::core::config::AppConfig;
+use crate::core::config::{AppConfig, resolve_database_path};
 use crate::core::constants::app_meta::{
     AUTHORS, LAST_MODIFIED, LICENSE, NAME, SOFTWARE_NAME, VERSION,
 };
 use crate::core::constants::cli_style::{
     ANSI_BLUE, ANSI_GREEN, ANSI_RED, ANSI_YELLOW, STATUS_LABEL_WIDTH, SYM_ERR, SYM_INFO, SYM_OK,
 };
-use crate::core::constants::diagnostics_defaults::DISK_WARN_PERCENT;
+use crate::core::constants::diagnostics_defaults::{
+    BYTES_PER_GIB, DISK_FAIL_PERCENT, DISK_WARN_PERCENT,
+};
 use crate::core::constants::fhs_paths::{
     BINARY_PATH, DESKTOP_ENTRY_PATH, RUN_DIR, STATE_DIR, SYSTEMD_UNIT_PATH,
 };
-use crate::core::constants::service_defaults::ENABLE_DESKTOP_ENTRY;
-use crate::core::diagnostics::query_disk_space;
+use crate::core::constants::service_defaults::{CREATE_SERVICE, ENABLE_DESKTOP_ENTRY};
+use crate::core::diagnostics::{query_disk_space, resolve_storage_probe_dir};
 use crate::core::logger::Logger;
 use crate::core::security::{PathPresence, probe_path_presence};
-use crate::core::validation::{is_api_key_secure, mask_secret};
+use crate::core::validation::{format_host_port, is_api_key_secure, mask_secret};
 use crate::setup::deps::{REQUIRED_DEPENDENCIES, read_os_pretty_name};
 use crate::setup::installer::{SetupStatusReport, inspect_setup_status};
 
@@ -40,9 +42,9 @@ pub fn show_runtime_status(
         logger.min_level()
     ));
     render_active_config_section(config, config_path, config_locked, printer);
-    render_service_and_storage_section(config, printer);
+    render_service_and_storage_section(config_path, printer);
     if !config_locked {
-        render_live_cowhome_telemetry(config, logger, printer);
+        render_live_cowhome_telemetry(config, config_path, logger, printer);
     }
 }
 
@@ -55,59 +57,46 @@ fn render_active_config_section(
     printer: ConsolePrinter,
 ) {
     printer.print_header("Active Configuration");
+    print_kv("Config File:", &config_path.display().to_string());
     if config_locked {
-        print_kv("Config File:", &config_path.display().to_string());
         printer.print_info(&format!(
             "Protected (0750/0640) — run 'sudo {NAME} status' for full config & live devices"
         ));
         return;
     }
-    let fb_user = if config.fritzbox.username.trim().is_empty() {
-        "default"
-    } else {
-        config.fritzbox.username.as_str()
-    };
-    let vac_state = if config.automation.vacation_mode {
-        "on"
-    } else {
-        "off"
-    };
-    print_kv("Config File:", &config_path.display().to_string());
-    print_kv("Log Level:", config.debug.level.as_str());
-    print_kv(
-        "HTTP Server:",
-        &format!(
-            "{}:{} · {}",
-            config.server.host, config.server.port, config.server.base_url
-        ),
+    render_unlocked_config_rows(config, printer);
+}
+
+// =============================================================================
+/// Prints non-secret and masked credential key-value rows when `config.toml` is readable.
+fn render_unlocked_config_rows(config: &AppConfig, printer: ConsolePrinter) {
+    let fb_user = Some(config.fritzbox.username.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("default");
+    let vac = printer.enabled_badge(config.automation.vacation_mode, "on", "off");
+    let dmn = printer.enabled_badge(config.daemon.enabled, "enabled", "disabled");
+    let listen = format_host_port(&config.server.host, config.server.port);
+    let fb_pass = mask_secret(config.fritzbox.password_str());
+    let fb_line = format!(
+        "{} · User: {fb_user} · Pass: {fb_pass} · Poll: {}s",
+        config.fritzbox.host, config.fritzbox.poll_interval
     );
+    let w = &config.weather;
+    let w_line = format!("{:.4}, {:.4} · {}", w.latitude, w.longitude, w.timezone);
+    let srv_line = format!("{listen} · {}", config.server.base_url);
+    let auto_line = format!(
+        "{}s cycle · Vacation: {vac} · Workers: {dmn}",
+        config.automation.interval
+    );
+    print_kv("Log Level:", config.debug.level.as_str());
+    print_kv("HTTP Server:", &srv_line);
     print_kv(
         "API Key:",
-        &format_api_key_badge(&config.api.api_key, printer),
+        &format_api_key_badge(config.api.api_key_str(), printer),
     );
-    print_kv(
-        "FritzBox:",
-        &format!(
-            "{} · User: {fb_user} · Pass: {} · Poll: {}s",
-            config.fritzbox.host,
-            mask_secret(&config.fritzbox.password),
-            config.fritzbox.poll_interval
-        ),
-    );
-    print_kv(
-        "Weather:",
-        &format!(
-            "{:.4}, {:.4} · {}",
-            config.weather.latitude, config.weather.longitude, config.weather.timezone
-        ),
-    );
-    print_kv(
-        "Automation:",
-        &format!(
-            "{}s cycle · Vacation: {vac_state}",
-            config.automation.interval
-        ),
-    );
+    print_kv("FritzBox:", &fb_line);
+    print_kv("Weather:", &w_line);
+    print_kv("Automation:", &auto_line);
 }
 
 // =============================================================================
@@ -131,38 +120,48 @@ fn print_kv(label: &str, value: &str) {
 
 // =============================================================================
 /// Prints live `systemd` unit state, database path, and `statvfs` disk space telemetry.
-fn render_service_and_storage_section(config: &AppConfig, printer: ConsolePrinter) {
-    printer.print_header("Service & Storage Health");
+fn render_service_and_storage_section(config_path: &Path, printer: ConsolePrinter) {
+    let section_title = if CREATE_SERVICE {
+        "Service & Storage Health"
+    } else {
+        "Software & Storage Health"
+    };
+    printer.print_header(section_title);
     let report = inspect_setup_status(false);
     render_software_status_lines(&report, printer);
     render_service_status_line(&report, printer);
 
-    let db_path = config.resolved_database_path();
-    let db_state = match probe_path_presence(&db_path) {
-        PathPresence::Accessible => "present",
-        PathPresence::PermissionDenied => "present (0750 protected)",
-        PathPresence::Missing => "not initialized",
+    let db_path = resolve_database_path(Some(config_path));
+    let (db_color, db_sym, db_state) = match probe_path_presence(db_path) {
+        PathPresence::Present => (ANSI_GREEN, SYM_OK, "present"),
+        PathPresence::Restricted => (ANSI_BLUE, SYM_INFO, "restricted — re-run with sudo"),
+        PathPresence::Missing => (ANSI_BLUE, SYM_INFO, "not initialized"),
     };
     printer.print_status_line(
         "Database",
-        ANSI_BLUE,
-        SYM_INFO,
+        db_color,
+        db_sym,
         &format!("{} ({db_state})", db_path.display()),
     );
+    render_disk_space_line(resolve_storage_probe_dir(db_path), printer);
+}
 
-    let disk_probe = if Path::new(STATE_DIR).exists() {
-        Path::new(STATE_DIR)
-    } else {
-        Path::new("/")
-    };
-    if let Some(disk) = query_disk_space(disk_probe) {
-        let free_gb = disk.free_bytes as f64 / 1_073_741_824.0;
-        let msg = format!("{free_gb:.2} GB free ({:.1}% used)", disk.used_percent);
-        let (color, sym) = if disk.used_percent >= DISK_WARN_PERCENT {
-            (ANSI_YELLOW, SYM_ERR)
+// =============================================================================
+/// Queries `statvfs` on `probe_dir` and renders the two-stage `ISA-18.2` `Disk Space:` row.
+fn render_disk_space_line(probe_dir: &Path, printer: ConsolePrinter) {
+    if let Some(disk) = query_disk_space(probe_dir) {
+        let free_gb = disk.free_bytes as f64 / BYTES_PER_GIB;
+        let (color, sym, suffix) = if disk.used_percent >= DISK_FAIL_PERCENT {
+            (ANSI_RED, SYM_ERR, " [CRITICAL]")
+        } else if disk.used_percent >= DISK_WARN_PERCENT {
+            (ANSI_YELLOW, SYM_ERR, " [WARN]")
         } else {
-            (ANSI_GREEN, SYM_OK)
+            (ANSI_GREEN, SYM_OK, "")
         };
+        let msg = format!(
+            "{free_gb:.2} GB free ({:.1}% used){suffix}",
+            disk.used_percent
+        );
         printer.print_status_line("Disk Space", color, sym, &msg);
     }
 }
@@ -235,7 +234,7 @@ fn render_dependencies_status_line(
 // =============================================================================
 /// Renders the single-line `Service:` summary row when the binary is installed.
 fn render_service_status_line(report: &SetupStatusReport, printer: ConsolePrinter) {
-    if !report.binary_installed {
+    if !CREATE_SERVICE || !report.binary_installed {
         return;
     }
     let summary = report.service.summary_label();
@@ -249,16 +248,23 @@ fn render_service_status_line(report: &SetupStatusReport, printer: ConsolePrinte
 }
 
 // =============================================================================
-/// Renders `═══ System Requirements ═══`.
+/// Renders `═══ System Requirements ═══` matching `02_linux/_project_template`.
 pub fn show_system_requirements(printer: ConsolePrinter) {
     let os_info = read_os_pretty_name();
     let deps_list: Vec<&str> = REQUIRED_DEPENDENCIES.iter().map(|d| d.binary).collect();
+    let deps_summary = if deps_list.is_empty() {
+        String::from("none (self-contained binary)")
+    } else {
+        deps_list.join(", ")
+    };
     printer.print_header("System Requirements");
     eprintln!("Required for {SOFTWARE_NAME}:");
-    eprintln!("  • Operating System: {os_info}");
-    eprintln!("  • Required binaries: {}", deps_list.join(", "));
+    eprintln!("  • Operating System:  {os_info}");
+    eprintln!("  • Required binaries: {deps_summary}");
     eprintln!("  • Installation path: {BINARY_PATH}");
-    eprintln!("  • Service file:      {SYSTEMD_UNIT_PATH}");
+    if CREATE_SERVICE {
+        eprintln!("  • Service file:      {SYSTEMD_UNIT_PATH}");
+    }
 }
 
 // =============================================================================
@@ -291,5 +297,7 @@ pub fn show_detailed_setup_status(skip_deps: bool, printer: ConsolePrinter) {
     if ENABLE_DESKTOP_ENTRY {
         eprintln!("  • Desktop entry:   {DESKTOP_ENTRY_PATH}");
     }
-    eprintln!("  • Service unit:    {SYSTEMD_UNIT_PATH}");
+    if CREATE_SERVICE {
+        eprintln!("  • Service unit:    {SYSTEMD_UNIT_PATH}");
+    }
 }

@@ -26,7 +26,8 @@ use crate::core::time_util::{
     build_action_lww_key, build_automation_lww_key, build_name_lww_key, build_setting_lww_key,
     is_command_expired, normalize_ain,
 };
-use crate::web::response::ApiResult;
+use crate::services::automation::actuation::RULE_TEMP_EPSILON;
+use crate::web::response::{ApiError, ApiResult};
 use crate::web::state::AppState;
 
 /// Candidate parameter keys carrying static calibration offset (`set_offset`).
@@ -125,6 +126,9 @@ pub(super) fn filter_group_action_members(
 
 // =============================================================================
 /// Validates a `ROUTER_01` action and its required `params` upfront.
+///
+/// # Errors
+/// Returns [`ApiError`](crate::web::response::ApiError) (`400 Bad Request`) on invalid action or missing parameter.
 pub(super) fn validate_router_action(action: &str, params: &Map<String, Value>) -> ApiResult<()> {
     match action {
         router_actions::RECONNECT | router_actions::REBOOT => Ok(()),
@@ -148,10 +152,30 @@ pub(super) fn validate_router_action(action: &str, params: &Map<String, Value>) 
 
 // =============================================================================
 /// Validates a Smart Home AHA `action` and its required `params` upfront.
+///
+/// # Errors
+/// Returns [`ApiError`](crate::web::response::ApiError) (`400 Bad Request`) on invalid action or parameter values.
 pub(super) fn validate_aha_action(action: &str, params: &Map<String, Value>) -> ApiResult<()> {
     match action {
         device_actions::SET_SWITCH => parse_bool_param(params, "state").map(|_| ()),
         device_actions::TOGGLE_SWITCH => Ok(()),
+        device_actions::SET_TEMPERATURE
+        | device_actions::SET_PRESETS
+        | device_actions::SET_COMFORT
+        | device_actions::SET_ECO
+        | device_actions::SET_OFFSET => validate_climate_action_params(action, params),
+        device_actions::SET_NAME => parse_name_param(params).map(|_| ()),
+        _ => validate_lighting_or_blind_params(action, params),
+    }
+}
+
+// =============================================================================
+/// Validates thermostat setpoint, preset, or static offset parameters.
+///
+/// # Errors
+/// Returns [`ApiError`](crate::web::response::ApiError) (`400 Bad Request`) if out of bounds.
+fn validate_climate_action_params(action: &str, params: &Map<String, Value>) -> ApiResult<()> {
+    match action {
         device_actions::SET_TEMPERATURE => {
             let temp = parse_float_param(params, "temperature")?;
             if temp < 0.0 || (temp > 0.0 && temp < MIN_THERMOSTAT_TEMP) {
@@ -163,9 +187,9 @@ pub(super) fn validate_aha_action(action: &str, params: &Map<String, Value>) -> 
             Ok(())
         }
         device_actions::SET_PRESETS => {
-            let c = parse_optional_temp(params, COMFORT_PARAM_KEYS)?;
-            let e = parse_optional_temp(params, ECO_PARAM_KEYS)?;
-            if c.is_none() && e.is_none() {
+            if parse_optional_temp(params, COMFORT_PARAM_KEYS)?.is_none()
+                && parse_optional_temp(params, ECO_PARAM_KEYS)?.is_none()
+            {
                 return Err(AppError::Validation(
                     "Missing 'comfort_temperature' or 'eco_temperature' parameter".into(),
                 )
@@ -175,6 +199,17 @@ pub(super) fn validate_aha_action(action: &str, params: &Map<String, Value>) -> 
         }
         device_actions::SET_COMFORT => parse_optional_temp(params, COMFORT_ACTION_KEYS).map(|_| ()),
         device_actions::SET_ECO => parse_optional_temp(params, ECO_ACTION_KEYS).map(|_| ()),
+        _ => parse_offset_value(params).map(|_| ()),
+    }
+}
+
+// =============================================================================
+/// Validates blind, level, HSB color, and Kelvin color-temperature parameters.
+///
+/// # Errors
+/// Returns [`ApiError`](crate::web::response::ApiError) (`400 Bad Request`) on invalid action or parameter bounds.
+fn validate_lighting_or_blind_params(action: &str, params: &Map<String, Value>) -> ApiResult<()> {
+    match action {
         device_actions::SET_BLIND => {
             let st = params.get("state").and_then(Value::as_str).unwrap_or("");
             if !blind_states::ALL.contains(&st) {
@@ -215,14 +250,15 @@ pub(super) fn validate_aha_action(action: &str, params: &Map<String, Value>) -> 
             i64::from(MAX_COLOR_TEMP_KELVIN),
         )
         .map(|_| ()),
-        device_actions::SET_NAME => parse_name_param(params).map(|_| ()),
-        device_actions::SET_OFFSET => parse_offset_value(params).map(|_| ()),
         _ => Err(AppError::Validation(format!("Unknown device action: {action}")).into()),
     }
 }
 
 // =============================================================================
 /// Parses a required boolean parameter (`true`/`false`, `1`/`0`, `"true"`/`"false"`).
+///
+/// # Errors
+/// Returns [`ApiError`](crate::web::response::ApiError) (`400 Bad Request`) if missing or non-boolean.
 pub(super) fn parse_bool_param(params: &Map<String, Value>, key: &str) -> ApiResult<bool> {
     let val = params
         .get(key)
@@ -244,6 +280,9 @@ pub(super) fn parse_bool_param(params: &Map<String, Value>, key: &str) -> ApiRes
 
 // =============================================================================
 /// Parses a required floating-point parameter, rejecting booleans and `null`.
+///
+/// # Errors
+/// Returns [`ApiError`](crate::web::response::ApiError) (`400 Bad Request`) if missing or non-numeric.
 pub(super) fn parse_float_param(params: &Map<String, Value>, key: &str) -> ApiResult<f64> {
     let val = params
         .get(key)
@@ -261,6 +300,9 @@ pub(super) fn parse_float_param(params: &Map<String, Value>, key: &str) -> ApiRe
 
 // =============================================================================
 /// Parses a required integer parameter, rejecting booleans and `null`.
+///
+/// # Errors
+/// Returns [`ApiError`](crate::web::response::ApiError) (`400 Bad Request`) if missing or non-integer.
 pub(super) fn parse_int_param(params: &Map<String, Value>, key: &str) -> ApiResult<i64> {
     let val = params
         .get(key)
@@ -277,6 +319,9 @@ pub(super) fn parse_int_param(params: &Map<String, Value>, key: &str) -> ApiResu
 
 // =============================================================================
 /// Parses a required integer parameter and enforces `[min_val, max_val]` per `openapi.yaml`.
+///
+/// # Errors
+/// Returns [`ApiError`](crate::web::response::ApiError) (`400 Bad Request`) if missing or out of bounds.
 fn parse_bounded_int(
     params: &Map<String, Value>,
     key: &str,
@@ -295,6 +340,9 @@ fn parse_bounded_int(
 
 // =============================================================================
 /// Parses a required non-empty `"name"` string parameter.
+///
+/// # Errors
+/// Returns [`ApiError`](crate::web::response::ApiError) (`400 Bad Request`) if `"name"` is missing or blank.
 pub(super) fn parse_name_param(params: &Map<String, Value>) -> ApiResult<String> {
     params
         .get("name")
@@ -306,6 +354,9 @@ pub(super) fn parse_name_param(params: &Map<String, Value>) -> ApiResult<String>
 
 // =============================================================================
 /// Parses an optional thermostat preset temperature in `[8.0, 28.0] °C`.
+///
+/// # Errors
+/// Returns [`ApiError`](crate::web::response::ApiError) (`400 Bad Request`) if provided and out of bounds.
 pub(super) fn parse_optional_temp(
     params: &Map<String, Value>,
     keys: &[&str],
@@ -327,6 +378,9 @@ pub(super) fn parse_optional_temp(
 
 // =============================================================================
 /// Extracts and validates the raw JSON `"offset"` (`-5.0..=+5.0 °C` in `0.5 °C` steps).
+///
+/// # Errors
+/// Returns [`ApiError`](crate::web::response::ApiError) (`400 Bad Request`) if missing, out of range, or non-`0.5 °C`.
 pub(super) fn parse_offset_value(params: &Map<String, Value>) -> ApiResult<Value> {
     for &key in OFFSET_PARAM_KEYS {
         if let Some(raw) = params.get(key).filter(|v| !v.is_null()) {
@@ -347,4 +401,52 @@ pub(super) fn parse_offset_value(params: &Map<String, Value>) -> ApiResult<Value
         }
     }
     Err(AppError::Validation("Missing 'offset' parameter".into()).into())
+}
+
+// =============================================================================
+/// Persists a custom `name` in SQLite (`LWW`-protected) and updates `StateRegistry`.
+///
+/// # Errors
+/// Returns [`ApiError`] on empty `name` or SQLite failure.
+pub(super) async fn apply_custom_device_name(
+    state: &AppState,
+    ain: &str,
+    params: &Map<String, Value>,
+    eff_ts: f64,
+) -> ApiResult<()> {
+    let clean = parse_name_param(params)?;
+    let ain_owned = ain.to_owned();
+    let name_clone = clean.clone();
+    let applied = state
+        .db
+        .run_blocking(move |db| db.set_custom_name(&ain_owned, &name_clone, Some(eff_ts)))
+        .await
+        .map_err(|e| ApiError::logged(e, &state.logger))?;
+    if applied {
+        state.registry.mutate_device(ain, |d| d.name = clean);
+    }
+    Ok(())
+}
+
+// =============================================================================
+/// Returns `Some(new_preset)` if `cur_t` matched `old_comfort` or `old_eco` before editing.
+#[must_use]
+pub(super) fn resolve_active_preset_shift(
+    cur_t: f64,
+    comfort: f64,
+    eco: f64,
+    old_comfort: Option<f64>,
+    old_eco: Option<f64>,
+) -> Option<f64> {
+    if old_comfort.is_some_and(|oc| {
+        (cur_t - oc).abs() < RULE_TEMP_EPSILON && (comfort - oc).abs() >= RULE_TEMP_EPSILON
+    }) {
+        Some(comfort)
+    } else if old_eco.is_some_and(|oe| {
+        (cur_t - oe).abs() < RULE_TEMP_EPSILON && (eco - oe).abs() >= RULE_TEMP_EPSILON
+    }) {
+        Some(eco)
+    } else {
+        None
+    }
 }

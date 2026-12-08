@@ -177,53 +177,7 @@ pub async fn get_history(
     State(state): State<Arc<AppState>>,
     Query(params): Query<HashMap<String, String>>,
 ) -> ApiResult<Response> {
-    let device = params
-        .get("device")
-        .map(String::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| AppError::Validation("Missing required query parameter: 'device'".into()))?
-        .to_owned();
-
-    let since: Option<i64> = match params.get("since") {
-        Some(raw) => {
-            let parsed = raw.trim().parse::<i64>().map_err(|_| {
-                AppError::Validation(
-                    "Query parameter 'since' must be a non-negative integer UNIX timestamp".into(),
-                )
-            })?;
-            if parsed < 0 {
-                return Err(AppError::Validation(
-                    "Query parameter 'since' must be a non-negative integer UNIX timestamp".into(),
-                )
-                .into());
-            }
-            Some(parsed)
-        }
-        None => None,
-    };
-
-    let limit: usize = match params.get("limit") {
-        Some(raw) => {
-            let parsed = raw.trim().parse::<usize>().map_err(|_| {
-                AppError::Validation(format!(
-                    "Query parameter 'limit' must be between 0 and {MAX_LIMIT} (0 = unlimited)"
-                ))
-            })?;
-            if parsed > MAX_LIMIT {
-                return Err(AppError::Validation(format!(
-                    "Query parameter 'limit' must be between 0 and {MAX_LIMIT} (0 = unlimited)"
-                ))
-                .into());
-            }
-            parsed
-        }
-        None => DEFAULT_LIMIT,
-    };
-
-    let range_val = params
-        .get("range")
-        .map_or_else(|| DEFAULT_RANGE.to_owned(), |s| s.trim().to_owned());
+    let (device, since, limit, range_val) = parse_history_query_params(&params)?;
     let (daily_fc, live_out) = state.forecast_and_outdoor();
     let tz_name = state.home_tz_name();
     let live_targets = state.registry.get_live_thermostat_targets();
@@ -232,7 +186,7 @@ pub async fn get_history(
     let payload = state
         .db
         .run_blocking(move |db| {
-            let q = HistoryQuery {
+            db.get_device_history(&HistoryQuery {
                 ain: &device,
                 since,
                 range_str: Some(&range_val),
@@ -242,13 +196,62 @@ pub async fn get_history(
                 tz_name: Some(&tz_name),
                 live_switches: Some(&live_switches),
                 live_outdoor_temp: live_out,
-            };
-            db.get_device_history(&q)
+            })
         })
         .await
         .map_err(|e| ApiError::logged(e, &state.logger))?;
-
     Ok(api_success(payload, "Historical data retrieved"))
+}
+
+// =============================================================================
+/// Validates `device`, `since`, `limit`, and `range` query parameters for `GET /api/v1/history`.
+///
+/// # Errors
+/// Returns [`ApiError`] (`400 Bad Request`) if `device` is missing or numeric bounds fail.
+fn parse_history_query_params(
+    params: &HashMap<String, String>,
+) -> ApiResult<(String, Option<i64>, usize, String)> {
+    let device = params
+        .get("device")
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| AppError::Validation("Missing required query parameter: 'device'".into()))?
+        .to_owned();
+    let since = match params.get("since") {
+        Some(raw) => {
+            let v = raw
+                .trim()
+                .parse::<i64>()
+                .ok()
+                .filter(|&n| n >= 0)
+                .ok_or_else(|| {
+                    AppError::Validation(
+                        "Query parameter 'since' must be a non-negative integer UNIX timestamp"
+                            .into(),
+                    )
+                })?;
+            Some(v)
+        }
+        None => None,
+    };
+    let limit = match params.get("limit") {
+        Some(raw) => raw
+            .trim()
+            .parse::<usize>()
+            .ok()
+            .filter(|&n| n <= MAX_LIMIT)
+            .ok_or_else(|| {
+                AppError::Validation(format!(
+                    "Query parameter 'limit' must be between 0 and {MAX_LIMIT} (0 = unlimited)"
+                ))
+            })?,
+        None => DEFAULT_LIMIT,
+    };
+    let range_val = params
+        .get("range")
+        .map_or_else(|| DEFAULT_RANGE.to_owned(), |s| s.trim().to_owned());
+    Ok((device, since, limit, range_val))
 }
 
 // =============================================================================

@@ -85,58 +85,65 @@ impl ApparentTemperatureRule {
         registry: &StateRegistry,
         aha: &FritzAhaClient,
     ) {
-        if config.sensor_mapping.is_empty() {
+        for (thermo_ain, sensor_ain) in &config.sensor_mapping {
+            self.evaluate_mapped_pair(thermo_ain, sensor_ain, config, registry, aha)
+                .await;
+        }
+    }
+
+    /// Evaluates one `(thermo_ain, sensor_ain)` pair and dispatches dynamic offset compensation.
+    async fn evaluate_mapped_pair(
+        &self,
+        thermo_ain: &str,
+        sensor_ain: &str,
+        config: &ApparentTemperatureConfig,
+        registry: &StateRegistry,
+        aha: &FritzAhaClient,
+    ) {
+        let Some(thermostat) = registry
+            .get_device(thermo_ain)
+            .filter(|d| is_thermostat_type(&d.device_type))
+        else {
+            return;
+        };
+        let sensor = if sensor_ain.trim().is_empty() {
+            Some(thermostat.clone())
+        } else {
+            registry.get_device(sensor_ain)
+        };
+        let Some(sensor_dev) = sensor else {
+            return;
+        };
+        let is_external = normalize_ain(&sensor_dev.ain) != normalize_ain(&thermostat.ain);
+        if is_external && !sensor_dev.present {
+            registry.mutate_device(&thermostat.ain, |d| {
+                if let Some(t) = d.as_thermostat_mut()
+                    && let Some(hw) = t.temperature_hardware.filter(|&v| v > 0.0)
+                {
+                    t.temperature_current = hw;
+                }
+            });
+            self.restore_uncompensated_target(&thermostat, registry, aha)
+                .await;
             return;
         }
-        for (thermo_ain, sensor_ain) in &config.sensor_mapping {
-            let Some(thermostat) = registry.get_device(thermo_ain) else {
-                continue;
-            };
-            if !is_thermostat_type(&thermostat.device_type) {
-                continue;
-            }
-            let sensor = if sensor_ain.trim().is_empty() {
-                Some(thermostat.clone())
+        let valid_offset = is_external
+            && config.active_offset_control
+            && has_valid_offset_telemetry(&thermostat, &sensor_dev);
+        apply_sensor_to_thermostat(registry, &thermostat.ain, &sensor_dev, valid_offset);
+        if is_external && let Some(refreshed) = registry.get_device(&thermostat.ain) {
+            if config.active_offset_control {
+                self.apply_dynamic_offset(
+                    &refreshed,
+                    &sensor_dev,
+                    config.max_offset,
+                    registry,
+                    aha,
+                )
+                .await;
             } else {
-                registry.get_device(sensor_ain)
-            };
-            let Some(sensor_dev) = sensor else {
-                continue;
-            };
-            let is_external = normalize_ain(&sensor_dev.ain) != normalize_ain(&thermostat.ain);
-            if is_external && !sensor_dev.present {
-                registry.mutate_device(&thermostat.ain, |d| {
-                    if let Some(t) = d.as_thermostat_mut()
-                        && let Some(hw) = t.temperature_hardware.filter(|&v| v > 0.0)
-                    {
-                        t.temperature_current = hw;
-                    }
-                });
-                self.restore_uncompensated_target(&thermostat, registry, aha)
+                self.restore_uncompensated_target(&refreshed, registry, aha)
                     .await;
-                continue;
-            }
-            let valid_offset = is_external
-                && config.active_offset_control
-                && has_valid_offset_telemetry(&thermostat, &sensor_dev);
-            apply_sensor_to_thermostat(registry, &thermostat.ain, &sensor_dev, valid_offset);
-            if !is_external {
-                continue;
-            }
-            if let Some(refreshed) = registry.get_device(&thermostat.ain) {
-                if config.active_offset_control {
-                    self.apply_dynamic_offset(
-                        &refreshed,
-                        &sensor_dev,
-                        config.max_offset,
-                        registry,
-                        aha,
-                    )
-                    .await;
-                } else {
-                    self.restore_uncompensated_target(&refreshed, registry, aha)
-                        .await;
-                }
             }
         }
     }

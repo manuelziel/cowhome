@@ -161,54 +161,17 @@ impl HumidityControlRule {
         let expiry = now_ts + (HUMIDITY_DURATION_MINUTES as f64) * 60.0;
 
         for ain in &config.actor_ain {
-            let Some(actor) = registry.get_device(ain) else {
-                continue;
-            };
-            if !matches!(
-                actor.device_type.as_str(),
-                device_types::THERMOSTAT | device_types::THERMOSTAT_GROUP
-            ) {
-                continue;
-            }
-            let cur_t = actor.as_thermostat().map_or(0.0, |t| t.temperature_target);
-            let is_manual = self
-                .cycle_override_ains
-                .contains(&normalize_ain(&actor.ain));
-            let preheat_t = actor
-                .as_thermostat()
-                .filter(|t| t.preheat_active)
-                .and_then(|t| t.preheat_target_temp)
-                .unwrap_or(0.0);
-            let eff_target = desired
-                .max(preheat_t)
-                .max(if is_manual { cur_t } else { 0.0 });
-            let was_shielding = self.shielding_since.contains_key(&actor.ain);
-            if guard_active {
-                self.previous_targets
-                    .entry(actor.ain.clone())
-                    .or_insert(if base_temp > 0.0 { base_temp } else { cur_t });
-                self.shielding_since
-                    .entry(actor.ain.clone())
-                    .or_insert(now_ts);
-                self.boost_until.insert(actor.ain.clone(), expiry);
-            } else {
-                self.boost_until.remove(&actor.ain);
-                self.shielding_since.remove(&actor.ain);
-                self.previous_targets.remove(&actor.ain);
-            }
-            if (guard_active || was_shielding) && (cur_t - eff_target).abs() >= RULE_TEMP_EPSILON {
-                self.logger.info(&format!(
-                    "HumidityGuard [{}]: target {eff_target}°C (guard {desired}°C, base {base_temp}°C).",
-                    actor.name
-                ));
-                if let Err(err) =
-                    dispatch_thermostat_target(&actor, eff_target, registry, aha).await
-                {
-                    self.logger.warning(&format!(
-                        "HumidityGuard target failed on {}: {err}",
-                        actor.name
-                    ));
-                }
+            if let Some(actor) = registry.get_device(ain) {
+                self.actuate_shielded_actor(
+                    &actor,
+                    desired,
+                    base_temp,
+                    guard_active,
+                    (now_ts, expiry),
+                    registry,
+                    aha,
+                )
+                .await;
             }
         }
         enrich_scope_psychrometrics(
@@ -220,5 +183,136 @@ impl HumidityControlRule {
             None,
             true,
         );
+    }
+
+    /// Updates boost tracking maps and dispatches $\max(T_{\text{guard}}, T_{\text{preheat}})$ to `actor`.
+    #[allow(clippy::too_many_arguments)]
+    async fn actuate_shielded_actor(
+        &mut self,
+        actor: &crate::models::device::DeviceState,
+        desired: f64,
+        base_temp: f64,
+        guard_active: bool,
+        (now_ts, expiry): (f64, f64),
+        registry: &StateRegistry,
+        aha: &FritzAhaClient,
+    ) {
+        if !matches!(
+            actor.device_type.as_str(),
+            device_types::THERMOSTAT | device_types::THERMOSTAT_GROUP
+        ) {
+            return;
+        }
+        let norm = normalize_ain(&actor.ain);
+        let (cur_t, guard_floor, eff_target, saved_t) =
+            self.resolve_shielded_targets(actor, &norm, desired, base_temp);
+        let was_boosting = self.record_actor_shield_state(
+            &norm,
+            guard_active,
+            (cur_t, guard_floor, saved_t),
+            (now_ts, expiry),
+        );
+        if (guard_active || was_boosting) && (cur_t - eff_target).abs() >= RULE_TEMP_EPSILON {
+            if self
+                .apply_actor_target(actor, eff_target, desired, base_temp, registry, aha)
+                .await
+                && guard_active
+            {
+                self.last_guard_targets.insert(norm, eff_target);
+            }
+        } else if guard_active {
+            self.last_guard_targets.insert(norm, eff_target);
+        }
+    }
+
+    /// Resolves `(current_target, guard_floor, effective_target, saved_baseline)` for `actor`.
+    fn resolve_shielded_targets(
+        &self,
+        actor: &crate::models::device::DeviceState,
+        norm_ain: &str,
+        desired: f64,
+        base_temp: f64,
+    ) -> (f64, f64, f64, f64) {
+        let cur_t = actor.as_thermostat().map_or(0.0, |t| t.temperature_target);
+        let is_manual = self.cycle_override_ains.contains(norm_ain);
+        let preheat_t = actor
+            .as_thermostat()
+            .filter(|t| t.preheat_active)
+            .and_then(|t| t.preheat_target_temp)
+            .unwrap_or(0.0);
+        let guard_floor = desired.max(preheat_t);
+        let eff_target = guard_floor.max(if is_manual { cur_t } else { 0.0 });
+        let saved_t = if is_manual && cur_t > 0.0 {
+            cur_t
+        } else if base_temp > 0.0 {
+            base_temp
+        } else {
+            cur_t
+        };
+        (cur_t, guard_floor, eff_target, saved_t)
+    }
+
+    /// Dispatches `eff_target` to `actor`, returning `true` when twin/hardware state updated.
+    async fn apply_actor_target(
+        &self,
+        actor: &crate::models::device::DeviceState,
+        eff_target: f64,
+        desired: f64,
+        base_temp: f64,
+        registry: &StateRegistry,
+        aha: &FritzAhaClient,
+    ) -> bool {
+        if actor.as_thermostat().is_some_and(|t| t.window_open) {
+            registry.mutate_device(&actor.ain, |d| {
+                if let Some(t) = d.as_thermostat_mut() {
+                    t.temperature_target = eff_target;
+                }
+            });
+            return true;
+        }
+        self.logger.info(&format!(
+            "HumidityGuard [{}]: target {eff_target}°C (guard {desired}°C, base {base_temp}°C).",
+            actor.name
+        ));
+        if let Err(err) = dispatch_thermostat_target(actor, eff_target, registry, aha).await {
+            self.logger.warning(&format!(
+                "HumidityGuard target failed on {}: {err}",
+                actor.name
+            ));
+            return false;
+        }
+        true
+    }
+
+    /// Updates normalized shield/boost maps (preserving `shielding_since` during `RECOVERY_CHECK`).
+    fn record_actor_shield_state(
+        &mut self,
+        norm_ain: &str,
+        guard_active: bool,
+        (cur_t, guard_floor, saved_base): (f64, f64, f64),
+        (now_ts, expiry): (f64, f64),
+    ) -> bool {
+        let was_boosting = self.boost_until.contains_key(norm_ain);
+        if guard_active {
+            let last_guard = self.last_guard_targets.get(norm_ain).copied();
+            let user_dialed_above = cur_t > guard_floor + RULE_TEMP_EPSILON
+                && last_guard.is_none_or(|lg| (cur_t - lg).abs() >= RULE_TEMP_EPSILON);
+            if user_dialed_above {
+                self.previous_targets.insert(norm_ain.to_owned(), cur_t);
+            } else {
+                self.previous_targets
+                    .entry(norm_ain.to_owned())
+                    .or_insert(saved_base);
+            }
+            self.shielding_since
+                .entry(norm_ain.to_owned())
+                .or_insert(now_ts);
+            self.boost_until.insert(norm_ain.to_owned(), expiry);
+        } else {
+            self.boost_until.remove(norm_ain);
+            self.previous_targets.remove(norm_ain);
+            self.last_guard_targets.remove(norm_ain);
+        }
+        was_boosting
     }
 }

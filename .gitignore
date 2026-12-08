@@ -41,5 +41,7 @@ logs/
 *.tmp
 *.temp
 
-# Project Resources (internal docs & references)
+# Project Resources (internal docs, references & todo.md)
 _project-resources/
+/todo.md
+/TODO.md

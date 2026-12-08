@@ -74,7 +74,7 @@ pub async fn docs_guard_middleware(
     let client_ip = extract_client_ip(&req, &cfg.api.trusted_proxies);
     enforce_rate_limits(&state, &cfg, client_ip)?;
 
-    if !is_api_key_secure(&cfg.api.api_key) {
+    if !is_api_key_secure(cfg.api.api_key_str()) {
         state
             .logger
             .error("Docs UI rejected: missing or insecure default API key in config!");
@@ -100,7 +100,7 @@ pub async fn auth_middleware(
     let client_ip = extract_client_ip(&req, &cfg.api.trusted_proxies);
     enforce_rate_limits(&state, &cfg, client_ip)?;
 
-    if !is_api_key_secure(&cfg.api.api_key) {
+    if !is_api_key_secure(cfg.api.api_key_str()) {
         state
             .logger
             .error("API authentication rejected: missing or insecure default API key in config!");
@@ -122,7 +122,7 @@ pub async fn auth_middleware(
     let x_key_hdr = header_str(req.headers(), HEADER_API_KEY);
     let provided = extract_request_api_key(auth_hdr, x_key_hdr);
 
-    match validate_api_key(provided, &cfg.api.api_key) {
+    match validate_api_key(provided, cfg.api.api_key_str()) {
         Ok(()) => {
             record_auth_outcome(&state, &cfg, client_ip, true)?;
             Ok(next.run(req).await)
@@ -172,6 +172,9 @@ fn extract_client_ip(req: &Request, trusted_proxies: &[String]) -> IpAddr {
 
 // =============================================================================
 /// Enforces global per-IP request throttling (`120/min`) and failed-login lockout (`5/h`).
+///
+/// # Errors
+/// Returns [`ApiError`] (`429 Too Many Requests`) when either rate-limit window is exceeded.
 fn enforce_rate_limits(state: &AppState, cfg: &AppConfig, client_ip: IpAddr) -> ApiResult<()> {
     if !cfg.rate_limit.enabled {
         return Ok(());
@@ -203,6 +206,9 @@ fn enforce_rate_limits(state: &AppState, cfg: &AppConfig, client_ip: IpAddr) -> 
 
 // =============================================================================
 /// Updates brute-force `RateLimiter` counters after evaluating an authentication attempt.
+///
+/// # Errors
+/// Returns [`ApiError`] (`429 Too Many Requests`) if the failed attempt triggers lockout.
 fn record_auth_outcome(
     state: &AppState,
     cfg: &AppConfig,

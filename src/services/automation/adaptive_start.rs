@@ -149,37 +149,15 @@ impl AdaptiveStartRule {
     ) {
         let now_ts = now_epoch_f64();
         self.prune_expired_epochs(now_ts);
-        let all_devs = resolve_target_devices(config, registry);
-        if !is_active {
-            let ains: Vec<String> = all_devs.iter().map(|d| d.ain.clone()).collect();
-            self.clear_devices(&ains, false, Some(registry));
-            return;
-        }
-        let win_open: Vec<String> = all_devs
-            .iter()
-            .filter(|d| d.as_thermostat().is_some_and(|t| t.window_open))
-            .map(|d| d.ain.clone())
-            .collect();
-        if !win_open.is_empty() {
-            self.clear_devices(&win_open, true, Some(registry));
-        }
-        let devices: Vec<DeviceState> = all_devs
-            .into_iter()
-            .filter(|d| !d.as_thermostat().is_some_and(|t| t.window_open))
-            .collect();
-        let Some((target_epoch, target_temp)) = schedule_transition else {
-            for dev in &devices {
-                set_twin_preheat_state(registry, &dev.ain, false, None, None, false);
-            }
+        let Some(devices) = self.prepare_closed_window_targets(config, is_active, registry) else {
             return;
         };
-        let Some(cur_temp) = resolve_current_room_temp(&devices) else {
-            for dev in &devices {
-                set_twin_preheat_state(registry, &dev.ain, false, None, None, false);
-            }
+        let (Some((target_epoch, target_temp)), Some(cur_temp)) =
+            (schedule_transition, resolve_current_room_temp(&devices))
+        else {
+            reset_twin_preheat_devices(registry, &devices);
             return;
         };
-
         let live_out = weather_service
             .and_then(WeatherService::get_current_weather)
             .and_then(|c| c.temperature);
@@ -196,27 +174,47 @@ impl AdaptiveStartRule {
             .await
         {
             #[allow(clippy::cast_possible_truncation)]
-            let target_time_str = tz
+            let t_str = tz
                 .timestamp_opt(target_epoch as i64, 0)
                 .single()
                 .map_or_else(
                     || String::from("00:00"),
                     |dt| dt.format("%H:%M").to_string(),
                 );
-            self.trigger_preheat(
-                &devices,
-                target_epoch,
-                target_temp,
-                &target_time_str,
-                registry,
-                aha,
-            )
-            .await;
+            self.trigger_preheat(&devices, target_epoch, target_temp, &t_str, registry, aha)
+                .await;
         } else {
-            for dev in &devices {
-                set_twin_preheat_state(registry, &dev.ain, false, None, None, false);
-            }
+            reset_twin_preheat_devices(registry, &devices);
         }
+    }
+
+    /// Clears inactive or open-window devices and returns closed-window thermostat targets.
+    fn prepare_closed_window_targets(
+        &mut self,
+        config: &AdaptiveStartConfig,
+        is_active: bool,
+        registry: &StateRegistry,
+    ) -> Option<Vec<DeviceState>> {
+        let all_devs = resolve_target_devices(config, registry);
+        if !is_active {
+            let ains: Vec<String> = all_devs.iter().map(|d| d.ain.clone()).collect();
+            self.clear_devices(&ains, false, Some(registry));
+            return None;
+        }
+        let win_open: Vec<String> = all_devs
+            .iter()
+            .filter(|d| d.as_thermostat().is_some_and(|t| t.window_open))
+            .map(|d| d.ain.clone())
+            .collect();
+        if !win_open.is_empty() {
+            self.clear_devices(&win_open, true, Some(registry));
+        }
+        Some(
+            all_devs
+                .into_iter()
+                .filter(|d| !d.as_thermostat().is_some_and(|t| t.window_open))
+                .collect(),
+        )
     }
 
     /// Builds the `AdaptiveStart` per-scope diagnostic decision trace JSON object.
@@ -276,48 +274,16 @@ impl AdaptiveStartRule {
     ) -> bool {
         #[allow(clippy::cast_possible_truncation)]
         let epoch_key = target_epoch as i64;
-        if now_ts < target_epoch {
-            for dev in devices {
-                let norm = normalize_ain(&dev.ain);
-                if !self.latched_epochs.contains_key(&norm)
-                    && dev.as_thermostat().is_some_and(|t| {
-                        t.preheat_active
-                            && t.preheat_target_temp
-                                .is_some_and(|pt| (pt - target_temp).abs() < RULE_TEMP_EPSILON)
-                    })
-                {
-                    self.latched_epochs.insert(norm.clone(), epoch_key);
-                    self.dispatched_epochs.insert(norm, epoch_key);
-                }
-            }
-        }
+        self.rehydrate_twin_latches(devices, target_epoch, target_temp, epoch_key, now_ts);
         let already_latched = now_ts < target_epoch
             && devices
                 .iter()
                 .any(|d| self.latched_epochs.get(&normalize_ain(&d.ain)) == Some(&epoch_key));
-
         let preheat_mins = if already_latched {
             0.0
         } else {
-            let deficit = target_temp - cur_temp;
-            if deficit < PREHEAT_MIN_DELTA_C {
-                0.0
-            } else {
-                let ains: Vec<String> = devices.iter().map(|d| d.ain.clone()).collect();
-                let m = db
-                    .run_blocking(move |d| {
-                        Ok(d.resolve_scope_heating_metrics(&ains, live_out, None, None))
-                    })
-                    .await
-                    .unwrap_or_else(|_| {
-                        db.resolve_scope_heating_metrics(&[], live_out, None, None)
-                    });
-                (deficit * m.effective_heating_rate_min_per_c)
-                    .round()
-                    .min(PREHEAT_MAX_MINUTES as f64)
-            }
+            compute_preheat_lead_mins(target_temp - cur_temp, devices, db, live_out).await
         };
-
         let in_window = already_latched
             || (preheat_mins > 0.0
                 && now_ts >= (target_epoch - preheat_mins * SECS_PER_MIN)
@@ -325,13 +291,41 @@ impl AdaptiveStartRule {
         if in_window {
             for dev in devices {
                 let norm = normalize_ain(&dev.ain);
-                let win_open = dev.as_thermostat().is_some_and(|t| t.window_open);
-                if !win_open && self.aborted_epochs.get(&norm) != Some(&epoch_key) {
+                if !dev.as_thermostat().is_some_and(|t| t.window_open)
+                    && self.aborted_epochs.get(&norm) != Some(&epoch_key)
+                {
                     self.latched_epochs.insert(norm, epoch_key);
                 }
             }
         }
         in_window
+    }
+
+    /// Rehydrates active pre-heat latches from persisted Digital Twin flags after daemon restart.
+    fn rehydrate_twin_latches(
+        &mut self,
+        devices: &[DeviceState],
+        target_epoch: f64,
+        target_temp: f64,
+        epoch_key: i64,
+        now_ts: f64,
+    ) {
+        if now_ts >= target_epoch {
+            return;
+        }
+        for dev in devices {
+            let norm = normalize_ain(&dev.ain);
+            if !self.latched_epochs.contains_key(&norm)
+                && dev.as_thermostat().is_some_and(|t| {
+                    t.preheat_active
+                        && t.preheat_target_temp
+                            .is_some_and(|pt| (pt - target_temp).abs() < RULE_TEMP_EPSILON)
+                })
+            {
+                self.latched_epochs.insert(norm.clone(), epoch_key);
+                self.dispatched_epochs.insert(norm, epoch_key);
+            }
+        }
     }
 
     /// Triggers synchronous pre-heating across `devices` unless manually lowered via dial.
@@ -346,42 +340,16 @@ impl AdaptiveStartRule {
     ) {
         #[allow(clippy::cast_possible_truncation)]
         let epoch_key = target_epoch as i64;
-        let lowered = devices.iter().find_map(|d| {
-            let t = d.as_thermostat()?;
-            let norm = normalize_ain(&d.ain);
-            (!t.window_open
-                && self.dispatched_epochs.get(&norm) == Some(&epoch_key)
-                && t.temperature_target > 0.0
-                && t.temperature_target < target_temp - RULE_TEMP_EPSILON)
-                .then_some(t.temperature_target)
-        });
-
-        if let Some(abort_temp) = lowered {
-            for dev in devices {
-                let norm = normalize_ain(&dev.ain);
-                self.aborted_epochs.insert(norm.clone(), epoch_key);
-                self.latched_epochs.remove(&norm);
-                set_twin_preheat_state(registry, &dev.ain, false, None, None, false);
-                let should_revert = dev.as_thermostat().is_some_and(|t| {
-                    !t.window_open && (t.temperature_target - target_temp).abs() < RULE_TEMP_EPSILON
-                });
-                if should_revert
-                    && let Err(err) =
-                        dispatch_thermostat_target(dev, abort_temp, registry, aha).await
-                {
-                    self.logger.warning(&format!(
-                        "Pre-heat abort revert failed for {}: {err}",
-                        dev.name
-                    ));
-                }
-            }
+        if let Some(abort_temp) = self.find_dial_lowered_target(devices, epoch_key, target_temp) {
+            self.revert_aborted_preheat(devices, epoch_key, target_temp, abort_temp, registry, aha)
+                .await;
             return;
         }
-
         for dev in devices {
             let norm = normalize_ain(&dev.ain);
-            let win_open = dev.as_thermostat().is_some_and(|t| t.window_open);
-            if win_open || self.aborted_epochs.get(&norm) == Some(&epoch_key) {
+            if dev.as_thermostat().is_some_and(|t| t.window_open)
+                || self.aborted_epochs.get(&norm) == Some(&epoch_key)
+            {
                 set_twin_preheat_state(registry, &dev.ain, false, None, None, false);
                 continue;
             }
@@ -410,4 +378,80 @@ impl AdaptiveStartRule {
             }
         }
     }
+
+    /// Detects if any already-dispatched thermostat had its target lowered manually via hardware dial.
+    fn find_dial_lowered_target(
+        &self,
+        devices: &[DeviceState],
+        epoch_key: i64,
+        target_temp: f64,
+    ) -> Option<f64> {
+        devices.iter().find_map(|d| {
+            let t = d.as_thermostat()?;
+            let norm = normalize_ain(&d.ain);
+            (!t.window_open
+                && self.dispatched_epochs.get(&norm) == Some(&epoch_key)
+                && t.temperature_target > 0.0
+                && t.temperature_target < target_temp - RULE_TEMP_EPSILON)
+                .then_some(t.temperature_target)
+        })
+    }
+
+    /// Marks `epoch_key` aborted across `devices` and reverts peer thermostats to `abort_temp`.
+    async fn revert_aborted_preheat(
+        &mut self,
+        devices: &[DeviceState],
+        epoch_key: i64,
+        target_temp: f64,
+        abort_temp: f64,
+        registry: &StateRegistry,
+        aha: &FritzAhaClient,
+    ) {
+        for dev in devices {
+            let norm = normalize_ain(&dev.ain);
+            self.aborted_epochs.insert(norm.clone(), epoch_key);
+            self.latched_epochs.remove(&norm);
+            set_twin_preheat_state(registry, &dev.ain, false, None, None, false);
+            let should_revert = dev.as_thermostat().is_some_and(|t| {
+                !t.window_open && (t.temperature_target - target_temp).abs() < RULE_TEMP_EPSILON
+            });
+            if should_revert
+                && let Err(err) = dispatch_thermostat_target(dev, abort_temp, registry, aha).await
+            {
+                self.logger.warning(&format!(
+                    "Pre-heat abort revert failed for {}: {err}",
+                    dev.name
+                ));
+            }
+        }
+    }
+}
+
+// =============================================================================
+/// Resets `preheat_active` telemetry across `devices` without clearing `preheat_paused_reason`.
+fn reset_twin_preheat_devices(registry: &StateRegistry, devices: &[DeviceState]) {
+    for dev in devices {
+        set_twin_preheat_state(registry, &dev.ain, false, None, None, false);
+    }
+}
+
+// =============================================================================
+/// Computes clamped weather-compensated lead time in minutes (`0.0..=180.0`).
+async fn compute_preheat_lead_mins(
+    deficit: f64,
+    devices: &[DeviceState],
+    db: &Database,
+    live_out: Option<f64>,
+) -> f64 {
+    if deficit < PREHEAT_MIN_DELTA_C {
+        return 0.0;
+    }
+    let ains: Vec<String> = devices.iter().map(|d| d.ain.clone()).collect();
+    let m = db
+        .run_blocking(move |d| Ok(d.resolve_scope_heating_metrics(&ains, live_out, None, None)))
+        .await
+        .unwrap_or_else(|_| db.resolve_scope_heating_metrics(&[], live_out, None, None));
+    (deficit * m.effective_heating_rate_min_per_c)
+        .round()
+        .min(PREHEAT_MAX_MINUTES as f64)
 }

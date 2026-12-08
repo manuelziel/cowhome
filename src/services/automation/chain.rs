@@ -24,6 +24,7 @@ use crate::core::domain_constants::{
     },
     hardware::device_types,
 };
+use crate::core::process::is_shutdown_requested;
 use crate::core::time_util::normalize_ain;
 use crate::models::automation::{
     ApparentTemperatureConfig, HeatingScheduleConfig, PresenceProfilingConfig,
@@ -46,6 +47,9 @@ impl RulesEngine {
             .map(|a| normalize_ain(&a))
             .collect();
         for group in groups {
+            if is_shutdown_requested() {
+                break;
+            }
             let members = extract_group_members(Some(group));
             let (targets, group_sensor) = partition_group_members(&members, &self.registry);
             if targets.is_empty() {
@@ -91,6 +95,9 @@ impl RulesEngine {
         scope_traces: &mut Vec<Value>,
     ) {
         for (ain, dev_val) in device_map {
+            if is_shutdown_requested() {
+                break;
+            }
             let norm = normalize_ain(ain);
             if !managed.insert(norm) {
                 continue;
@@ -134,21 +141,14 @@ impl RulesEngine {
         scope_id: &str,
         scope_traces: &mut Vec<Value>,
     ) {
-        if !is_global {
-            let (app_on, app_cfg) =
-                parse_feature_cfg::<ApparentTemperatureConfig>(&configs, APPARENT_TEMPERATURE);
-            if app_on {
-                rules.apparent_temp.enrich_only(&app_cfg, &self.registry);
-            }
-        }
-        sync_scope_thermostat_presets(targets, &mut configs, &self.registry, &self.db).await;
+        self.prepare_scope_inputs(rules, &mut configs, targets, is_global)
+            .await;
         let now_dt = self.now_local();
         let unlocked: Vec<String> = targets
             .iter()
             .filter(|t| !vacation_locked.contains(&normalize_ain(t)))
             .cloned()
             .collect();
-
         let non_summer = self
             .run_weather_step(rules, &configs, &unlocked, is_global, now_dt)
             .await;
@@ -179,23 +179,70 @@ impl RulesEngine {
             now_dt,
         )
         .await;
-        sync_scope_preheat_paused_reasons(
+        self.finalize_scope_chain(
             rules,
             &configs,
+            targets,
+            &unlocked,
+            &sched_targets,
+            vacation_locked,
+            is_global,
+            (scope_type, scope_id),
+            now_dt,
+            scope_traces,
+        )
+        .await;
+    }
+
+    /// Pre-enriches room-sensor temperatures and synchronizes `comfort`/`eco` thermostat presets.
+    async fn prepare_scope_inputs(
+        &self,
+        rules: &mut RuleSet,
+        configs: &mut ScopeConfigMap,
+        targets: &[String],
+        is_global: bool,
+    ) {
+        if !is_global {
+            let (app_on, app_cfg) =
+                parse_feature_cfg::<ApparentTemperatureConfig>(configs, APPARENT_TEMPERATURE);
+            if app_on {
+                rules.apparent_temp.enrich_only(&app_cfg, &self.registry);
+            }
+        }
+        sync_scope_thermostat_presets(targets, configs, &self.registry, &self.db).await;
+    }
+
+    /// Syncs `preheat_paused_reason`, applies offset compensation, and appends the scope trace.
+    #[allow(clippy::too_many_arguments)]
+    async fn finalize_scope_chain(
+        &self,
+        rules: &mut RuleSet,
+        configs: &ScopeConfigMap,
+        targets: &[String],
+        unlocked: &[String],
+        sched_targets: &[String],
+        vacation_locked: &HashSet<String>,
+        is_global: bool,
+        (scope_type, scope_id): (&str, &str),
+        now_dt: DateTime<Tz>,
+        scope_traces: &mut Vec<Value>,
+    ) {
+        sync_scope_preheat_paused_reasons(
+            rules,
+            configs,
             targets,
             vacation_locked,
             is_global,
             &self.registry,
             now_dt,
         );
-        self.apply_scope_offset_compensation(rules, &configs, &unlocked)
+        self.apply_scope_offset_compensation(rules, configs, unlocked)
             .await;
-
         if let Some(entry) = build_scope_trace_entry(
             rules,
-            &configs,
+            configs,
             targets,
-            &sched_targets,
+            sched_targets,
             scope_type,
             scope_id,
             &self.registry,

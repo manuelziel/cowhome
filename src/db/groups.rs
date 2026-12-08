@@ -188,6 +188,9 @@ impl Database {
     }
 
     /// Executes the atomic `software_groups` & `software_group_members` update transaction.
+    ///
+    /// # Errors
+    /// Returns [`AppError`] if updating `software_groups` or memberships fails.
     fn apply_group_update_tx(
         &self,
         num_id: i64,
@@ -198,12 +201,12 @@ impl Database {
         self.with_tx(|tx| {
             if let Some(raw_name) = name {
                 tx.execute(
-                    "UPDATE software_groups SET name = ?, updated_at = datetime(?, 'unixepoch') WHERE group_id = ?",
+                    "UPDATE software_groups SET name = ?, updated_at = datetime(?, 'unixepoch', 'subsec') WHERE group_id = ?",
                     params![raw_name.trim(), eff_ts, num_id],
                 )?;
             } else {
                 tx.execute(
-                    "UPDATE software_groups SET updated_at = datetime(?, 'unixepoch') WHERE group_id = ?",
+                    "UPDATE software_groups SET updated_at = datetime(?, 'unixepoch', 'subsec') WHERE group_id = ?",
                     params![eff_ts, num_id],
                 )?;
             }
@@ -267,6 +270,9 @@ impl Database {
     }
 
     /// Verifies that no candidate AIN already belongs to another software group.
+    ///
+    /// # Errors
+    /// Returns [`AppError::Conflict`] on duplicate group membership or [`AppError::Database`].
     fn validate_exclusive_members(
         &self,
         members: &[String],
@@ -302,6 +308,9 @@ fn sanitize_member_list(members: &[String]) -> Vec<String> {
 
 // =============================================================================
 /// Inserts `software_group_members` and revokes standalone `device`-scoped automations.
+///
+/// # Errors
+/// Returns [`AppError::Database`] if inserting memberships or deleting device rules fails.
 fn insert_group_members_and_revoke(
     conn: &Connection,
     group_id: i64,

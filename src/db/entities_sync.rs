@@ -328,6 +328,9 @@ impl Database {
     }
 
     /// Loads the latest persisted presence `(is_home, ts)` for `norm_mac` if not yet cached.
+    ///
+    /// # Errors
+    /// Returns [`AppError::Database`] if querying `presence_history` fails.
     fn load_presence_baseline_on(
         &self,
         conn: &Connection,
@@ -360,6 +363,9 @@ impl Database {
 
 // =============================================================================
 /// Inserts one `presence_history` row at UNIX timestamp `ts`.
+///
+/// # Errors
+/// Returns [`AppError::Database`] if inserting into `presence_history` fails.
 fn insert_presence_row_on(conn: &Connection, mac: &str, is_home: bool, ts: f64) -> AppResult<()> {
     conn.execute(
         "INSERT INTO presence_history (mac_address, is_home, timestamp)
@@ -398,6 +404,9 @@ pub(super) fn resolve_entity_on(conn: &Connection, ain: &str) -> AppResult<Entit
 
 // =============================================================================
 /// Queries `entities` for an exact or whitespace-insensitive AIN match.
+///
+/// # Errors
+/// Returns [`AppError::Database`] if querying `entities` fails.
 fn query_single_entity(conn: &Connection, candidate: &str) -> AppResult<Option<EntityRow>> {
     let norm = normalize_ain(candidate);
     conn.query_row(

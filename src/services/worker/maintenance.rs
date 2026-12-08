@@ -3,12 +3,12 @@
 //! Separated from [`super::poller`] so cyclic worker orchestration and housekeeping
 //! helpers each remain concise (`<= 450` lines).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use chrono::{TimeZone, Timelike};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use super::poller::{FritzPollingWorker, WorkerCycleState};
 use super::state_builder::TEMP_CHANGE_THRESHOLD;
@@ -17,6 +17,7 @@ use crate::core::domain_constants::{
     analytics::history_defaults::DEFAULT_RETENTION_DAYS,
     automation::automation_identifiers::{PRESENCE_PROFILING, SCOPE_GLOBAL},
     hardware::{
+        device_types,
         special_devices::{ROUTER_AIN, ROUTER_NAME},
         tr064_defaults::UNKNOWN_META,
     },
@@ -30,13 +31,23 @@ use crate::models::device::DeviceState;
 impl FritzPollingWorker {
     /// Polls `ROUTER_01` availability and model metadata via TR-064.
     pub(super) async fn poll_router_device(&self) -> DeviceState {
-        let custom_name = self
+        let custom_name = match self
             .db
-            .run_blocking(|db| db.get_custom_name(ROUTER_AIN))
+            .run_blocking(|db| {
+                Ok(db
+                    .log_db_opt("get_custom_name", db.get_custom_name(ROUTER_AIN))
+                    .flatten())
+            })
             .await
-            .ok()
-            .flatten()
-            .unwrap_or_else(|| ROUTER_NAME.to_owned());
+        {
+            Ok(Some(name)) => name,
+            Ok(None) => ROUTER_NAME.to_owned(),
+            Err(err) => {
+                self.logger
+                    .warning(&format!("Failed reading custom router name: {err}"));
+                ROUTER_NAME.to_owned()
+            }
+        };
         let dev_info = self.tr064.get_device_info().await;
         let model_opt = dev_info
             .as_ref()
@@ -182,10 +193,116 @@ impl FritzPollingWorker {
                 .warning(&format!("Daily Auto-Prune failed: {err}")),
         }
     }
+
+    /// Loads `(software_groups, custom_names)` from SQLite for a poll cycle.
+    pub(super) async fn load_groups_and_names(
+        &self,
+    ) -> Option<(Vec<Value>, HashMap<String, String>)> {
+        let res = self
+            .db
+            .run_blocking(|db| {
+                let groups = db.get_all_software_groups()?;
+                let names = db.get_all_custom_names()?;
+                Ok((groups, names))
+            })
+            .await;
+        match res {
+            Ok(pair) => Some(pair),
+            Err(err) => {
+                self.logger.error(&format!(
+                    "Failed loading SQLite groups/names during poll: {err}"
+                ));
+                None
+            }
+        }
+    }
+
+    /// Loads SQLite baseline snapshots only for thermostats not yet present in `StateRegistry`.
+    pub(super) async fn load_missing_baselines(
+        &self,
+        built: &[DeviceState],
+    ) -> HashMap<String, Map<String, Value>> {
+        let missing: Vec<DeviceState> = built
+            .iter()
+            .filter(|s| {
+                s.device_type == device_types::THERMOSTAT
+                    && self.registry.get_device(&s.ain).is_none()
+            })
+            .cloned()
+            .collect();
+        if missing.is_empty() {
+            return HashMap::new();
+        }
+        match self
+            .db
+            .run_blocking(move |db| Ok(read_device_baselines(&db, missing)))
+            .await
+        {
+            Ok(map) => map,
+            Err(err) => {
+                self.logger
+                    .warning(&format!("Failed loading device baselines: {err}"));
+                HashMap::new()
+            }
+        }
+    }
+
+    /// Commits all device snapshots, `ROUTER_01`, and Wi-Fi presence pings in a single SQLite tx.
+    pub(super) async fn commit_atomic_batch(
+        &self,
+        devices: Vec<DeviceState>,
+        router_state: DeviceState,
+        presence_pings: Vec<(String, bool)>,
+        now_ts: f64,
+    ) {
+        let res = self
+            .db
+            .run_blocking(move |db| {
+                db.with_tx(|tx| {
+                    for dev in &devices {
+                        db.persist_device_history_on(tx, dev, Some(now_ts))?;
+                    }
+                    db.persist_device_history_on(tx, &router_state, Some(now_ts))?;
+                    for (mac, is_home) in &presence_pings {
+                        db.insert_presence_ping_on(tx, mac, *is_home, Some(now_ts))?;
+                    }
+                    Ok(())
+                })
+            })
+            .await;
+        if let Err(err) = res {
+            self.logger
+                .error(&format!("Atomic poll history transaction failed: {err}"));
+        }
+    }
+}
+
+// =============================================================================
+/// Reads initial SQLite baseline maps for `missing` devices, logging unexpected DB errors.
+fn read_device_baselines(
+    db: &Database,
+    missing: Vec<DeviceState>,
+) -> HashMap<String, Map<String, Value>> {
+    let mut out = HashMap::new();
+    for dev in missing {
+        if let Some(map) = db
+            .log_db_opt(
+                "load_initial_device_baseline",
+                db.load_initial_device_baseline(&dev),
+            )
+            .flatten()
+        {
+            out.insert(dev.ain, map);
+        }
+    }
+    out
 }
 
 // =============================================================================
 /// Collects all unique lowercased MAC addresses configured across active `PresenceProfiling` scopes.
+///
+/// # Errors
+/// Returns [`crate::core::error::AppError`] if SQLite scope queries fail.
 fn collect_tracked_presence_macs(db: Database) -> AppResult<Vec<String>> {
     let mut macs = HashSet::new();
     let mut extract = |val: &Value| {

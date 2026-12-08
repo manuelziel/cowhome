@@ -24,14 +24,16 @@ use crate::core::domain_constants::{
     automation::sync_defaults::TARGET_HOLD_SECONDS,
     hardware::{device_types, fritz_bitmask, special_devices::ROUTER_AIN},
 };
+use crate::core::error::{AppError, AppResult};
 use crate::core::logger::Logger;
 use crate::core::time_util::{normalize_ain, now_epoch_f64};
 use crate::db::Database;
 use crate::models::device::DeviceState;
 use crate::models::registry::StateRegistry;
-use crate::services::fritz::{FritzAhaClient, FritzTr064Client, RawAhaDevice};
+use crate::services::fritz::{FritzAhaClient, FritzTr064Client, ParsedDeviceList, RawAhaDevice};
 use crate::services::rate_limiter::RateLimiter;
 use crate::services::weather::WeatherService;
+use crate::services::{is_stop_signaled, run_until_shutdown, wait_or_stop};
 
 // =============================================================================
 /// Mutable inter-cycle tracking state owned by [`FritzPollingWorker`].
@@ -135,45 +137,99 @@ impl FritzPollingWorker {
         self.logger.info(&format!(
             "Starting FritzBox polling loop (Interval: {init_interval}s)"
         ));
-        if wait_or_stop(
-            &mut shutdown_rx,
-            Duration::from_secs(WORKER_STARTUP_DELAY_SECS),
-        )
-        .await
-        {
-            self.logger.info("Stopping FritzBox polling worker...");
-            return;
+        let startup = Duration::from_secs(WORKER_STARTUP_DELAY_SECS);
+        if !wait_or_stop(&mut shutdown_rx, startup).await {
+            self.run_poll_cycles(&mut shutdown_rx).await;
         }
+        self.logger.info("Stopping FritzBox polling worker...");
+    }
+
+    /// Executes periodic FritzBox poll and maintenance cycles until shutdown is signaled.
+    async fn run_poll_cycles(&self, shutdown_rx: &mut watch::Receiver<bool>) {
         loop {
-            if *shutdown_rx.borrow() {
+            if is_stop_signaled(Some(shutdown_rx)) {
                 break;
             }
             let started = Instant::now();
-            self.execute_poll_cycle().await;
+            self.execute_poll_cycle_interruptible(Some(shutdown_rx))
+                .await;
+            if is_stop_signaled(Some(shutdown_rx)) {
+                break;
+            }
             let (poll_secs, rl_win) = self.timing.read().map_or(
                 (DEFAULT_FRITZBOX_POLL_SECS, DEFAULT_RATE_LIMIT_WINDOW_SECS),
                 |g| *g,
             );
             self.cleanup_rate_limiter_if_due(started, rl_win);
             self.prune_history_if_due(now_epoch_f64()).await;
-
-            let elapsed = started.elapsed().as_secs();
-            let sleep_secs = poll_secs.saturating_sub(elapsed).max(WORKER_MIN_SLEEP_SECS);
-            if wait_or_stop(&mut shutdown_rx, Duration::from_secs(sleep_secs)).await {
+            let sleep_secs = poll_secs
+                .saturating_sub(started.elapsed().as_secs())
+                .max(WORKER_MIN_SLEEP_SECS);
+            if wait_or_stop(shutdown_rx, Duration::from_secs(sleep_secs)).await {
                 break;
             }
         }
-        self.logger.info("Stopping FritzBox polling worker...");
     }
 
     /// Executes one complete AHA + TR-064 + Presence + atomic SQLite commit poll cycle.
     pub async fn execute_poll_cycle(&self) {
-        let now_ts = now_epoch_f64();
-        let aha_res = self.aha.get_devices().await;
-        let router_state = self.poll_router_device().await;
-        let presence_pings = self.poll_configured_presence_macs().await;
+        self.execute_poll_cycle_interruptible(None).await;
+    }
 
-        let parsed_list = match aha_res {
+    /// Executes one poll cycle, cancelling in-flight read polls immediately on `shutdown_rx`.
+    async fn execute_poll_cycle_interruptible(
+        &self,
+        mut shutdown_rx: Option<&mut watch::Receiver<bool>>,
+    ) {
+        let now_ts = now_epoch_f64();
+        let Some((aha_res, router_state, presence_pings)) =
+            self.poll_gateway_inputs(shutdown_rx.as_deref_mut()).await
+        else {
+            return;
+        };
+        if let Some(raw_devices) = self.unpack_aha_devices(aha_res) {
+            self.process_and_commit_cycle(
+                raw_devices,
+                router_state,
+                presence_pings,
+                now_ts,
+                shutdown_rx.as_deref(),
+            )
+            .await;
+        } else {
+            self.registry
+                .update_device(ROUTER_AIN, router_state.clone());
+            self.commit_atomic_batch(Vec::new(), router_state, presence_pings, now_ts)
+                .await;
+        }
+    }
+
+    /// Polls AHA devices, TR-064 router state, and Wi-Fi presence MACs, returning `None` on stop.
+    async fn poll_gateway_inputs(
+        &self,
+        mut shutdown_rx: Option<&mut watch::Receiver<bool>>,
+    ) -> Option<(
+        AppResult<ParsedDeviceList>,
+        DeviceState,
+        Vec<(String, bool)>,
+    )> {
+        let aha_res =
+            run_until_shutdown(shutdown_rx.as_deref_mut(), self.aha.get_devices()).await?;
+        if matches!(aha_res, Err(AppError::Cancelled)) {
+            return None;
+        }
+        let router =
+            run_until_shutdown(shutdown_rx.as_deref_mut(), self.poll_router_device()).await?;
+        let pings = run_until_shutdown(shutdown_rx, self.poll_configured_presence_macs()).await?;
+        Some((aha_res, router, pings))
+    }
+
+    /// Extracts raw AHA devices, updates fallback firmware, and prunes suppressed shell AINs.
+    fn unpack_aha_devices(
+        &self,
+        aha_res: AppResult<ParsedDeviceList>,
+    ) -> Option<Vec<RawAhaDevice>> {
+        match aha_res {
             Ok(list) => {
                 if let Some(ref fw) = list.firmware_version {
                     self.tr064.set_fallback_firmware(Some(fw));
@@ -188,16 +244,6 @@ impl FritzPollingWorker {
                     .error(&format!("Failed to poll Smart Home devices: {err}"));
                 None
             }
-        };
-
-        if let Some(raw_devices) = parsed_list {
-            self.process_and_commit_cycle(raw_devices, router_state, presence_pings, now_ts)
-                .await;
-        } else {
-            self.registry
-                .update_device(ROUTER_AIN, router_state.clone());
-            self.commit_atomic_batch(Vec::new(), router_state, presence_pings, now_ts)
-                .await;
         }
     }
 
@@ -208,58 +254,54 @@ impl FritzPollingWorker {
         router_state: DeviceState,
         presence_pings: Vec<(String, bool)>,
         now_ts: f64,
+        shutdown_rx: Option<&watch::Receiver<bool>>,
     ) {
-        let groups_and_names = self
-            .db
-            .run_blocking(|db| {
-                let groups = db.get_all_software_groups()?;
-                let names = db.get_all_custom_names()?;
-                Ok((groups, names))
-            })
-            .await;
-        let (groups, custom_names) = match groups_and_names {
-            Ok(pair) => pair,
-            Err(err) => {
-                self.logger.error(&format!(
-                    "Failed loading SQLite groups/names during poll: {err}"
-                ));
-                return;
-            }
+        let Some((groups, custom_names)) = self.load_groups_and_names().await else {
+            return;
         };
-
+        if is_stop_signaled(shutdown_rx) {
+            return;
+        }
         self.sync_software_group_thermostats(&raw_devices, &groups, now_ts)
             .await;
-        let sw_map = build_software_group_ain_map(&groups);
-
-        let mut built: Vec<DeviceState> = {
-            let db_ref = &self.db;
-            raw_devices
-                .iter()
-                .map(|raw| {
-                    let disp = resolve_display_name(
-                        &raw.ain,
-                        &raw.normalized_ain,
-                        &raw.name,
-                        &custom_names,
-                    );
-                    let sw_info = sw_map.get(&raw.normalized_ain);
-                    let grp_ain = sw_info.map(|i| i.prefixed_id.clone());
-                    let mut st = build_device_state(raw, disp, grp_ain, db_ref);
-                    apply_software_group_authority(&mut st, sw_info);
-                    self.warn_on_fritz_offset(&st);
-                    st
-                })
-                .collect()
-        };
-        built.sort_by_key(|s| u8::from(s.device_type == device_types::THERMOSTAT));
-
+        if is_stop_signaled(shutdown_rx) {
+            return;
+        }
+        let mut built = self.build_polled_devices(&raw_devices, &groups, &custom_names);
         let baselines = self.load_missing_baselines(&built).await;
         self.apply_preservation_and_registry(&mut built, &baselines, now_ts);
         self.registry
             .update_device(ROUTER_AIN, router_state.clone());
         self.commit_atomic_batch(built, router_state, presence_pings, now_ts)
             .await;
-        self.refresh_house_analytics().await;
+        if !is_stop_signaled(shutdown_rx) {
+            self.refresh_house_analytics().await;
+        }
+    }
+
+    /// Builds sorted [`DeviceState`] entries enriched with display names and group authority.
+    fn build_polled_devices(
+        &self,
+        raw_devices: &[RawAhaDevice],
+        groups: &[Value],
+        custom_names: &HashMap<String, String>,
+    ) -> Vec<DeviceState> {
+        let sw_map = build_software_group_ain_map(groups);
+        let mut built: Vec<DeviceState> = raw_devices
+            .iter()
+            .map(|raw| {
+                let disp =
+                    resolve_display_name(&raw.ain, &raw.normalized_ain, &raw.name, custom_names);
+                let sw_info = sw_map.get(&raw.normalized_ain);
+                let grp_ain = sw_info.map(|i| i.prefixed_id.clone());
+                let mut st = build_device_state(raw, disp, grp_ain, &self.db);
+                apply_software_group_authority(&mut st, sw_info);
+                self.warn_on_fritz_offset(&st);
+                st
+            })
+            .collect();
+        built.sort_by_key(|s| u8::from(s.device_type == device_types::THERMOSTAT));
+        built
     }
 
     /// Applies target/sensor preservation onto `built` and updates `StateRegistry`.
@@ -301,29 +343,13 @@ impl FritzPollingWorker {
         if groups.is_empty() {
             return;
         }
-        let mut current_targets = HashMap::new();
         let mut last_targets = self
             .cycle_state
             .lock()
             .map(|g| g.last_target_temps.clone())
             .unwrap_or_default();
-
-        for dev in devices {
-            if (dev.bitmask & fritz_bitmask::THERMOSTAT) == 0 && dev.hkr_temp.is_none() {
-                continue;
-            }
-            let raw_t = dev.target_temperature.unwrap_or(0.0);
-            let eff_t =
-                resolve_effective_user_target(&self.registry, &dev.ain, raw_t, None, now_ts);
-            current_targets.insert(dev.normalized_ain.clone(), eff_t);
-            if let Some(prev) = self.registry.get_device(&dev.ain)
-                && prev
-                    .as_thermostat()
-                    .is_some_and(|t| t.target_hold_until > now_ts)
-            {
-                last_targets.insert(dev.normalized_ain.clone(), eff_t);
-            }
-        }
+        let mut current_targets =
+            self.collect_polled_thermostat_targets(devices, &mut last_targets, now_ts);
 
         for grp in groups {
             let gname = grp.get("name").and_then(Value::as_str).unwrap_or("Unknown");
@@ -336,8 +362,7 @@ impl FritzPollingWorker {
                 .map(normalize_ain)
                 .collect();
             let changed_src = norm_members.iter().find_map(|norm| {
-                let cur = *current_targets.get(norm)?;
-                let prev = *last_targets.get(norm)?;
+                let (cur, prev) = (*current_targets.get(norm)?, *last_targets.get(norm)?);
                 ((cur - prev).abs() > TEMP_CHANGE_THRESHOLD).then(|| (norm.clone(), cur))
             });
             if let Some((src_ain, target_temp)) = changed_src {
@@ -357,6 +382,33 @@ impl FritzPollingWorker {
         if let Ok(mut guard) = self.cycle_state.lock() {
             guard.last_target_temps = last_targets;
         }
+    }
+
+    /// Collects effective user targets for polled thermostats while respecting active holds.
+    fn collect_polled_thermostat_targets(
+        &self,
+        devices: &[RawAhaDevice],
+        last_targets: &mut HashMap<String, f64>,
+        now_ts: f64,
+    ) -> HashMap<String, f64> {
+        let mut current_targets = HashMap::new();
+        for dev in devices {
+            if (dev.bitmask & fritz_bitmask::THERMOSTAT) == 0 && dev.hkr_temp.is_none() {
+                continue;
+            }
+            let raw_t = dev.target_temperature.unwrap_or(0.0);
+            let eff_t =
+                resolve_effective_user_target(&self.registry, &dev.ain, raw_t, None, now_ts);
+            current_targets.insert(dev.normalized_ain.clone(), eff_t);
+            if let Some(prev) = self.registry.get_device(&dev.ain)
+                && prev
+                    .as_thermostat()
+                    .is_some_and(|t| t.target_hold_until > now_ts)
+            {
+                last_targets.insert(dev.normalized_ain.clone(), eff_t);
+            }
+        }
+        current_targets
     }
 
     /// Sends `set_target_temperature` to all sibling thermostats in `norm_members`.
@@ -403,76 +455,5 @@ impl FritzPollingWorker {
                 }
             }
         }
-    }
-
-    /// Loads SQLite baseline snapshots only for thermostats not yet present in `StateRegistry`.
-    async fn load_missing_baselines(
-        &self,
-        built: &[DeviceState],
-    ) -> HashMap<String, Map<String, Value>> {
-        let missing: Vec<DeviceState> = built
-            .iter()
-            .filter(|s| {
-                s.device_type == device_types::THERMOSTAT
-                    && self.registry.get_device(&s.ain).is_none()
-            })
-            .cloned()
-            .collect();
-        if missing.is_empty() {
-            return HashMap::new();
-        }
-        self.db
-            .run_blocking(move |db| {
-                let mut out = HashMap::new();
-                for dev in missing {
-                    if let Ok(Some(map)) = db.load_initial_device_baseline(&dev) {
-                        out.insert(dev.ain, map);
-                    }
-                }
-                Ok(out)
-            })
-            .await
-            .unwrap_or_default()
-    }
-
-    /// Commits all device snapshots, `ROUTER_01`, and Wi-Fi presence pings in a single SQLite tx.
-    async fn commit_atomic_batch(
-        &self,
-        devices: Vec<DeviceState>,
-        router_state: DeviceState,
-        presence_pings: Vec<(String, bool)>,
-        now_ts: f64,
-    ) {
-        let res = self
-            .db
-            .run_blocking(move |db| {
-                db.with_tx(|tx| {
-                    for dev in &devices {
-                        db.persist_device_history_on(tx, dev, Some(now_ts))?;
-                    }
-                    db.persist_device_history_on(tx, &router_state, Some(now_ts))?;
-                    for (mac, is_home) in &presence_pings {
-                        db.insert_presence_ping_on(tx, mac, *is_home, Some(now_ts))?;
-                    }
-                    Ok(())
-                })
-            })
-            .await;
-        if let Err(err) = res {
-            self.logger
-                .error(&format!("Atomic poll history transaction failed: {err}"));
-        }
-    }
-}
-
-// =============================================================================
-/// Sleeps for `duration` or returns `true` immediately when `shutdown_rx` signals shutdown.
-async fn wait_or_stop(shutdown_rx: &mut watch::Receiver<bool>, duration: Duration) -> bool {
-    if *shutdown_rx.borrow() {
-        return true;
-    }
-    tokio::select! {
-        _ = tokio::time::sleep(duration) => *shutdown_rx.borrow(),
-        res = shutdown_rx.changed() => res.is_err() || *shutdown_rx.borrow(),
     }
 }

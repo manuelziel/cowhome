@@ -1,160 +1,154 @@
-//! Validated prompt primitives for interactive configuration editing (`cowhome config`).
+//! Validated `inquire` prompt primitives and [`EditorFeedback`] for `cowhome config`.
 //!
-//! Enforces `clig.dev` & Calm-UI ergonomics: concise prompt labels with bracketed defaults,
-//! in-place validation retries on typos (preserving earlier inputs), and clean `EOF` exit.
+//! Enforces `clig.dev` & Calm-UI ergonomics: inline validation in `inquire`, masked
+//! `SecretString` password entry, `Esc` step-back (`Ok(None)`), and `Ctrl+C` (`EXIT_SIGINT`).
 
-use std::str::FromStr;
+use secrecy::{ExposeSecret, SecretString};
 
-use crate::cli::input::{prompt_confirm, prompt_line};
+use crate::cli::input::{
+    prompt_confirm, prompt_int, prompt_secret, prompt_select_at, prompt_text, prompt_validated_text,
+};
 use crate::cli::output::ConsolePrinter;
-use crate::core::constants::service_defaults::MIN_API_KEY_LEN;
-use crate::core::domain_constants::automation::weather_defaults::MAX_FORECAST_DAYS;
-use crate::core::error::{AppError, AppResult};
+use crate::core::config::AppConfig;
+use crate::core::constants::service_defaults::{
+    DEFAULT_FRITZBOX_POLL_SECS, MAX_INTERVAL_SECS, MAX_RATE_LIMIT_COUNT, MIN_API_KEY_LEN,
+};
+use crate::core::error::AppResult;
+use crate::core::logger::LogLevel;
 use crate::core::validation::{
-    is_api_key_secure, mask_secret, parse_ip_or_cidr, validate_coordinates, validate_host_or_ip,
-    validate_http_endpoint, validate_safe_path, validate_timezone,
+    is_api_key_secure, mask_secret, parse_ip_or_cidr, validate_host_or_ip, validate_http_endpoint,
+    validate_timezone,
 };
 
-// =============================================================================
-/// Wraps [`prompt_line`], mapping [`AppError::Cancelled`] cleanly to `Ok(None)`.
-///
-/// # Errors
-/// Returns [`AppError::Io`] on unrecoverable terminal stream errors.
-pub fn prompt_or_cancel(label: &str, default: Option<&str>) -> AppResult<Option<String>> {
-    match prompt_line(label, default) {
-        Ok(val) => Ok(Some(val)),
-        Err(AppError::Cancelled) => Ok(None),
-        Err(err) => Err(err),
-    }
-}
+/// Selectable log levels inside `Configure -> Limits -> Logging` (`<= 9` items -> `j`/`k`).
+const LOG_LEVEL_ITEMS: &[(LogLevel, &str)] = &[
+    (LogLevel::Debug, "DEBUG"),
+    (LogLevel::Info, "INFO"),
+    (LogLevel::Warning, "WARNING"),
+    (LogLevel::Error, "ERROR"),
+    (LogLevel::Critical, "CRITICAL"),
+    (LogLevel::Notset, "NOTSET"),
+];
 
 // =============================================================================
-/// Wraps [`prompt_confirm`], mapping [`AppError::Cancelled`] cleanly to `Ok(None)`.
-///
-/// # Errors
-/// Returns [`AppError::Io`] on unrecoverable terminal stream errors.
-pub fn prompt_bool_or_cancel(question: &str, default_yes: bool) -> AppResult<Option<bool>> {
-    match prompt_confirm(question, default_yes) {
-        Ok(val) => Ok(Some(val)),
-        Err(AppError::Cancelled) => Ok(None),
-        Err(err) => Err(err),
-    }
+/// Transient status banner rendered above the next `Configure` menu frame.
+#[derive(Debug, Clone)]
+pub enum EditorFeedback {
+    /// Green `✓` confirmation message.
+    Success(String),
+    /// Blue `ℹ` informational message.
+    Info(String),
+    /// Red `✗` error message.
+    Error(String),
 }
 
-// =============================================================================
-/// Prompts for a hostname/IP until valid (`RFC 1035` / `IPv4` / `IPv6`) or cancelled.
-///
-/// # Errors
-/// Returns [`AppError::Io`] on unrecoverable terminal stream errors.
-pub fn prompt_checked_host(
-    label: &str,
-    default: &str,
-    printer: ConsolePrinter,
-) -> AppResult<Option<String>> {
-    loop {
-        let Some(host) = prompt_or_cancel(label, Some(default))? else {
-            return Ok(None);
-        };
-        match validate_host_or_ip(&host) {
-            Ok(()) => return Ok(Some(host)),
-            Err(err) => printer.print_error(&err.to_string()),
+impl EditorFeedback {
+    /// Emits this feedback notice on `stderr` through `printer`.
+    pub fn render(&self, printer: ConsolePrinter) {
+        match self {
+            Self::Success(msg) => printer.print_success(msg),
+            Self::Info(msg) => printer.print_info(msg),
+            Self::Error(msg) => printer.print_error(msg),
         }
     }
 }
 
 // =============================================================================
-/// Prompts for an `http://` or `https://` base URL until valid or cancelled.
+/// Prompts for a hostname or IP address (`RFC 1035` / `IPv4` / `IPv6`, `Esc` = `None`).
 ///
 /// # Errors
-/// Returns [`AppError::Io`] on unrecoverable terminal stream errors.
-pub fn prompt_checked_url(
-    label: &str,
-    default: &str,
-    printer: ConsolePrinter,
-) -> AppResult<Option<String>> {
-    loop {
-        let Some(url) = prompt_or_cancel(label, Some(default))? else {
-            return Ok(None);
-        };
-        match validate_http_endpoint(&url) {
-            Ok(()) => return Ok(Some(url)),
-            Err(err) => printer.print_error(&err.to_string()),
-        }
-    }
+/// Returns [`crate::core::error::AppError`] on `Ctrl+C` or terminal failure.
+pub fn prompt_checked_host(label: &str, default: &str, colors: bool) -> AppResult<Option<String>> {
+    prompt_validated_text(
+        label,
+        Some(default),
+        |raw| validate_host_or_ip(raw).is_ok(),
+        "Enter a valid hostname, IPv4, or IPv6 address",
+        colors,
+    )
 }
 
 // =============================================================================
-/// Prompts for a safe filesystem path (no `..` traversal) until valid or cancelled.
+/// Prompts for an `http://` or `https://` base URL (`Esc` = `None`).
 ///
 /// # Errors
-/// Returns [`AppError::Io`] on unrecoverable terminal stream errors.
-pub fn prompt_checked_path(
-    label: &str,
-    default: &str,
-    field_name: &str,
-    printer: ConsolePrinter,
-) -> AppResult<Option<String>> {
-    loop {
-        let Some(path) = prompt_or_cancel(label, Some(default))? else {
-            return Ok(None);
-        };
-        match validate_safe_path(&path, field_name) {
-            Ok(()) => return Ok(Some(path)),
-            Err(err) => printer.print_error(&err.to_string()),
-        }
-    }
+/// Returns [`crate::core::error::AppError`] on `Ctrl+C` or terminal failure.
+pub fn prompt_checked_url(label: &str, default: &str, colors: bool) -> AppResult<Option<String>> {
+    prompt_validated_text(
+        label,
+        Some(default),
+        |raw| validate_http_endpoint(raw).is_ok(),
+        "Enter a valid http:// or https:// base URL",
+        colors,
+    )
 }
 
 // =============================================================================
-/// Prompts for a masked secret, keeping `current` when Enter is pressed empty.
+/// Prompts for a masked REST API key (`>= 16` printable ASCII chars, `Enter` keeps valid key).
 ///
 /// # Errors
-/// Returns [`AppError::Io`] on unrecoverable terminal stream errors.
-pub fn prompt_masked_secret(label: &str, current: &str) -> AppResult<Option<String>> {
-    let hint = format!("{label} [{}, Enter to keep]", mask_secret(current));
-    let Some(entered) = prompt_or_cancel(&hint, None)? else {
+/// Returns [`crate::core::error::AppError`] on `Ctrl+C` or terminal failure.
+pub fn prompt_api_key(current_key: &SecretString, colors: bool) -> AppResult<Option<SecretString>> {
+    let current_raw = current_key.expose_secret();
+    let allow_keep = is_api_key_secure(current_raw);
+    let prompt = format!("API key (current: {})", mask_secret(current_raw));
+    let err_msg =
+        format!("API key must be >= {MIN_API_KEY_LEN} printable ASCII chars (no placeholders)");
+    let Some(edit) = prompt_secret(
+        &prompt,
+        (allow_keep, false),
+        is_api_key_secure,
+        &err_msg,
+        colors,
+    )?
+    else {
         return Ok(None);
     };
-    if entered.is_empty() {
-        Ok(Some(current.to_owned()))
-    } else {
-        Ok(Some(entered))
-    }
+    Ok(Some(edit.unwrap_or_else(|| current_key.clone())))
 }
 
 // =============================================================================
-/// Prompts for a strong API key (`>= 16` printable ASCII chars) until valid or cancelled.
+/// Prompts for a masked FritzBox password (`Enter` keeps current, `"-"` clears).
 ///
 /// # Errors
-/// Returns [`AppError::Io`] on unrecoverable terminal stream errors.
-pub fn prompt_api_key(current_key: &str, printer: ConsolePrinter) -> AppResult<Option<String>> {
-    loop {
-        let Some(candidate) = prompt_masked_secret("API key", current_key)? else {
-            return Ok(None);
-        };
-        if is_api_key_secure(&candidate) {
-            return Ok(Some(candidate));
-        }
-        printer.print_error(&format!(
-            "API key must be at least {MIN_API_KEY_LEN} printable ASCII characters (no placeholders)."
-        ));
-    }
+/// Returns [`crate::core::error::AppError`] on `Ctrl+C` or terminal failure.
+pub fn prompt_fritz_password(
+    current_pw: &SecretString,
+    colors: bool,
+) -> AppResult<Option<SecretString>> {
+    let current_raw = current_pw.expose_secret();
+    let prompt = format!("FritzBox password (current: {})", mask_secret(current_raw));
+    let Some(edit) = prompt_secret(
+        &prompt,
+        (true, true),
+        |raw| !raw.trim().is_empty(),
+        "Password cannot be empty (enter '-' to clear)",
+        colors,
+    )?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(edit.unwrap_or_else(|| current_pw.clone())))
 }
 
 // =============================================================================
-/// Prompts for comma-separated `trusted_proxies` IPs/CIDRs until valid or cancelled.
+/// Prompts for comma-separated `trusted_proxies` IPs/CIDRs (empty clears list, `Esc` = `None`).
 ///
 /// # Errors
-/// Returns [`AppError::Io`] on unrecoverable terminal stream errors.
-pub fn prompt_trusted_proxies(
-    current: &[String],
-    printer: ConsolePrinter,
-) -> AppResult<Option<Vec<String>>> {
-    let joined = current.join(", ");
+/// Returns [`crate::core::error::AppError`] on `Ctrl+C` or terminal failure.
+pub fn prompt_trusted_proxies(current: &[String], colors: bool) -> AppResult<Option<Vec<String>>> {
+    let mut draft = current.join(", ");
+    let printer = ConsolePrinter::new(colors);
     loop {
-        let Some(raw) = prompt_or_cancel("Trusted proxies", Some(&joined))? else {
+        let Some(raw) = prompt_text(
+            "Trusted proxies (comma-separated IPs/CIDRs, empty for none)",
+            Some(&draft),
+            colors,
+        )?
+        else {
             return Ok(None);
         };
+        draft.clone_from(&raw);
         let tokens: Vec<String> = raw
             .split(',')
             .map(str::trim)
@@ -170,130 +164,146 @@ pub fn prompt_trusted_proxies(
 }
 
 // =============================================================================
-/// Prompts and validates WGS-84 `(latitude, longitude)` coordinates with retry.
+/// Prompts for a bounded floating-point number in `[min_val, max_val]` (`Esc` = `None`).
 ///
 /// # Errors
-/// Returns [`AppError::Io`] on unrecoverable terminal stream errors.
-pub fn prompt_lat_lon(
-    cur_lat: f64,
-    cur_lon: f64,
-    printer: ConsolePrinter,
-) -> AppResult<Option<(f64, f64)>> {
-    let (lat_s, lon_s) = (cur_lat.to_string(), cur_lon.to_string());
-    loop {
-        let Some(raw_lat) = prompt_or_cancel("Latitude", Some(&lat_s))? else {
-            return Ok(None);
-        };
-        let Some(raw_lon) = prompt_or_cancel("Longitude", Some(&lon_s))? else {
-            return Ok(None);
-        };
-        let (Ok(lat), Ok(lon)) = (raw_lat.parse::<f64>(), raw_lon.parse::<f64>()) else {
-            printer.print_error("Enter valid decimal numbers for latitude and longitude.");
-            continue;
-        };
-        match validate_coordinates(lat, lon) {
-            Ok(()) => return Ok(Some((lat, lon))),
-            Err(err) => printer.print_error(&err.to_string()),
-        }
-    }
-}
-
-// =============================================================================
-/// Prompts and validates an IANA timezone or `"auto"` with retry.
-///
-/// # Errors
-/// Returns [`AppError::Io`] on unrecoverable terminal stream errors.
-pub fn prompt_checked_timezone(
-    current: &str,
-    printer: ConsolePrinter,
-) -> AppResult<Option<String>> {
-    loop {
-        let Some(tz) = prompt_or_cancel("Timezone", Some(current))? else {
-            return Ok(None);
-        };
-        match validate_timezone(&tz) {
-            Ok(()) => return Ok(Some(tz)),
-            Err(err) => printer.print_error(&err.to_string()),
-        }
-    }
-}
-
-// =============================================================================
-/// Prompts for `weather.update_interval` (`>= 1`) and `weather.forecast_days` (`1..=16`).
-///
-/// # Errors
-/// Returns [`AppError::Io`] on unrecoverable terminal stream errors.
-pub fn prompt_weather_horizon(
-    cur_upd: u64,
-    cur_days: u8,
-    printer: ConsolePrinter,
-) -> AppResult<Option<(u64, u8)>> {
-    let Some(upd) = prompt_positive_int("Weather refresh in seconds", cur_upd, printer)? else {
+/// Returns [`crate::core::error::AppError`] on `Ctrl+C` or terminal failure.
+pub fn prompt_float(
+    label: &str,
+    min_val: f64,
+    max_val: f64,
+    default_val: f64,
+    colors: bool,
+) -> AppResult<Option<f64>> {
+    let def_str = default_val.to_string();
+    let err_msg = format!("Enter a decimal number between {min_val} and {max_val}");
+    let Some(raw) = prompt_validated_text(
+        label,
+        Some(&def_str),
+        move |s| {
+            s.parse::<f64>()
+                .is_ok_and(|v| v.is_finite() && (min_val..=max_val).contains(&v))
+        },
+        &err_msg,
+        colors,
+    )?
+    else {
         return Ok(None);
     };
-    let days_s = cur_days.to_string();
-    loop {
-        let Some(raw_days) = prompt_or_cancel("Forecast days", Some(&days_s))? else {
-            return Ok(None);
-        };
-        match raw_days.parse::<u8>() {
-            Ok(days) if (1..=MAX_FORECAST_DAYS).contains(&days) => return Ok(Some((upd, days))),
-            _ => printer.print_error(&format!(
-                "Forecast days must be between 1 and {MAX_FORECAST_DAYS}."
-            )),
-        }
-    }
+    Ok(raw.parse::<f64>().ok())
 }
 
 // =============================================================================
-/// Prompts for a strictly positive unsigned integer (`>= 1`) of type `T` with retry.
+/// Prompts for an IANA timezone or `"auto"` (`Esc` = `None`).
 ///
 /// # Errors
-/// Returns [`AppError::Io`] on unrecoverable terminal stream errors.
-pub fn prompt_positive_int<T>(
-    label: &str,
-    default: T,
-    printer: ConsolePrinter,
-) -> AppResult<Option<T>>
-where
-    T: Copy + DisplayAndParse + PartialOrd + From<u8>,
-{
-    let def_str = default.to_display_string();
+/// Returns [`crate::core::error::AppError`] on `Ctrl+C` or terminal failure.
+pub fn prompt_checked_timezone(current: &str, colors: bool) -> AppResult<Option<String>> {
+    prompt_validated_text(
+        "Timezone (IANA name or 'auto')",
+        Some(current),
+        |raw| validate_timezone(raw).is_ok(),
+        "Enter 'auto' or a valid IANA timezone (e.g. Europe/Berlin)",
+        colors,
+    )
+}
+
+// =============================================================================
+/// Prompts for a positive duration in seconds (`1..=MAX_INTERVAL_SECS`, `Esc` = `None`).
+///
+/// # Errors
+/// Returns [`crate::core::error::AppError`] on `Ctrl+C` or terminal failure.
+pub fn prompt_u64_seconds(label: &str, current: u64, colors: bool) -> AppResult<Option<u64>> {
+    let fallback = i64::try_from(DEFAULT_FRITZBOX_POLL_SECS).unwrap_or(1);
+    let cur = i64::try_from(current)
+        .unwrap_or(fallback)
+        .clamp(1, MAX_INTERVAL_SECS);
+    let Some(val) = prompt_int(label, 1, MAX_INTERVAL_SECS, cur, colors)? else {
+        return Ok(None);
+    };
+    Ok(Some(u64::try_from(val).unwrap_or(1)))
+}
+
+// =============================================================================
+/// Prompts for a positive `u32` counter (`1..=MAX_RATE_LIMIT_COUNT`, `Esc` = `None`).
+///
+/// # Errors
+/// Returns [`crate::core::error::AppError`] on `Ctrl+C` or terminal failure.
+pub fn prompt_u32_positive(label: &str, current: u32, colors: bool) -> AppResult<Option<u32>> {
+    let cur = i64::from(current).clamp(1, MAX_RATE_LIMIT_COUNT);
+    let Some(val) = prompt_int(label, 1, MAX_RATE_LIMIT_COUNT, cur, colors)? else {
+        return Ok(None);
+    };
+    Ok(Some(u32::try_from(val).unwrap_or(1)))
+}
+
+// =============================================================================
+/// Returns the menu index of `target` inside [`LOG_LEVEL_ITEMS`].
+fn log_level_index(target: LogLevel) -> usize {
+    LOG_LEVEL_ITEMS
+        .iter()
+        .position(|(lvl, _)| *lvl == target)
+        .unwrap_or(1)
+}
+
+// =============================================================================
+/// Edits `[debug]` (`level` via `Select` and `console_colors` via `Confirm`) with `Esc` step-back.
+///
+/// # Errors
+/// Returns [`crate::core::error::AppError`] on `Ctrl+C` or terminal failure.
+pub fn edit_debug_section(
+    working: &mut AppConfig,
+    colors: bool,
+) -> AppResult<Option<EditorFeedback>> {
+    let prompt = format!("Select log level (current: {})", working.debug.level);
+    let mut cur_idx = log_level_index(working.debug.level);
+    let mut colors_draft = working.debug.console_colors;
     loop {
-        let Some(raw) = prompt_or_cancel(label, Some(&def_str))? else {
+        let Some(level) = prompt_select_at(&prompt, LOG_LEVEL_ITEMS, cur_idx, "Back", colors)?
+        else {
             return Ok(None);
         };
-        match T::from_str(&raw) {
-            Ok(val) if val >= T::from(1u8) => return Ok(Some(val)),
-            _ => printer.print_error("Enter a positive whole number (>= 1)."),
+        cur_idx = log_level_index(level);
+        let Some(con_colors) =
+            prompt_confirm("Enable colored console output?", colors_draft, colors)?
+        else {
+            continue;
+        };
+        colors_draft = con_colors;
+        if level == working.debug.level && colors_draft == working.debug.console_colors {
+            return Ok(Some(EditorFeedback::Info("Logging unchanged.".into())));
         }
+        working.debug.level = level;
+        working.debug.console_colors = colors_draft;
+        return Ok(Some(EditorFeedback::Success(
+            "Updated Logging settings.".into(),
+        )));
     }
 }
 
 // =============================================================================
-/// Helper trait combining `ToString` and `FromStr` for generic integer prompts.
-pub trait DisplayAndParse: FromStr {
-    /// Formats `self` as a decimal default string.
-    fn to_display_string(self) -> String;
-}
-
-impl DisplayAndParse for u16 {
-    /// Formats `u16` as a decimal string.
-    fn to_display_string(self) -> String {
-        self.to_string()
+/// Restores `working` to [`AppConfig::default`] after destructive `[y/N]` confirmation.
+///
+/// # Errors
+/// Returns [`crate::core::error::AppError`] on `Ctrl+C` or terminal failure.
+pub fn reset_working_to_defaults(
+    working: &mut AppConfig,
+    colors: bool,
+) -> AppResult<Option<EditorFeedback>> {
+    let defaults = AppConfig::default();
+    if *working == defaults {
+        return Ok(Some(EditorFeedback::Info(
+            "Settings already match defaults.".into(),
+        )));
     }
-}
-
-impl DisplayAndParse for u32 {
-    /// Formats `u32` as a decimal string.
-    fn to_display_string(self) -> String {
-        self.to_string()
-    }
-}
-
-impl DisplayAndParse for u64 {
-    /// Formats `u64` as a decimal string.
-    fn to_display_string(self) -> String {
-        self.to_string()
+    eprintln!();
+    match prompt_confirm("Reset all settings to defaults?", false, colors)? {
+        Some(true) => {
+            *working = defaults;
+            Ok(Some(EditorFeedback::Info(
+                "Settings reset to defaults (select 'Save' to apply).".into(),
+            )))
+        }
+        Some(false) | None => Ok(Some(EditorFeedback::Info("Reset cancelled.".into()))),
     }
 }

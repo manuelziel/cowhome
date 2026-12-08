@@ -19,7 +19,8 @@ use crate::core::domain_constants::{
             HUMIDITY_HYSTERESIS_PERCENT, HUMIDITY_THRESHOLD, MAX_DYNAMIC_TEMP_OFFSET,
         },
         automation_identifiers::{
-            APPARENT_TEMPERATURE, HEATING_SCHEDULE, KEY_COMFORT_TEMP, KEY_ECO_TEMP, SCOPE_GROUP,
+            APPARENT_TEMPERATURE, HEATING_SCHEDULE, KEY_COMFORT_TEMP, KEY_ECO_TEMP, SCOPE_GLOBAL,
+            SCOPE_GROUP,
         },
     },
     hardware::{device_capabilities, device_types},
@@ -172,6 +173,22 @@ pub async fn ensure_group_sensor_binding(
     if group_sensor.is_empty() || gid.is_empty() {
         return;
     }
+    let Some((is_active, cfg_val)) = build_auto_sensor_cfg(grp_configs, group_sensor) else {
+        return;
+    };
+    persist_auto_sensor_binding(db, logger, gid, is_active, cfg_val.clone()).await;
+    grp_configs.insert(
+        APPARENT_TEMPERATURE.to_owned(),
+        json!({ "is_active": is_active, "config": cfg_val }),
+    );
+}
+
+// =============================================================================
+/// Builds `(is_active, updated_config_json)` when `group_sensor` differs from the stored binding.
+fn build_auto_sensor_cfg(
+    grp_configs: &ScopeConfigMap,
+    group_sensor: &str,
+) -> Option<(bool, Value)> {
     let app_entry = grp_configs.get(APPARENT_TEMPERATURE);
     let mut app_cfg = app_entry
         .and_then(|e| e.get("config"))
@@ -183,7 +200,7 @@ pub async fn ensure_group_sensor_binding(
         .and_then(Value::as_str)
         .unwrap_or("");
     if normalize_ain(existing) == normalize_ain(group_sensor) {
-        return;
+        return None;
     }
     let was_empty = app_cfg.is_empty();
     app_cfg.insert(String::from("sensor_ain"), json!(group_sensor));
@@ -193,17 +210,24 @@ pub async fn ensure_group_sensor_binding(
     app_cfg
         .entry(String::from("max_offset"))
         .or_insert_with(|| json!(MAX_DYNAMIC_TEMP_OFFSET));
-    let is_active = if was_empty {
-        true
-    } else {
-        app_entry
+    let is_active = was_empty
+        || app_entry
             .and_then(|e| e.get("is_active"))
             .and_then(Value::as_bool)
-            .unwrap_or(true)
-    };
-    let cfg_val = Value::Object(app_cfg);
+            .unwrap_or(true);
+    Some((is_active, Value::Object(app_cfg)))
+}
+
+// =============================================================================
+/// Persists the auto-bound `ApparentTemperature` group configuration into SQLite.
+async fn persist_auto_sensor_binding(
+    db: &Database,
+    logger: &Logger,
+    gid: &str,
+    is_active: bool,
+    persist_val: Value,
+) {
     let gid_owned = gid.to_owned();
-    let persist_val = cfg_val.clone();
     if let Err(err) = db
         .run_blocking(move |d| {
             d.set_automation_config(
@@ -221,10 +245,6 @@ pub async fn ensure_group_sensor_binding(
             "Failed persisting auto sensor binding for group '{gid}': {err}"
         ));
     }
-    grp_configs.insert(
-        APPARENT_TEMPERATURE.to_owned(),
-        json!({ "is_active": is_active, "config": cfg_val }),
-    );
 }
 
 // =============================================================================
@@ -274,6 +294,42 @@ pub async fn sync_scope_thermostat_presets(
             sched_cfg
                 .entry(String::from(KEY_ECO_TEMP))
                 .or_insert_with(|| json!(eco));
+        }
+    }
+}
+
+// =============================================================================
+/// Loads `(groups, device_scope_map, global_configs)` from SQLite in one blocking hop.
+pub(super) async fn load_db_scopes(
+    db: &Database,
+    logger: &Logger,
+) -> (Vec<Value>, HashMap<String, Value>, ScopeConfigMap) {
+    let res = db
+        .run_blocking(|d| {
+            let groups = d
+                .log_db_opt("get_all_software_groups", d.get_all_software_groups())
+                .unwrap_or_default();
+            let devs = d
+                .log_db_opt(
+                    "get_all_device_scope_configs",
+                    d.get_all_device_scope_configs(),
+                )
+                .unwrap_or_default();
+            let glob = d
+                .log_db_opt(
+                    "get_all_automation_configs",
+                    d.get_all_automation_configs(SCOPE_GLOBAL, SCOPE_GLOBAL),
+                )
+                .and_then(|v| v.as_object().cloned())
+                .unwrap_or_default();
+            Ok((groups, devs, glob))
+        })
+        .await;
+    match res {
+        Ok(tuple) => tuple,
+        Err(err) => {
+            logger.warning(&format!("RulesEngine failed loading DB scopes: {err}"));
+            (Vec::new(), HashMap::new(), ScopeConfigMap::default())
         }
     }
 }

@@ -9,6 +9,7 @@ use std::sync::RwLock;
 use std::time::Duration;
 
 use reqwest::Client;
+use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex as AsyncMutex;
 
@@ -24,7 +25,7 @@ use crate::core::domain_constants::hardware::{
 };
 use crate::core::error::{AppError, AppResult};
 use crate::core::logger::Logger;
-use crate::core::validation::sanitize_log_uri;
+use crate::core::validation::{constant_time_eq, sanitize_log_uri};
 
 // =============================================================================
 /// Hot-reloadable TR-064 connection credentials and base URLs.
@@ -36,8 +37,8 @@ pub(super) struct Tr064EndpointConfig {
     pub http_base: String,
     /// FritzBox username.
     pub username: String,
-    /// FritzBox password.
-    pub password: String,
+    /// Zeroize-on-drop FritzBox password (`Debug`-redacted via `secrecy`).
+    pub password: SecretString,
 }
 
 // =============================================================================
@@ -106,7 +107,7 @@ impl FritzTr064Client {
                 tr064_base: build_tr064_base_url(host),
                 http_base: build_aha_base_url(host),
                 username: username.to_owned(),
-                password: password.to_owned(),
+                password: SecretString::from(password.to_owned()),
             }),
             digest: DigestAuthenticator::new(),
             catalog: AsyncMutex::new(ScpdCatalog::default()),
@@ -121,12 +122,13 @@ impl FritzTr064Client {
         let new_http = build_aha_base_url(host);
         let mut changed = false;
         if let Ok(mut cfg) = self.endpoint.write() {
-            changed =
-                cfg.tr064_base != new_tr064 || cfg.username != username || cfg.password != password;
+            changed = cfg.tr064_base != new_tr064
+                || cfg.username != username
+                || !constant_time_eq(cfg.password.expose_secret().as_bytes(), password.as_bytes());
             cfg.tr064_base = new_tr064;
             cfg.http_base = new_http;
             cfg.username = username.to_owned();
-            cfg.password = password.to_owned();
+            cfg.password = SecretString::from(password.to_owned());
         }
         if changed {
             self.digest.clear();
@@ -340,9 +342,12 @@ impl FritzTr064Client {
         let cfg = self.read_endpoint()?;
         let envelope = build_soap_envelope(&desc.service_type, action, args);
         let soap_action = format!("\"{}#{action}\"", desc.service_type);
-        let pre_auth =
-            self.digest
-                .preemptive_header(&cfg.username, &cfg.password, "POST", &desc.control_url);
+        let pre_auth = self.digest.preemptive_header(
+            &cfg.username,
+            cfg.password.expose_secret(),
+            "POST",
+            &desc.control_url,
+        );
         let resp = self
             .send_soap_post(
                 &cfg.tr064_base,
@@ -363,7 +368,7 @@ impl FritzTr064Client {
             let auth_hdr = self.digest.handle_unauthorized(
                 &www_auth,
                 &cfg.username,
-                &cfg.password,
+                cfg.password.expose_secret(),
                 "POST",
                 &desc.control_url,
             )?;
@@ -382,6 +387,9 @@ impl FritzTr064Client {
     }
 
     /// Resolves a short service identifier (`"DeviceInfo:1"`) into [`Tr064ServiceDesc`].
+    ///
+    /// # Errors
+    /// Returns [`AppError::Service`] if `service` is not registered in the SCPD catalog.
     async fn resolve_service(&self, service: &str) -> AppResult<Tr064ServiceDesc> {
         let cat = self.catalog.lock().await;
         cat.services
@@ -391,6 +399,9 @@ impl FritzTr064Client {
     }
 
     /// Sends a single HTTP `POST` carrying a SOAP XML envelope.
+    ///
+    /// # Errors
+    /// Returns [`AppError::Service`] if the HTTP transport request fails.
     async fn send_soap_post(
         &self,
         base_url: &str,
@@ -416,6 +427,9 @@ impl FritzTr064Client {
     }
 
     /// Reads [`Tr064EndpointConfig`] safely.
+    ///
+    /// # Errors
+    /// Returns [`AppError::Service`] if the endpoint `RwLock` is poisoned.
     pub(super) fn read_endpoint(&self) -> AppResult<Tr064EndpointConfig> {
         self.endpoint
             .read()

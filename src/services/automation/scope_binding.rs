@@ -55,20 +55,7 @@ pub fn bind_configs_to_targets(
     targets: &[String],
     group_sensor: &str,
 ) -> ScopeConfigMap {
-    let extract_s = |feat: &str| {
-        configs
-            .get(feat)
-            .and_then(|e| e.get("config"))
-            .and_then(|c| c.get("sensor_ain"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-    };
-    let shared_sensor = extract_s(APPARENT_TEMPERATURE)
-        .or_else(|| extract_s(HUMIDITY_CONTROL))
-        .unwrap_or_else(|| group_sensor.to_owned());
-
+    let shared_sensor = extract_shared_sensor(configs, group_sensor);
     let mut bound = ScopeConfigMap::new();
     for (feat, data) in configs {
         let mut cfg = data
@@ -83,7 +70,7 @@ pub fn bind_configs_to_targets(
                 .and_then(Value::as_str)
                 .is_none_or(|s| s.trim().is_empty())
         {
-            cfg.insert(String::from("sensor_ain"), json!(shared_sensor));
+            cfg.insert(String::from("sensor_ain"), json!(&shared_sensor));
         }
         bind_single_feature(feat, &mut cfg, targets);
         let active = data
@@ -92,13 +79,35 @@ pub fn bind_configs_to_targets(
             .unwrap_or(false);
         bound.insert(feat.clone(), json!({ "is_active": active, "config": cfg }));
     }
+    finalize_bound_configs(&mut bound, &shared_sensor, targets);
+    bound
+}
+
+// =============================================================================
+/// Resolves the shared room `sensor_ain` from `ApparentTemperature`, `HumidityControl`, or `group_sensor`.
+fn extract_shared_sensor(configs: &ScopeConfigMap, group_sensor: &str) -> String {
+    for feat in [APPARENT_TEMPERATURE, HUMIDITY_CONTROL] {
+        if let Some(s) = configs
+            .get(feat)
+            .and_then(|e| e.get("config"))
+            .and_then(|c| c.get("sensor_ain"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return s.to_owned();
+        }
+    }
+    group_sensor.to_owned()
+}
+
+// =============================================================================
+/// Synthesizes passive `HumidityControl` sensor bindings and legacy `Pre-Heat` flags on `bound`.
+fn finalize_bound_configs(bound: &mut ScopeConfigMap, shared_sensor: &str, targets: &[String]) {
     if !shared_sensor.is_empty() && !bound.contains_key(HUMIDITY_CONTROL) {
         bound.insert(
             HUMIDITY_CONTROL.to_owned(),
-            json!({
-                "is_active": false,
-                "config": { "sensor_ain": shared_sensor, "actor_ain": targets }
-            }),
+            json!({ "is_active": false, "config": { "sensor_ain": shared_sensor, "actor_ain": targets } }),
         );
     }
     let preheat_on = bound
@@ -122,7 +131,6 @@ pub fn bind_configs_to_targets(
             json!({ "is_active": true, "config": adp_cfg }),
         );
     }
-    bound
 }
 
 // =============================================================================
@@ -236,83 +244,92 @@ pub(super) async fn resolve_device_schedule_slot_id(
     now_dt: DateTime<Tz>,
 ) -> Option<String> {
     let ain_owned = ain.to_owned();
-    let norm_ain = normalize_ain(ain);
     let is_switch = registry
         .get_device(ain)
         .is_some_and(|d| d.device_type == device_types::SWITCH);
-
-    let cfg_opt = db
-        .run_blocking(move |d| {
-            let mut sched_val = Value::Null;
-            let mut preset_ain = ain_owned.clone();
-            let mut in_group = false;
-            if let Ok(groups) = d.get_all_software_groups() {
-                for g in groups {
-                    let members: Vec<String> = g
-                        .get("members")
-                        .and_then(Value::as_array)
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(Value::as_str)
-                                .map(str::to_owned)
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    if members.iter().any(|m| normalize_ain(m) == norm_ain) {
-                        if let Some(s) = g.get("automation").and_then(|a| a.get(HEATING_SCHEDULE)) {
-                            sched_val = s.clone();
-                        }
-                        if let Some(first) = members.first() {
-                            preset_ain.clone_from(first);
-                        }
-                        in_group = true;
-                        break;
-                    }
-                }
-            }
-            let is_on = |v: &Value| v.get("is_active").and_then(Value::as_bool).unwrap_or(false);
-            if !in_group
-                && !is_on(&sched_val)
-                && let Ok(dev_map) = d.get_all_automation_configs(SCOPE_DEVICE, &ain_owned)
-            {
-                sched_val = dev_map
-                    .get(HEATING_SCHEDULE)
-                    .cloned()
-                    .unwrap_or(Value::Null);
-            }
-            if !is_switch
-                && !is_on(&sched_val)
-                && let Ok(glob_map) = d.get_all_automation_configs(SCOPE_GLOBAL, SCOPE_GLOBAL)
-            {
-                sched_val = glob_map
-                    .get(HEATING_SCHEDULE)
-                    .cloned()
-                    .unwrap_or(Value::Null);
-            }
-            if !is_on(&sched_val) {
-                return Ok(None);
-            }
-            let raw_cfg = sched_val
-                .get("config")
-                .cloned()
-                .unwrap_or_else(|| json!({}));
-            let mut norm_cfg = normalize_config_payload(HEATING_SCHEDULE, &raw_cfg);
-            let (comfort, eco) = d.get_thermostat_presets(&preset_ain);
-            if let Some(obj) = norm_cfg.as_object_mut() {
-                obj.entry(String::from(KEY_COMFORT_TEMP))
-                    .or_insert_with(|| json!(comfort));
-                obj.entry(String::from(KEY_ECO_TEMP))
-                    .or_insert_with(|| json!(eco));
-            }
-            let parsed: HeatingScheduleConfig =
-                serde_json::from_value(norm_cfg).unwrap_or_default();
-            Ok(Some(parsed))
-        })
+    let cfg_opt = match db
+        .run_blocking(move |d| Ok(lookup_effective_schedule_cfg(&d, &ain_owned, is_switch)))
         .await
-        .ok()
-        .flatten()?;
-
+    {
+        Ok(opt) => opt?,
+        Err(_) => return None,
+    };
     Some(HeatingScheduleRule::resolve_active_slot(&cfg_opt, now_dt).0)
+}
+
+// =============================================================================
+/// Resolves the controlling `group` -> `device` -> `global` `HeatingScheduleConfig` in SQLite.
+fn lookup_effective_schedule_cfg(
+    db: &Database,
+    ain: &str,
+    is_switch: bool,
+) -> Option<HeatingScheduleConfig> {
+    let (mut sched_val, preset_ain, in_group) = find_group_schedule_for_ain(db, ain);
+    let is_on = |v: &Value| v.get("is_active").and_then(Value::as_bool).unwrap_or(false);
+    if !in_group && !is_on(&sched_val) {
+        sched_val = lookup_scope_schedule_entry(db, SCOPE_DEVICE, ain);
+    }
+    if !is_switch && !is_on(&sched_val) {
+        sched_val = lookup_scope_schedule_entry(db, SCOPE_GLOBAL, SCOPE_GLOBAL);
+    }
+    if !is_on(&sched_val) {
+        return None;
+    }
+    let raw_cfg = sched_val
+        .get("config")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let mut norm_cfg = normalize_config_payload(HEATING_SCHEDULE, &raw_cfg);
+    let (comfort, eco) = db.get_thermostat_presets(&preset_ain);
+    if let Some(obj) = norm_cfg.as_object_mut() {
+        obj.entry(String::from(KEY_COMFORT_TEMP))
+            .or_insert_with(|| json!(comfort));
+        obj.entry(String::from(KEY_ECO_TEMP))
+            .or_insert_with(|| json!(eco));
+    }
+    Some(serde_json::from_value(norm_cfg).unwrap_or_default())
+}
+
+// =============================================================================
+/// Reads the `heating_schedule` entry for `(scope_type, scope_id)` with logged DB fallback.
+fn lookup_scope_schedule_entry(db: &Database, scope_type: &str, scope_id: &str) -> Value {
+    db.log_db_opt(
+        "get_all_automation_configs",
+        db.get_all_automation_configs(scope_type, scope_id),
+    )
+    .and_then(|m| m.get(HEATING_SCHEDULE).cloned())
+    .unwrap_or(Value::Null)
+}
+
+// =============================================================================
+/// Finds `(group_schedule_val, preset_member_ain, is_in_group)` for `ain` across software groups.
+fn find_group_schedule_for_ain(db: &Database, ain: &str) -> (Value, String, bool) {
+    let norm_ain = normalize_ain(ain);
+    let groups = db
+        .log_db_opt("get_all_software_groups", db.get_all_software_groups())
+        .unwrap_or_default();
+    for g in groups {
+        let members: Vec<String> = g
+            .get("members")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if members.iter().any(|m| normalize_ain(m) == norm_ain) {
+            let sched = g
+                .get("automation")
+                .and_then(|a| a.get(HEATING_SCHEDULE))
+                .cloned()
+                .unwrap_or(Value::Null);
+            let preset_ain = members.first().cloned().unwrap_or_else(|| ain.to_owned());
+            return (sched, preset_ain, true);
+        }
+    }
+    (Value::Null, ain.to_owned(), false)
 }
 
 // =============================================================================
@@ -386,9 +403,8 @@ fn resolve_single_global_fallback(feat: &str, g_data: &Value, targets: &[String]
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
-    let t_norms: HashSet<String> = targets.iter().map(|t| normalize_ain(t)).collect();
-
     if feat == APPARENT_TEMPERATURE {
+        let t_norms: HashSet<String> = targets.iter().map(|t| normalize_ain(t)).collect();
         let sub: Map<String, Value> = g_cfg
             .get("sensor_mapping")
             .and_then(Value::as_object)?
@@ -396,35 +412,13 @@ fn resolve_single_global_fallback(feat: &str, g_data: &Value, targets: &[String]
             .filter(|(k, _)| t_norms.contains(&normalize_ain(k)))
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
-        if sub.is_empty() {
-            return None;
-        }
-        g_cfg.insert(String::from("sensor_mapping"), Value::Object(sub));
-        return Some(json!({ "is_active": true, "config": g_cfg }));
+        return (!sub.is_empty()).then(|| {
+            g_cfg.insert(String::from("sensor_mapping"), Value::Object(sub));
+            json!({ "is_active": true, "config": g_cfg })
+        });
     }
     if feat == ADAPTIVE_START {
-        let raw_norms = extract_ain_set(&g_cfg, "target_ains").or_else(|| {
-            g_cfg
-                .get("target_ain")
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-                .map(|s| std::iter::once(normalize_ain(s)).collect())
-        });
-        let matched: Vec<String> = targets
-            .iter()
-            .filter(|t| {
-                raw_norms
-                    .as_ref()
-                    .is_none_or(|set| set.contains(&normalize_ain(t)))
-            })
-            .cloned()
-            .collect();
-        if matched.is_empty() {
-            return None;
-        }
-        g_cfg.insert(String::from("target_ain"), json!(matched[0]));
-        g_cfg.insert(String::from("target_ains"), json!(matched));
-        return Some(json!({ "is_active": true, "config": g_cfg }));
+        return resolve_adaptive_global_fallback(g_cfg, targets);
     }
     let key = if feat == HUMIDITY_CONTROL {
         "actor_ain"
@@ -441,11 +435,39 @@ fn resolve_single_global_fallback(feat: &str, g_data: &Value, targets: &[String]
         })
         .cloned()
         .collect();
-    if matched.is_empty() {
-        return None;
-    }
-    g_cfg.insert(key.to_owned(), json!(matched));
-    Some(json!({ "is_active": true, "config": g_cfg }))
+    (!matched.is_empty()).then(|| {
+        g_cfg.insert(key.to_owned(), json!(matched));
+        json!({ "is_active": true, "config": g_cfg })
+    })
+}
+
+// =============================================================================
+/// Projects a `global` `AdaptiveStart` configuration onto `targets`.
+fn resolve_adaptive_global_fallback(
+    mut g_cfg: Map<String, Value>,
+    targets: &[String],
+) -> Option<Value> {
+    let raw_norms = extract_ain_set(&g_cfg, "target_ains").or_else(|| {
+        g_cfg
+            .get("target_ain")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| std::iter::once(normalize_ain(s)).collect())
+    });
+    let matched: Vec<String> = targets
+        .iter()
+        .filter(|t| {
+            raw_norms
+                .as_ref()
+                .is_none_or(|set| set.contains(&normalize_ain(t)))
+        })
+        .cloned()
+        .collect();
+    (!matched.is_empty()).then(|| {
+        g_cfg.insert(String::from("target_ain"), json!(matched[0]));
+        g_cfg.insert(String::from("target_ains"), json!(matched));
+        json!({ "is_active": true, "config": g_cfg })
+    })
 }
 
 // =============================================================================

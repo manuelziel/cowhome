@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::core::constants::service_defaults::{
-    NET_HTTP_TIMEOUT_SECS, NET_PING_TIMEOUT_SECS, NET_PROBE_IP, NET_PROBE_URL,
+    CREATE_SERVICE, NET_HTTP_TIMEOUT_SECS, NET_PING_TIMEOUT_SECS, NET_PROBE_IP, NET_PROBE_URL,
     PKG_INSTALL_TIMEOUT_SECS,
 };
 use crate::core::error::{AppError, AppResult};
@@ -42,14 +42,21 @@ pub struct SystemDependency {
     pub zypper: &'static str,
 }
 
-/// Required external system binaries for this project (extend per derived project).
-pub const REQUIRED_DEPENDENCIES: &[SystemDependency] = &[SystemDependency {
+/// Default `systemd` host dependency included when [`CREATE_SERVICE`] is `true`.
+const SYSTEMCTL_DEPENDENCY: &[SystemDependency] = &[SystemDependency {
     binary: "systemctl",
     apt: "systemd",
     dnf: "systemd",
     pacman: "systemd",
     zypper: "systemd",
 }];
+
+/// Required external system binaries for this project (extend per derived project).
+pub const REQUIRED_DEPENDENCIES: &[SystemDependency] = if CREATE_SERVICE {
+    SYSTEMCTL_DEPENDENCY
+} else {
+    &[]
+};
 
 // =============================================================================
 /// Supported Linux system package managers.

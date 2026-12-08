@@ -1,23 +1,20 @@
-//! Interactive TUI configuration & sysadmin manager (`cowhome config` and `Runtime -> Configure`).
+//! Interactive `inquire` configuration & sysadmin manager (`cowhome config`).
 //!
-//! Follows `_project-resources/docs/design_guidelines.md` Section 8: uses concise noun
-//! labels (`Server`, `FritzBox`, `Weather`, `Limits`, `Connection Test`, `Automations`,
-//! `Backup`), dynamic `Save Changes` when modified, `[y/N]`-guarded `Reset to Defaults`,
-//! and context-sensitive `0) Back` vs `0) Exit`.
+//! Follows `_project-resources/docs/design_guidelines.md`: concise 1-word labels
+//! (`Server`, `FritzBox`, `Weather`, `Limits`, `Tools`, `Backup` — keeping `Configure`
+//! `<= 9` items in `vim_mode` even when `Save` is active), `[y/N]`-guarded `Reset`,
+//! transient [`EditorFeedback`] banners, live `SIGHUP` reload / `restart`, and `Back` vs `Exit`.
 
 use std::path::Path;
 
+use crate::cli::config_prompts::{EditorFeedback, reset_working_to_defaults};
 use crate::cli::config_sections::{
     edit_fritzbox_section, edit_server_and_api_section, edit_system_and_limits_section,
     edit_weather_section,
 };
-use crate::cli::emergency_disable::run_emergency_disable_automations;
-use crate::cli::fritz_test::run_fritz_connection_test;
+use crate::cli::fritz_test::run_tools_submenu;
 use crate::cli::import_export::{run_interactive_export, run_interactive_import};
-use crate::cli::input::{
-    prompt_action_from_list, prompt_confirm, read_menu_choice_once, resolve_menu_action,
-    stdin_is_interactive, wait_for_enter,
-};
+use crate::cli::input::{prompt_confirm, prompt_select, stdin_is_interactive};
 use crate::cli::output::ConsolePrinter;
 use crate::cli::status_view::format_api_key_badge;
 use crate::core::config::{AppConfig, save_config};
@@ -25,14 +22,16 @@ use crate::core::constants::{
     app_meta::{NAME, SOFTWARE_NAME},
     cli_style::{ANSI_GREEN, ANSI_YELLOW},
     fhs_paths::SYSTEMD_UNIT_NAME,
+    service_defaults::CREATE_SERVICE,
 };
 use crate::core::error::{AppError, AppResult};
-use crate::core::logger::Logger;
-use crate::core::validation::mask_secret;
+use crate::core::logger::{ColorChoice, LogLevel, Logger};
+use crate::core::security::{PathPresence, probe_path_presence};
+use crate::core::validation::{format_host_port, mask_secret};
 use crate::setup::systemd::{control_service_unit, query_unit_status};
 
 // =============================================================================
-/// Typed actions exposed in the dynamically numbered `cowhome config` menu.
+/// Typed actions exposed in the interactive `cowhome config` menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ConfigMenuAction {
     /// Edit HTTP bind address, port, base URL, API key, and trusted proxies.
@@ -41,12 +40,10 @@ enum ConfigMenuAction {
     Fritzbox,
     /// Edit home coordinates, IANA timezone, and forecast horizon.
     Weather,
-    /// Edit rate limits, automation/daemon intervals, DB path, or logging.
+    /// Edit rate limits, automation/daemon intervals, or logging.
     Limits,
-    /// Run live `TR-064` & `AHA` connection test with current working settings.
-    ConnectionTest,
-    /// Break-glass shutdown of all active automations across scopes.
-    Automations,
+    /// Open `Tools` sub-selector (`Test` | `Automations`).
+    Tools,
     /// Export or import SQLite backups (`YAML` / `JSON` / `TOML`).
     Backup,
     /// Validate and persist pending modifications to `config.toml`.
@@ -55,19 +52,18 @@ enum ConfigMenuAction {
     ResetDefaults,
 }
 
-/// Canonical noun-labeled domain sections & admin tools (`design_guidelines.md` § 8).
+/// Canonical 1-word noun sections (`6` base + `Save` + `Reset` + `Exit` = `9 <= MENU_FILTER_THRESHOLD`).
 const BASE_CONFIG_ITEMS: &[(ConfigMenuAction, &str)] = &[
     (ConfigMenuAction::Server, "Server"),
     (ConfigMenuAction::Fritzbox, "FritzBox"),
     (ConfigMenuAction::Weather, "Weather"),
     (ConfigMenuAction::Limits, "Limits"),
-    (ConfigMenuAction::ConnectionTest, "Connection Test"),
-    (ConfigMenuAction::Automations, "Automations"),
+    (ConfigMenuAction::Tools, "Tools"),
     (ConfigMenuAction::Backup, "Backup"),
 ];
 
 // =============================================================================
-/// Typed actions inside the `Backup` sub-selector (`0) Cancel`).
+/// Typed actions inside the `Backup` sub-selector (`Back` / `Esc`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BackupMenuAction {
     /// Export SQLite backup or configuration file.
@@ -76,19 +72,25 @@ enum BackupMenuAction {
     Import,
 }
 
-/// Ordered `(action, label)` slice for `Backup`.
+/// Ordered 1-word `(action, label)` slice for `Backup`.
 const BACKUP_MENU_ITEMS: &[(BackupMenuAction, &str)] = &[
-    (BackupMenuAction::Export, "Export Backup"),
-    (BackupMenuAction::Import, "Import Backup"),
+    (BackupMenuAction::Export, "Export"),
+    (BackupMenuAction::Import, "Import"),
 ];
 
 // =============================================================================
-/// Mutable configuration state tracking persisted vs. in-memory settings.
+/// Mutable configuration state tracking persisted vs. in-memory settings and notices.
 struct ConfigEditorState {
     /// Last persisted configuration snapshot on disk.
     saved: AppConfig,
     /// Working configuration edited interactively before saving.
     working: AppConfig,
+    /// Whether `config_path` already exists on disk (enables `Save` on new `--file` targets).
+    persisted_on_disk: bool,
+    /// Sticky flag tracking saved server/daemon changes until `systemctl restart`.
+    restart_pending: bool,
+    /// Transient feedback banner rendered above the next `Configure` menu frame.
+    feedback: Option<EditorFeedback>,
 }
 
 impl ConfigEditorState {
@@ -96,19 +98,24 @@ impl ConfigEditorState {
     fn is_dirty(&self) -> bool {
         self.working != self.saved
     }
+
+    /// Returns `true` when `Save` should be offered (`is_dirty` or target file not created yet).
+    fn can_save(&self) -> bool {
+        self.is_dirty() || !self.persisted_on_disk
+    }
 }
 
 // =============================================================================
-/// Runs the interactive configuration editor (`nested = true` -> `0) Back`, `false` -> `0) Exit`).
+/// Runs the interactive configuration editor (`nested = true` uses `Back`, `false` uses `Exit`).
 ///
 /// # Errors
-/// Returns [`AppError`] on non-interactive `stdin` or unrecoverable terminal I/O failure.
+/// Returns [`AppError`] on non-interactive `stdin`, `Ctrl+C` (`130`), or terminal I/O failure.
 pub fn run_config_menu(
     initial_config: &AppConfig,
     config_path: &Path,
     nested: bool,
+    cli_flags: (bool, ColorChoice),
     logger: &Logger,
-    printer: ConsolePrinter,
 ) -> AppResult<()> {
     if !stdin_is_interactive() {
         return Err(AppError::Usage(format!(
@@ -118,326 +125,317 @@ pub fn run_config_menu(
     let mut state = ConfigEditorState {
         saved: initial_config.clone(),
         working: initial_config.clone(),
+        persisted_on_disk: probe_path_presence(config_path) != PathPresence::Missing,
+        restart_pending: false,
+        feedback: None,
     };
     let exit_label = if nested { "Back" } else { "Exit" };
 
-    loop {
-        let items = build_config_menu_items(state.is_dirty());
-        let max_choice = render_config_screen(&state, config_path, &items, exit_label, printer);
-        let choice = match read_menu_choice_once(max_choice, 0) {
-            Ok(val) => val,
-            Err(AppError::Cancelled) => {
-                eprintln!();
-                printer.print_info("Operation cancelled by user.");
-                return Ok(());
-            }
-            Err(err) => return Err(err),
-        };
-        if choice == Some(0) {
-            if confirm_leave_menu(state.is_dirty(), printer)? {
-                return Ok(());
-            }
-            continue;
-        }
-        let should_pause = dispatch_config_choice(
-            choice,
-            max_choice,
-            &items,
-            &mut state,
-            config_path,
-            logger,
-            printer,
-        )?;
-        if should_pause && wait_for_enter().is_err() {
-            return Ok(());
-        }
-    }
+    while step_config_menu(&mut state, config_path, exit_label, cli_flags, logger)? {}
+    Ok(())
 }
 
 // =============================================================================
-/// Builds the dynamic `(ConfigMenuAction, &str)` list, inserting `Save Changes` when dirty.
-fn build_config_menu_items(is_dirty: bool) -> Vec<(ConfigMenuAction, &'static str)> {
-    let mut items = BASE_CONFIG_ITEMS.to_vec();
-    if is_dirty {
-        items.push((ConfigMenuAction::SaveChanges, "Save Changes"));
-    }
-    items.push((ConfigMenuAction::ResetDefaults, "Reset to Defaults"));
-    items
-}
-
-// =============================================================================
-/// Guards `0) Back` / `0) Exit` with `Discard unsaved changes? [y/N]` when `is_dirty`.
+/// Renders and processes one interactive configuration menu turn (`false` = leave menu).
 ///
 /// # Errors
-/// Returns [`AppError::Io`] on unrecoverable terminal stream failure.
-fn confirm_leave_menu(is_dirty: bool, printer: ConsolePrinter) -> AppResult<bool> {
-    if !is_dirty {
-        return Ok(true);
-    }
-    eprintln!();
-    match prompt_confirm("Discard unsaved changes?", false) {
-        Ok(true) => {
-            printer.print_info("Unsaved changes discarded.");
-            Ok(true)
-        }
-        Ok(false) | Err(AppError::Cancelled) => Ok(false),
-        Err(err) => Err(err),
-    }
-}
-
-// =============================================================================
-/// Resolves `choice` (`1..=N`) against `items`; returns `true` when screen output should pause.
-///
-/// # Errors
-/// Returns [`AppError::Io`] on unrecoverable terminal stream errors.
-fn dispatch_config_choice(
-    choice: Option<u8>,
-    max_choice: u8,
-    items: &[(ConfigMenuAction, &str)],
+/// Returns [`AppError`] on `Ctrl+C` / `EOF` or unrecoverable terminal stream errors.
+fn step_config_menu(
     state: &mut ConfigEditorState,
     config_path: &Path,
+    exit_label: &str,
+    cli_flags: (bool, ColorChoice),
     logger: &Logger,
-    printer: ConsolePrinter,
 ) -> AppResult<bool> {
-    match resolve_menu_action(choice, items) {
-        Some(ConfigMenuAction::Server) => {
-            edit_server_and_api_section(&mut state.working, printer)?;
-        }
-        Some(ConfigMenuAction::Fritzbox) => {
-            edit_fritzbox_section(&mut state.working, printer)?;
-        }
-        Some(ConfigMenuAction::Weather) => {
-            edit_weather_section(&mut state.working, printer)?;
-        }
-        Some(ConfigMenuAction::Limits) => {
-            return edit_system_and_limits_section(&mut state.working, printer);
-        }
-        Some(ConfigMenuAction::ConnectionTest) => {
-            run_working_fritz_test(&state.working, config_path, logger, printer);
-        }
-        Some(ConfigMenuAction::Automations) => {
-            run_logged_tool(
-                run_emergency_disable_automations(&state.working, logger, printer),
-                printer,
-            );
-        }
-        Some(ConfigMenuAction::Backup) => {
-            return run_backup_submenu(&state.working, config_path, logger, printer);
-        }
-        Some(ConfigMenuAction::SaveChanges) => {
-            save_working_config(state, config_path, logger, printer)?;
-        }
-        Some(ConfigMenuAction::ResetDefaults) => {
-            reset_to_defaults(&mut state.working, printer)?;
-        }
-        None => printer.print_error(&format!(
-            "Invalid selection. Enter a number between 0 and {max_choice}."
-        )),
-    }
+    let colors = logger.colors_enabled();
+    let printer = ConsolePrinter::new(colors);
+    let items = build_config_menu_items(state.can_save());
+
+    render_config_header(state, config_path, printer);
+    let Some(action) = prompt_select("", &items, exit_label, colors)? else {
+        return Ok(!confirm_leave_menu(state, colors)?);
+    };
+    state.feedback = dispatch_config_action(action, state, config_path, cli_flags, logger)?;
     Ok(true)
 }
 
 // =============================================================================
-/// Opens the 2-item `Backup` selector; returns `false` when cancelled immediately.
+/// Builds the dynamic `(ConfigMenuAction, &str)` list, inserting `Save` when savable.
+fn build_config_menu_items(can_save: bool) -> Vec<(ConfigMenuAction, &'static str)> {
+    let mut items = BASE_CONFIG_ITEMS.to_vec();
+    if can_save {
+        items.push((ConfigMenuAction::SaveChanges, "Save"));
+    }
+    items.push((ConfigMenuAction::ResetDefaults, "Reset"));
+    items
+}
+
+// =============================================================================
+/// Guards `Back` / `Exit` / `Esc` with `Discard unsaved changes?` when `is_dirty`.
 ///
 /// # Errors
-/// Returns [`AppError::Io`] on unrecoverable terminal stream errors.
+/// Returns [`AppError`] on `Ctrl+C` or terminal I/O failure.
+fn confirm_leave_menu(state: &mut ConfigEditorState, colors: bool) -> AppResult<bool> {
+    if !state.is_dirty() {
+        return Ok(true);
+    }
+    eprintln!();
+    if prompt_confirm("Discard unsaved changes?", false, colors)? == Some(true) {
+        return Ok(true);
+    }
+    state.feedback = Some(EditorFeedback::Info("Kept unsaved changes.".into()));
+    Ok(false)
+}
+
+// =============================================================================
+/// Dispatches `action` and returns optional [`EditorFeedback`] for the next screen frame.
+///
+/// # Errors
+/// Returns [`AppError`] on `Ctrl+C` or terminal I/O failure.
+fn dispatch_config_action(
+    action: ConfigMenuAction,
+    state: &mut ConfigEditorState,
+    config_path: &Path,
+    cli_flags: (bool, ColorChoice),
+    logger: &Logger,
+) -> AppResult<Option<EditorFeedback>> {
+    let colors = logger.colors_enabled();
+    let (_, color_choice) = cli_flags;
+    match action {
+        ConfigMenuAction::Server => edit_server_and_api_section(&mut state.working, colors),
+        ConfigMenuAction::Fritzbox => edit_fritzbox_section(&mut state.working, colors),
+        ConfigMenuAction::Weather => edit_weather_section(&mut state.working, colors),
+        ConfigMenuAction::Limits => edit_system_and_limits_section(&mut state.working, colors),
+        ConfigMenuAction::Tools => {
+            run_tools_submenu(
+                &state.saved,
+                &state.working,
+                config_path,
+                color_choice,
+                logger,
+            )?;
+            Ok(None)
+        }
+        ConfigMenuAction::Backup => run_backup_submenu(state, config_path, cli_flags, logger),
+        ConfigMenuAction::SaveChanges => save_working_config(state, config_path, cli_flags, logger),
+        ConfigMenuAction::ResetDefaults => reset_working_to_defaults(&mut state.working, colors),
+    }
+}
+
+// =============================================================================
+/// Opens the 2-item `Backup` selector (`Export` / `Import`; `Esc` returns immediately).
+///
+/// # Errors
+/// Returns [`AppError`] on `Ctrl+C` or terminal I/O failure.
 fn run_backup_submenu(
-    working: &AppConfig,
+    state: &mut ConfigEditorState,
     config_path: &Path,
+    cli_flags: (bool, ColorChoice),
     logger: &Logger,
-    printer: ConsolePrinter,
-) -> AppResult<bool> {
+) -> AppResult<Option<EditorFeedback>> {
+    let colors = logger.colors_enabled();
+    let printer = ConsolePrinter::new(colors);
     printer.print_subsection("Backup");
-    match prompt_action_from_list(BACKUP_MENU_ITEMS, "Select action", printer)? {
-        Some(BackupMenuAction::Export) => {
-            run_logged_tool(run_interactive_export(working, logger, printer), printer);
-            Ok(true)
+    let Some(action) = prompt_select("", BACKUP_MENU_ITEMS, "Back", colors)? else {
+        return Ok(None);
+    };
+    let outcome = match action {
+        BackupMenuAction::Export => {
+            run_interactive_export(&state.working, config_path, logger, printer)
         }
-        Some(BackupMenuAction::Import) => {
-            run_logged_tool(
-                run_interactive_import(Some(config_path), logger, printer),
-                printer,
-            );
-            Ok(true)
+        BackupMenuAction::Import => {
+            apply_interactive_import(state, config_path, cli_flags, logger, printer)
         }
-        None => Ok(false),
+    };
+    match outcome {
+        Ok(fb) => Ok(fb),
+        Err(AppError::Cancelled) => Err(AppError::Cancelled),
+        Err(err) => Ok(Some(EditorFeedback::Error(err.to_string()))),
     }
 }
 
 // =============================================================================
-/// Updates `logger` secret redaction with `working` credentials and runs `cowhome test`.
-fn run_working_fritz_test(
-    working: &AppConfig,
+/// Runs `Backup -> Import` and synchronizes `state` + `logger` when `config.toml` changed.
+///
+/// # Errors
+/// Returns [`AppError`] on `Ctrl+C`, validation/persistence failure, or terminal I/O error.
+fn apply_interactive_import(
+    state: &mut ConfigEditorState,
     config_path: &Path,
+    cli_flags: (bool, ColorChoice),
     logger: &Logger,
     printer: ConsolePrinter,
+) -> AppResult<Option<EditorFeedback>> {
+    let Some((fb, imported_cfg)) = run_interactive_import(Some(config_path), logger, printer)?
+    else {
+        return Ok(None);
+    };
+    let Some(new_cfg) = imported_cfg else {
+        return Ok(Some(fb));
+    };
+    commit_persisted_state(state, new_cfg, cli_flags, logger);
+    let msg = format!("Imported configuration into '{}'.", config_path.display());
+    offer_active_service_reload(state, msg, logger)
+}
+
+// =============================================================================
+/// Updates `state.saved`, `state.working`, `persisted_on_disk`, and `logger` after a disk write.
+fn commit_persisted_state(
+    state: &mut ConfigEditorState,
+    persisted: AppConfig,
+    (debug_override, color_choice): (bool, ColorChoice),
+    logger: &Logger,
 ) {
-    logger.reconfigure(
-        logger.min_level(),
-        working.debug.console_colors,
-        &[&working.api.api_key, &working.fritzbox.password],
-    );
-    run_logged_tool(
-        run_fritz_connection_test(working, config_path, logger, printer),
-        printer,
+    state.restart_pending |=
+        state.saved.server != persisted.server || state.saved.daemon != persisted.daemon;
+    state.saved = persisted.clone();
+    state.working = persisted;
+    state.persisted_on_disk = true;
+    let level = if debug_override {
+        LogLevel::Debug
+    } else {
+        state.saved.debug.level
+    };
+    logger.reconfigure_with_color(
+        level,
+        state.saved.debug.console_colors,
+        color_choice,
+        &[
+            state.saved.api.api_key_str(),
+            state.saved.fritzbox.password_str(),
+        ],
     );
 }
 
 // =============================================================================
-/// Prints non-cancellation errors from sub-tools without aborting the `config` menu.
-fn run_logged_tool(res: AppResult<()>, printer: ConsolePrinter) {
-    if let Err(err) = res
-        && !matches!(err, AppError::Cancelled)
-    {
-        printer.print_error(&err.to_string());
-    }
-}
-
-// =============================================================================
-/// Renders `═══ CowHome Configuration ═══`, calm summary, state badge, and options.
-fn render_config_screen(
-    state: &ConfigEditorState,
-    config_path: &Path,
-    items: &[(ConfigMenuAction, &str)],
-    exit_label: &str,
-    printer: ConsolePrinter,
-) -> u8 {
-    let cfg = &state.working;
-    let state_badge = if state.is_dirty() {
+/// Formats the colored persistence badge (`[UNSAVED CHANGES]`, `[not created yet]`, `[saved]`).
+fn format_state_badge(state: &ConfigEditorState, printer: ConsolePrinter) -> String {
+    if state.is_dirty() {
         printer.colorize("[UNSAVED CHANGES]", ANSI_YELLOW)
+    } else if !state.persisted_on_disk {
+        printer.colorize("[not created yet]", ANSI_YELLOW)
     } else {
         printer.colorize("[saved]", ANSI_GREEN)
-    };
-    let fb_user = if cfg.fritzbox.username.trim().is_empty() {
-        "default"
-    } else {
-        cfg.fritzbox.username.as_str()
-    };
-    let vac_state = if cfg.automation.vacation_mode {
-        "on"
-    } else {
-        "off"
-    };
-    let rl_state = if cfg.rate_limit.enabled {
-        format!("{}/min", cfg.rate_limit.max_requests_per_minute_per_ip)
-    } else {
-        String::from("off")
-    };
+    }
+}
+
+// =============================================================================
+/// Renders `═══ CowHome Configuration ═══`, current values, state badge, and feedback banner.
+fn render_config_header(
+    state: &mut ConfigEditorState,
+    config_path: &Path,
+    printer: ConsolePrinter,
+) {
+    let state_badge = format_state_badge(state, printer);
     printer.clear_screen();
     printer.print_header(&format!("{SOFTWARE_NAME} Configuration"));
     eprintln!("  Config File:    {} {state_badge}", config_path.display());
-    eprintln!(
-        "  Server:         {}:{} · Key: {}",
-        cfg.server.host,
-        cfg.server.port,
-        format_api_key_badge(&cfg.api.api_key, printer)
-    );
-    eprintln!(
-        "  FritzBox:       {} · User: {fb_user} · Pass: {} · Poll: {}s",
-        cfg.fritzbox.host,
-        mask_secret(&cfg.fritzbox.password),
-        cfg.fritzbox.poll_interval
-    );
-    eprintln!(
-        "  Weather:        {:.4}, {:.4} · {} ({}d)",
-        cfg.weather.latitude,
-        cfg.weather.longitude,
-        cfg.weather.timezone,
-        cfg.weather.forecast_days
-    );
-    eprintln!(
-        "  Limits:         Log: {} · Rate limit: {rl_state} · Vacation: {vac_state}\n",
-        cfg.debug.level
-    );
-    printer.print_action_menu(items, exit_label)
+    print_config_summary_lines(&state.working, printer);
+    if let Some(fb) = state.feedback.take() {
+        fb.render(printer);
+        eprintln!();
+    }
 }
 
 // =============================================================================
-/// Validates and atomically writes `state.working` to `config_path`, then offers reload/restart.
+/// Prints the 4 domain summary rows (`Server`, `FritzBox`, `Weather`, `Limits`) with masked secrets.
+fn print_config_summary_lines(cfg: &AppConfig, printer: ConsolePrinter) {
+    let fb_user = Some(cfg.fritzbox.username.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("default");
+    let vac = printer.enabled_badge(cfg.automation.vacation_mode, "on", "off");
+    let rl_on = format!("{}/min", cfg.rate_limit.max_requests_per_minute_per_ip);
+    let rl = printer.enabled_badge(cfg.rate_limit.enabled, &rl_on, "off");
+    let listen = format_host_port(&cfg.server.host, cfg.server.port);
+    let key_badge = format_api_key_badge(cfg.api.api_key_str(), printer);
+    let fb_pass = mask_secret(cfg.fritzbox.password_str());
+    let w = &cfg.weather;
+    eprintln!("  Server:         {listen} · Key: {key_badge}");
+    eprintln!(
+        "  FritzBox:       {} · User: {fb_user} · Pass: {fb_pass} · Poll: {}s",
+        cfg.fritzbox.host, cfg.fritzbox.poll_interval
+    );
+    eprintln!(
+        "  Weather:        {:.4}, {:.4} · {} ({}d)",
+        w.latitude, w.longitude, w.timezone, w.forecast_days
+    );
+    eprintln!(
+        "  Limits:         Log: {} · Rate limit: {rl} · Vacation: {vac}\n",
+        cfg.debug.level
+    );
+}
+
+// =============================================================================
+/// Validates and atomically writes `state.working` to `config_path`, then offers live reload.
 ///
 /// # Errors
-/// Returns [`AppError::Io`] on unrecoverable terminal stream errors during the reload prompt.
+/// Returns [`AppError`] on `Ctrl+C` or terminal failure during the reload prompt.
 fn save_working_config(
     state: &mut ConfigEditorState,
     config_path: &Path,
+    cli_flags: (bool, ColorChoice),
     logger: &Logger,
-    printer: ConsolePrinter,
-) -> AppResult<()> {
+) -> AppResult<Option<EditorFeedback>> {
     eprintln!();
-    let needs_restart = state.working.database != state.saved.database
-        || state.working.server != state.saved.server
-        || state.working.daemon != state.saved.daemon;
     if let Err(err) = save_config(&state.working, config_path) {
-        printer.print_error(&err.to_string());
-        return Ok(());
+        if matches!(err, AppError::Cancelled) {
+            return Err(err);
+        }
+        return Ok(Some(EditorFeedback::Error(err.to_string())));
     }
-    state.saved = state.working.clone();
+    let next = state.working.clone();
+    commit_persisted_state(state, next, cli_flags, logger);
     logger.info(&format!(
         "Configuration saved to '{}'",
         config_path.display()
     ));
-    printer.print_success("Configuration saved successfully.");
-    offer_active_service_reload(needs_restart, logger, printer)
+    let saved_msg = format!("Saved configuration to '{}'.", config_path.display());
+    offer_active_service_reload(state, saved_msg, logger)
 }
 
 // =============================================================================
-/// Prompts to `reload` (`SIGHUP`) or `restart` `cowhome.service` when the unit is active.
+/// Prompts to `reload` (`SIGHUP`) or `restart` `cowhome.service` when active.
 ///
 /// # Errors
-/// Returns [`AppError::Io`] on unrecoverable terminal stream errors.
+/// Returns [`AppError`] on `Ctrl+C` or terminal failure.
 fn offer_active_service_reload(
-    needs_restart: bool,
+    state: &mut ConfigEditorState,
+    saved_msg: String,
     logger: &Logger,
-    printer: ConsolePrinter,
-) -> AppResult<()> {
-    if query_unit_status().active_state != "active" {
-        return Ok(());
+) -> AppResult<Option<EditorFeedback>> {
+    if !CREATE_SERVICE || query_unit_status().active_state != "active" {
+        return Ok(Some(EditorFeedback::Success(saved_msg)));
     }
-    let (verb, question, done_msg) = if needs_restart {
+    let (verb, label) = reload_verb_and_prompt(state.restart_pending);
+    if prompt_confirm(&label, true, logger.colors_enabled())? != Some(true) {
+        return Ok(Some(EditorFeedback::Success(saved_msg)));
+    }
+    match control_service_unit(verb, logger) {
+        Ok(()) => {
+            state.restart_pending = false;
+            Ok(Some(EditorFeedback::Success(format!(
+                "{saved_msg} Applied '{verb}' on {SYSTEMD_UNIT_NAME}."
+            ))))
+        }
+        Err(AppError::Cancelled) => Err(AppError::Cancelled),
+        Err(err) => Ok(Some(EditorFeedback::Error(format!(
+            "{saved_msg} Service '{verb}' failed: {err}"
+        )))),
+    }
+}
+
+// =============================================================================
+/// Selects `("restart", ...)` when server/daemon fields changed, else `("reload", ...)`.
+fn reload_verb_and_prompt(restart_pending: bool) -> (&'static str, String) {
+    if restart_pending {
         (
             "restart",
-            format!("Restart {SYSTEMD_UNIT_NAME} now to apply server/daemon/database changes?"),
-            format!("Restarted {SYSTEMD_UNIT_NAME}."),
+            format!("Restart {SYSTEMD_UNIT_NAME} now to apply server/daemon changes?"),
         )
     } else {
         (
             "reload",
             format!("Reload {SYSTEMD_UNIT_NAME} now (SIGHUP) to apply changes?"),
-            format!("Reloaded {SYSTEMD_UNIT_NAME}."),
         )
-    };
-    if let Ok(true) = prompt_confirm(&question, true) {
-        match control_service_unit(verb, logger) {
-            Ok(()) => printer.print_success(&done_msg),
-            Err(err) => printer.print_error(&err.to_string()),
-        }
-    }
-    Ok(())
-}
-
-// =============================================================================
-/// Restores `working` to [`AppConfig::default`] after destructive `[y/N]` confirmation.
-///
-/// # Errors
-/// Returns [`AppError::Io`] on unrecoverable terminal stream errors.
-fn reset_to_defaults(working: &mut AppConfig, printer: ConsolePrinter) -> AppResult<()> {
-    eprintln!();
-    let defaults = AppConfig::default();
-    if *working == defaults {
-        printer.print_info("Settings already match defaults.");
-        return Ok(());
-    }
-    match prompt_confirm("Reset all settings to defaults?", false) {
-        Ok(true) => {
-            *working = defaults;
-            printer.print_info("Settings reset to defaults (select 'Save Changes' to apply).");
-            Ok(())
-        }
-        Ok(false) | Err(AppError::Cancelled) => {
-            printer.print_info("Reset cancelled.");
-            Ok(())
-        }
-        Err(err) => Err(err),
     }
 }

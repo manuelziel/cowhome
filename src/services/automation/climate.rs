@@ -57,25 +57,7 @@ impl VacationModeRule {
         self.locked_ains.clear();
         let now = now_epoch_f64();
         if config.end_date_timestamp > 0.0 && now >= config.end_date_timestamp {
-            self.logger
-                .info("Vacation period ended. Automatically disabling VacationMode.");
-            if let Err(err) = db
-                .run_blocking(|d| {
-                    d.set_automation_config(
-                        VACATION_MODE,
-                        Some(false),
-                        None,
-                        SCOPE_GLOBAL,
-                        SCOPE_GLOBAL,
-                        None,
-                    )
-                })
-                .await
-            {
-                self.logger.warning(&format!(
-                    "Failed persisting automatic VacationMode expiration: {err}"
-                ));
-            }
+            self.disable_expired_vacation(db).await;
             return;
         }
         let pre_heat_start = config.end_date_timestamp - (config.pre_heat_hours as f64) * 3600.0;
@@ -84,28 +66,69 @@ impl VacationModeRule {
         }
         let exempt = resolve_vacation_exempt_ains(config, registry, db).await;
         for dev in registry.get_all_devices() {
-            let norm = normalize_ain(&dev.ain);
-            let is_thermo = matches!(
-                dev.device_type.as_str(),
-                device_types::THERMOSTAT | device_types::THERMOSTAT_GROUP
-            );
-            if !is_thermo || exempt.contains(&norm) {
-                continue;
-            }
-            self.locked_ains.insert(norm);
-            let cur_t = dev.as_thermostat().map_or(0.0, |t| t.temperature_target);
-            if cur_t > config.frost_protection_temp {
-                self.logger.info(&format!(
-                    "Vacation Mode: Enforcing {}°C on {}.",
-                    config.frost_protection_temp, dev.name
-                ));
-                if aha
-                    .set_target_temperature(&dev.ain, config.frost_protection_temp)
-                    .await
-                    .is_ok()
-                {
-                    apply_twin_thermostat_target(registry, &dev.ain, config.frost_protection_temp);
-                }
+            self.enforce_vacation_on_device(
+                &dev,
+                config.frost_protection_temp,
+                &exempt,
+                registry,
+                aha,
+            )
+            .await;
+        }
+    }
+
+    /// Persists `VacationMode = false` when `end_date_timestamp` has elapsed.
+    async fn disable_expired_vacation(&self, db: &Database) {
+        self.logger
+            .info("Vacation period ended. Automatically disabling VacationMode.");
+        if let Err(err) = db
+            .run_blocking(|d| {
+                d.set_automation_config(
+                    VACATION_MODE,
+                    Some(false),
+                    None,
+                    SCOPE_GLOBAL,
+                    SCOPE_GLOBAL,
+                    None,
+                )
+            })
+            .await
+        {
+            self.logger.warning(&format!(
+                "Failed persisting automatic VacationMode expiration: {err}"
+            ));
+        }
+    }
+
+    /// Locks non-exempt thermostats and lowers targets above `frost_temp`.
+    async fn enforce_vacation_on_device(
+        &mut self,
+        dev: &crate::models::device::DeviceState,
+        frost_temp: f64,
+        exempt: &HashSet<String>,
+        registry: &StateRegistry,
+        aha: &FritzAhaClient,
+    ) {
+        let norm = normalize_ain(&dev.ain);
+        let is_thermo = matches!(
+            dev.device_type.as_str(),
+            device_types::THERMOSTAT | device_types::THERMOSTAT_GROUP
+        );
+        if !is_thermo || exempt.contains(&norm) {
+            return;
+        }
+        self.locked_ains.insert(norm);
+        if dev.as_thermostat().map_or(0.0, |t| t.temperature_target) > frost_temp {
+            self.logger.info(&format!(
+                "Vacation Mode: Enforcing {frost_temp}°C on {}.",
+                dev.name
+            ));
+            if aha
+                .set_target_temperature(&dev.ain, frost_temp)
+                .await
+                .is_ok()
+            {
+                apply_twin_thermostat_target(registry, &dev.ain, frost_temp);
             }
         }
     }

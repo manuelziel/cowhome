@@ -5,12 +5,13 @@
 //! electricity tariff & monthly base fee) with Single-Authority & `--overwrite` guards.
 
 use std::collections::HashMap;
+use std::path::Path;
 
 use chrono::Local;
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Map, Value, json};
 
-use crate::core::config::AppConfig;
+use crate::core::config::{AppConfig, resolve_database_path};
 use crate::core::constants::app_meta::{SOFTWARE_NAME, VERSION};
 use crate::core::domain_constants::{
     analytics::energy_defaults::{
@@ -24,6 +25,7 @@ use crate::core::domain_constants::{
 };
 use crate::core::error::{AppError, AppResult};
 use crate::core::logger::Logger;
+use crate::core::security::{PathPresence, probe_path_presence};
 use crate::db::Database;
 use crate::models::automation::normalize_feature_name;
 
@@ -52,13 +54,35 @@ pub fn is_db_backup_payload(val: &Value) -> bool {
 ///
 /// # Errors
 /// Returns [`AppError`] if an existing SQLite database cannot be opened or queried.
-pub fn build_db_backup_value(config: &AppConfig, logger: &Logger) -> AppResult<Value> {
+pub fn build_db_backup_value(
+    config: &AppConfig,
+    config_path: Option<&Path>,
+    logger: &Logger,
+) -> AppResult<Value> {
     let exported_at = Local::now().format("%Y-%m-%dT%H:%M:%S").to_string();
-    let db_path = config.resolved_database_path();
-    if !db_path.exists() {
-        return Ok(empty_backup_document(&exported_at));
+    let db_path = resolve_database_path(config_path);
+    match probe_path_presence(db_path) {
+        PathPresence::Missing => return Ok(empty_backup_document(&exported_at)),
+        PathPresence::Restricted => {
+            return Err(AppError::Auth(format!(
+                "Permission denied reading '{}' (run with 'sudo')",
+                db_path.display()
+            )));
+        }
+        PathPresence::Present => {}
     }
-    let db = Database::open(&db_path, &config.weather.timezone, logger.clone())?;
+    let db = Database::open(db_path, &config.weather.timezone, logger.clone())?;
+    let payload = collect_db_backup_sections(&db, &exported_at);
+    db.close();
+    payload
+}
+
+// =============================================================================
+/// Queries all exported SQLite tables and assembles the backup JSON root object.
+///
+/// # Errors
+/// Returns [`AppError`] if querying any SQLite table fails.
+fn collect_db_backup_sections(db: &Database, exported_at: &str) -> AppResult<Value> {
     let global_auto = db.get_all_automation_configs(SCOPE_GLOBAL, SCOPE_GLOBAL)?;
     let dev_auto = serialize_sorted_value_map(db.get_all_device_scope_configs()?);
     let groups = db.get_all_software_groups()?;
@@ -67,8 +91,6 @@ pub fn build_db_backup_value(config: &AppConfig, logger: &Logger) -> AppResult<V
         SETTING_KEY_PRICE: db.get_electricity_price(),
         SETTING_KEY_BASE_FEE: db.get_electricity_base_fee(),
     });
-    db.close();
-
     Ok(json!({
         "export_info": {
             "software": SOFTWARE_NAME,
@@ -131,13 +153,14 @@ pub fn import_db_backup_value(
     data: &Value,
     overwrite: bool,
     config: &AppConfig,
+    config_path: Option<&Path>,
     logger: &Logger,
 ) -> AppResult<()> {
     let obj = data
         .as_object()
         .ok_or_else(|| AppError::Validation("Backup root must be a mapping/object".into()))?;
-    let db_path = config.resolved_database_path();
-    let db = Database::open(&db_path, &config.weather.timezone, logger.clone())?;
+    let db_path = resolve_database_path(config_path);
+    let db = Database::open(db_path, &config.weather.timezone, logger.clone())?;
 
     let result = (|| -> AppResult<()> {
         if let Some(groups) = obj.get("software_groups") {

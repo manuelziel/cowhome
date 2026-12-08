@@ -119,7 +119,37 @@ pub(super) async fn build_adaptive_scope_trace(
         .run_blocking(move |d| Ok(d.resolve_scope_heating_metrics(&ains, live_out, None, None)))
         .await
         .unwrap_or_else(|_| db.resolve_scope_heating_metrics(&[], live_out, None, None));
+    let paused_map: HashMap<String, String> = devices
+        .iter()
+        .filter_map(|d| {
+            Some((
+                normalize_ain(&d.ain),
+                d.as_thermostat()?.preheat_paused_reason.clone()?,
+            ))
+        })
+        .collect();
+    format_adaptive_trace_json(
+        is_active,
+        cur_temp,
+        schedule_transition,
+        now_dt,
+        metrics,
+        preheating_ains,
+        paused_map,
+    )
+}
 
+// =============================================================================
+/// Assembles the serialized `AdaptiveStart` trace JSON payload from resolved telemetry.
+fn format_adaptive_trace_json(
+    is_active: bool,
+    cur_temp: Option<f64>,
+    schedule_transition: Option<(f64, f64)>,
+    now_dt: DateTime<Tz>,
+    metrics: crate::db::efficiency::ScopeHeatingMetrics,
+    preheating_ains: Vec<String>,
+    paused_map: HashMap<String, String>,
+) -> Value {
     let delta_t = match (cur_temp, schedule_transition) {
         (Some(ct), Some((_, tt))) => round_decimals((tt - ct).max(0.0), 2),
         _ => 0.0,
@@ -132,13 +162,6 @@ pub(super) async fn build_adaptive_scope_trace(
     } else {
         0
     };
-    let paused_map: HashMap<String, String> = devices
-        .iter()
-        .filter_map(|d| {
-            let r = d.as_thermostat()?.preheat_paused_reason.clone()?;
-            Some((normalize_ain(&d.ain), r))
-        })
-        .collect();
     let status = if !preheating_ains.is_empty() {
         "preheating"
     } else if is_active && !paused_map.is_empty() {
@@ -157,20 +180,15 @@ pub(super) async fn build_adaptive_scope_trace(
             .map(|dt| dt.format("%H:%M").to_string())
     });
     json!({
-        "is_active": is_active,
-        "preheat_enabled": is_active,
-        "status": status,
-        "target_time": t_str,
-        "target_temp": schedule_transition.map(|(_, tt)| tt),
-        "current_temp": cur_temp,
-        "delta_temp": delta_t,
+        "is_active": is_active, "preheat_enabled": is_active, "status": status,
+        "target_time": t_str, "target_temp": schedule_transition.map(|(_, tt)| tt),
+        "current_temp": cur_temp, "delta_temp": delta_t,
         "heating_rate_min_per_c": metrics.heating_rate_min_per_c,
         "effective_heating_rate_min_per_c": metrics.effective_heating_rate_min_per_c,
         "heating_rate_c_per_hour": metrics.heating_rate_c_per_hour,
         "outdoor_temp_c": metrics.outdoor_temp_c,
         "outdoor_inertia_factor": metrics.outdoor_inertia_factor,
-        "preheat_minutes": preheat_m,
-        "preheating_ains": preheating_ains,
+        "preheat_minutes": preheat_m, "preheating_ains": preheating_ains,
         "paused_reasons": paused_map,
     })
 }

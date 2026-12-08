@@ -1,7 +1,7 @@
 //! Thermal heating-ramp queries, temperature deltas, & AI ramp diagnostics on [`Database`].
 //!
 //! Orchestrates `state_history` window reads and delegates boiler dead-time filtering and
-//! plateau-anchor extraction to [`super::ramp_math`].
+//! plateau-anchor extraction to `super::ramp_math`.
 
 use rusqlite::params;
 use serde_json::{Map, Value, json};
@@ -21,9 +21,9 @@ impl Database {
     /// Computes the indoor temperature delta (`°C`) for `ain` over the last `period_minutes`.
     #[must_use]
     pub fn get_temperature_delta(&self, ain: &str, period_minutes: u32) -> Option<f64> {
-        let entity = self.resolve_entity(ain).ok()?;
+        let entity = self.log_db_opt("resolve_entity", self.resolve_entity(ain))?;
         let modifier = format!("-{period_minutes} minutes");
-        self.with_conn(|conn| {
+        let res = self.with_conn(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT json_extract(state_json, '$.temperature_current')
                  FROM state_history WHERE entity_id = ? AND timestamp >= datetime('now', ?)
@@ -55,9 +55,8 @@ impl Database {
                 let last = temps.last().copied().unwrap_or(0.0);
                 round_decimals(last - first, 2)
             }))
-        })
-        .ok()
-        .flatten()
+        });
+        self.log_db_opt("get_temperature_delta", res).flatten()
     }
 
     /// Resolves `(heating_rate_min_per_c, window_start_ts, window_end_ts)` for `ain`.
@@ -68,13 +67,17 @@ impl Database {
         since: Option<i64>,
         range_str: Option<&str>,
     ) -> Option<(f64, f64, f64)> {
-        let entity = self.resolve_entity(ain).ok()?;
-        let mut rows = self
-            .fetch_ramp_samples(entity.entity_id, since, range_str)
-            .ok()?;
+        let entity = self.log_db_opt("resolve_entity", self.resolve_entity(ain))?;
+        let mut rows = self.log_db_opt(
+            "fetch_ramp_samples",
+            self.fetch_ramp_samples(entity.entity_id, since, range_str),
+        )?;
         let mut rates = extract_heating_ramp_rates(&rows);
         if rates.is_empty() && (since.is_some() || range_str.is_some()) {
-            rows = self.fetch_ramp_samples(entity.entity_id, None, None).ok()?;
+            rows = self.log_db_opt(
+                "fetch_ramp_samples_fallback",
+                self.fetch_ramp_samples(entity.entity_id, None, None),
+            )?;
             rates = extract_heating_ramp_rates(&rows);
         }
         if rates.is_empty() {
@@ -160,6 +163,9 @@ impl Database {
     }
 
     /// Fetches chronological [`RampSample`] rows for `entity_id` (bounded window or last 200).
+    ///
+    /// # Errors
+    /// Returns [`crate::core::error::AppError::Database`] if querying `state_history` fails.
     fn fetch_ramp_samples(
         &self,
         entity_id: i64,
@@ -208,6 +214,9 @@ impl Database {
 
 // =============================================================================
 /// Maps one SQLite row directly into a [`RampSample`].
+///
+/// # Errors
+/// Returns [`rusqlite::Error`] if reading column values fails.
 fn map_ramp_sample(r: &rusqlite::Row<'_>) -> rusqlite::Result<RampSample> {
     let ts: Option<f64> = r.get(0)?;
     let temp: Option<f64> = r.get(1)?;

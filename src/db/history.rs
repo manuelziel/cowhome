@@ -11,21 +11,20 @@ use serde_json::{Map, Value, json};
 
 use super::Database;
 use super::efficiency::AnalyticsContext;
+use super::history_fmt::{extract_group_id_and_members, format_history_points};
 use crate::core::domain_constants::{
     analytics::{
         efficiency_defaults::SECONDS_PER_DAY,
         history_defaults::{
-            DEFAULT_RANGE, MAX_LIMIT, RANGE_ALL, ROUTER_COLUMNS, SENSOR_COLUMNS, SUPPORTED_RANGES,
-            SWITCH_COLUMNS, THERMOSTAT_COLUMNS, WEATHER_COLUMNS,
+            DEFAULT_RANGE, MAX_LIMIT, RANGE_ALL, SUPPORTED_RANGES, THERMOSTAT_COLUMNS,
         },
     },
-    automation::{sync_defaults::MILLISECOND_THRESHOLD, weather_defaults::UNKNOWN_WEATHER_CODE},
-    hardware::{device_types, fritz_api::DEFAULT_BATTERY_LEVEL, special_devices::GROUP_ID_PREFIX},
+    automation::sync_defaults::MILLISECOND_THRESHOLD,
+    hardware::{device_types, special_devices::GROUP_ID_PREFIX},
 };
 use crate::core::error::{AppError, AppResult};
 use crate::core::heating_forecast::ForecastDayInput;
 use crate::core::time_util::{normalize_client_timestamp, now_epoch_f64};
-use crate::models::group::format_group_id;
 use crate::models::registry::LiveSwitchTelemetry;
 
 // =============================================================================
@@ -122,6 +121,9 @@ impl Database {
     }
 
     /// Fetches representative history points + aggregated analytics for a virtual software group.
+    ///
+    /// # Errors
+    /// Returns [`AppError::NotFound`] if the group is missing or [`AppError`] on SQL/range error.
     fn get_group_history(
         &self,
         group_id: &str,
@@ -132,22 +134,7 @@ impl Database {
             .get_software_group(group_id)?
             .ok_or_else(|| AppError::NotFound(format!("Software group '{group_id}' not found")))?;
         let range_mod = resolve_sql_range_modifier(norm_since, q.range_str)?;
-        let gid_num = grp
-            .get("id")
-            .and_then(Value::as_str)
-            .and_then(|s| s.parse::<i64>().ok())
-            .unwrap_or(0);
-        let gid_prefixed = format_group_id(gid_num);
-        let members: Vec<String> = grp
-            .get("members")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_owned)
-                    .collect()
-            })
-            .unwrap_or_default();
+        let (gid_prefixed, members) = extract_group_id_and_members(&grp);
         let (columns, points) =
             self.find_group_member_points(&members, norm_since, range_mod, q.limit)?;
         let ctx = AnalyticsContext {
@@ -167,20 +154,17 @@ impl Database {
             .aggregate_energy_for_ains(&members, &gid_prefixed, q.tz_name, None, q.live_switches)
             .and_then(|s| serde_json::to_value(s).ok())
             .unwrap_or(Value::Null);
-
         Ok(json!({
-            "device": gid_prefixed,
-            "device_type": device_types::THERMOSTAT_GROUP,
-            "columns": columns,
-            "points": points,
-            "count": points.len(),
-            "efficiency": eff,
-            "heating_forecast": fc,
-            "energy_summary": energy,
+            "device": gid_prefixed, "device_type": device_types::THERMOSTAT_GROUP,
+            "columns": columns, "points": points, "count": points.len(),
+            "efficiency": eff, "heating_forecast": fc, "energy_summary": energy,
         }))
     }
 
     /// Selects columnar points from the first group member holding thermostat or switch data.
+    ///
+    /// # Errors
+    /// Returns [`AppError::Database`] if querying `state_history` fails.
     fn find_group_member_points(
         &self,
         members: &[String],
@@ -230,36 +214,50 @@ impl Database {
     ) -> AppResult<Vec<(f64, Map<String, Value>)>> {
         self.with_conn(|conn| {
             let mut out = Vec::new();
-            let mut base_stmt = conn.prepare(
+            let mut b = conn.prepare(
                 "SELECT CAST(strftime('%s', timestamp) AS REAL), state_json FROM state_history
                  WHERE entity_id = ? AND timestamp < datetime(?, 'unixepoch')
                  ORDER BY timestamp DESC, state_id DESC LIMIT 1",
             )?;
-            for item in base_stmt.query_map(params![entity_id, start_ts], |r| {
-                Ok((r.get::<_, Option<f64>>(0)?, r.get::<_, String>(1)?))
-            })? {
-                let (opt_ts, raw) = item?;
-                if let (Some(ts), Ok(Value::Object(map))) = (opt_ts, serde_json::from_str(&raw)) {
-                    out.push((ts.max(start_ts), map));
-                }
-            }
-            let mut win_stmt = conn.prepare(
+            append_clamped_rows(&mut b, params![entity_id, start_ts], start_ts, &mut out)?;
+            let mut w = conn.prepare(
                 "SELECT CAST(strftime('%s', timestamp) AS REAL), state_json FROM state_history
                  WHERE entity_id = ? AND timestamp >= datetime(?, 'unixepoch')
                    AND timestamp <= datetime(?, 'unixepoch')
                  ORDER BY timestamp ASC, state_id ASC",
             )?;
-            for item in win_stmt.query_map(params![entity_id, start_ts, end_ts], |r| {
-                Ok((r.get::<_, Option<f64>>(0)?, r.get::<_, String>(1)?))
-            })? {
-                let (opt_ts, raw) = item?;
-                if let (Some(ts), Ok(Value::Object(map))) = (opt_ts, serde_json::from_str(&raw)) {
-                    out.push((ts.max(start_ts), map));
-                }
-            }
+            append_clamped_rows(
+                &mut w,
+                params![entity_id, start_ts, end_ts],
+                start_ts,
+                &mut out,
+            )?;
             Ok(out)
         })
     }
+}
+
+// =============================================================================
+/// Appends parsed `(clamped_ts, state_map)` rows from `stmt` into `out`.
+///
+/// # Errors
+/// Returns [`AppError::Database`] if executing or reading `stmt` fails.
+fn append_clamped_rows<P: rusqlite::Params>(
+    stmt: &mut rusqlite::Statement<'_>,
+    params: P,
+    start_ts: f64,
+    out: &mut Vec<(f64, Map<String, Value>)>,
+) -> AppResult<()> {
+    let iter = stmt.query_map(params, |r| {
+        Ok((r.get::<_, Option<f64>>(0)?, r.get::<_, String>(1)?))
+    })?;
+    for item in iter {
+        let (opt_ts, raw) = item?;
+        if let (Some(ts), Ok(Value::Object(map))) = (opt_ts, serde_json::from_str(&raw)) {
+            out.push((ts.max(start_ts), map));
+        }
+    }
+    Ok(())
 }
 
 // =============================================================================
@@ -306,6 +304,9 @@ pub fn resolve_efficiency_window(since: Option<i64>, range_str: Option<&str>) ->
 
 // =============================================================================
 /// Maps `range_str` into SQLite's `datetime('now', <modifier>)` literal, validating input.
+///
+/// # Errors
+/// Returns [`AppError::Validation`] if `range_str` is not in [`SUPPORTED_RANGES`].
 fn resolve_sql_range_modifier(
     since: Option<i64>,
     range_str: Option<&str>,
@@ -334,6 +335,9 @@ fn resolve_sql_range_modifier(
 
 // =============================================================================
 /// Queries chronological `(unix_ts_i64, state_json)` rows for `entity_id`.
+///
+/// # Errors
+/// Returns [`AppError::Database`] if preparing or executing the history query fails.
 fn query_raw_history_rows(
     conn: &Connection,
     entity_id: i64,
@@ -346,44 +350,39 @@ fn query_raw_history_rows(
     } else {
         i64::try_from(limit.min(MAX_LIMIT)).unwrap_or(MAX_LIMIT as i64)
     };
+    let map_row = |r: &rusqlite::Row<'_>| Ok((r.get(0)?, r.get(1)?));
     if let Some(since_ts) = since {
-        let mut stmt = conn.prepare(
+        let mut s = conn.prepare(
             "SELECT CAST(strftime('%s', timestamp) AS INTEGER), state_json FROM state_history
              WHERE entity_id = ? AND timestamp > datetime(?, 'unixepoch')
              ORDER BY timestamp ASC, state_id ASC LIMIT ?",
         )?;
-        let rows = collect_ts_json_rows(
-            stmt.query_map(params![entity_id, since_ts, eff_limit], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })?,
-        )?;
-        return Ok(rows);
+        return collect_ts_json_rows(
+            s.query_map(params![entity_id, since_ts, eff_limit], map_row)?,
+        );
     }
     if let Some(modifier) = range_mod {
-        let mut stmt = conn.prepare(
+        let mut s = conn.prepare(
             "SELECT CAST(strftime('%s', timestamp) AS INTEGER), state_json FROM state_history
              WHERE entity_id = ? AND timestamp >= datetime('now', ?)
              ORDER BY timestamp ASC, state_id ASC LIMIT ?",
         )?;
-        let rows = collect_ts_json_rows(
-            stmt.query_map(params![entity_id, modifier, eff_limit], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })?,
-        )?;
-        return Ok(rows);
+        return collect_ts_json_rows(
+            s.query_map(params![entity_id, modifier, eff_limit], map_row)?,
+        );
     }
-    let mut stmt = conn.prepare(
+    let mut s = conn.prepare(
         "SELECT CAST(strftime('%s', timestamp) AS INTEGER), state_json FROM state_history
          WHERE entity_id = ? ORDER BY timestamp ASC, state_id ASC LIMIT ?",
     )?;
-    let rows = collect_ts_json_rows(stmt.query_map(params![entity_id, eff_limit], |r| {
-        Ok((r.get(0)?, r.get(1)?))
-    })?)?;
-    Ok(rows)
+    collect_ts_json_rows(s.query_map(params![entity_id, eff_limit], map_row)?)
 }
 
 // =============================================================================
 /// Drains a `rusqlite::MappedRows` iterator of `(Option<i64>, String)` into `Vec<(i64, String)>`.
+///
+/// # Errors
+/// Returns [`AppError::Database`] if reading any row fails.
 fn collect_ts_json_rows<I>(iter: I) -> AppResult<Vec<(i64, String)>>
 where
     I: Iterator<Item = rusqlite::Result<(Option<i64>, String)>>,
@@ -396,103 +395,4 @@ where
         }
     }
     Ok(out)
-}
-
-// =============================================================================
-/// Formats raw `state_history` rows into `(columns, 2D_points)` matching `openapi.yaml`.
-fn format_history_points(
-    device_type: &str,
-    rows: &[(i64, String)],
-) -> (Vec<&'static str>, Vec<Value>) {
-    let cols = match device_type {
-        device_types::THERMOSTAT | device_types::THERMOSTAT_GROUP => THERMOSTAT_COLUMNS,
-        device_types::SWITCH => SWITCH_COLUMNS,
-        device_types::SENSOR => SENSOR_COLUMNS,
-        device_types::WEATHER => WEATHER_COLUMNS,
-        _ => ROUTER_COLUMNS,
-    };
-    let points = rows
-        .iter()
-        .map(|(ts, raw)| {
-            let map = serde_json::from_str::<Value>(raw)
-                .ok()
-                .and_then(|v| v.as_object().cloned())
-                .unwrap_or_default();
-            format_single_point(device_type, *ts, &map)
-        })
-        .collect();
-    (cols.to_vec(), points)
-}
-
-// =============================================================================
-/// Formats a single JSON state map into its typed columnar array row.
-fn format_single_point(device_type: &str, ts: i64, s: &Map<String, Value>) -> Value {
-    let bat = s
-        .get("battery_level")
-        .and_then(Value::as_i64)
-        .unwrap_or(i64::from(DEFAULT_BATTERY_LEVEL));
-    let t_cur = num_or_zero(s, "temperature_current");
-    let hum = num_or_zero(s, "humidity");
-
-    match device_type {
-        device_types::THERMOSTAT | device_types::THERMOSTAT_GROUP => {
-            let t_tgt = num_or_zero(s, "temperature_target");
-            let t_hw = s
-                .get("temperature_hardware")
-                .and_then(Value::as_f64)
-                .unwrap_or(t_cur);
-            let hw_tgt = s
-                .get("hardware_target_temperature")
-                .and_then(Value::as_f64)
-                .unwrap_or(t_tgt);
-            json!([
-                ts,
-                t_cur,
-                t_tgt,
-                hum,
-                bat,
-                bool_flag(s, "window_open"),
-                t_hw,
-                hw_tgt,
-                bool_flag(s, "humidity_guard_active"),
-                bool_flag(s, "preheat_active"),
-            ])
-        }
-        device_types::SWITCH => json!([
-            ts,
-            bool_flag(s, "state"),
-            num_or_zero(s, "power_current"),
-            num_or_zero(s, "energy_total"),
-            t_cur,
-            num_or_zero(s, "voltage"),
-        ]),
-        device_types::SENSOR => json!([ts, t_cur, hum, bat]),
-        device_types::WEATHER => {
-            let w_code = s
-                .get("weather_code")
-                .and_then(Value::as_i64)
-                .unwrap_or(i64::from(UNKNOWN_WEATHER_CODE));
-            json!([
-                ts,
-                num_or_zero(s, "temperature"),
-                num_or_zero(s, "apparent_temperature"),
-                hum,
-                num_or_zero(s, "wind_speed"),
-                w_code,
-            ])
-        }
-        _ => json!([ts, bool_flag(s, "present")]),
-    }
-}
-
-// =============================================================================
-/// Extracts a floating-point field from `map`, defaulting to `0.0`.
-fn num_or_zero(map: &Map<String, Value>, key: &str) -> f64 {
-    map.get(key).and_then(Value::as_f64).unwrap_or(0.0)
-}
-
-// =============================================================================
-/// Extracts a boolean field from `map` as `1` (`true`) or `0` (`false`).
-fn bool_flag(map: &Map<String, Value>, key: &str) -> i64 {
-    i64::from(map.get(key).and_then(Value::as_bool).unwrap_or(false))
 }
