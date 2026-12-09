@@ -5,6 +5,11 @@ All notable changes to **CowHome** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.0.4] - 2026-12-09
+
+### Fixed
+- Cleared `HeatingSchedule` `manual_override` whenever a thermostat or switch returns to the active slot's scheduled target via API/App or physical dial (while preserving `AdaptiveStart` `aborted_epochs` on active pre-heat aborts), restoring upcoming `Pre-Heat` cycles after manual `Comfort -> Eco` resets (`schedule.rs`, `runner.rs`, `scope_binding.rs`, `trace.rs`, `chain_climate.rs`, `adaptive_start.rs`).
+
 ## [0.0.3] - 2026-12-08
 
 ### Added

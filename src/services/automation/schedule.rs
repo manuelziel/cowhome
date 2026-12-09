@@ -60,17 +60,49 @@ impl HeatingScheduleRule {
         }
     }
 
-    /// Latches a manual user override for `ains` in `slot_id` until the next phase transition.
-    pub fn record_manual_override(&mut self, ains: &[String], slot_id: Option<&str>) {
+    /// Synchronizes manual user override state for `ain` against the active schedule `slot`.
+    pub fn sync_manual_override(
+        &mut self,
+        ain: &str,
+        device: Option<&DeviceState>,
+        slot: Option<(&str, f64)>,
+    ) {
+        let norm = normalize_ain(ain);
+        if norm.is_empty() {
+            return;
+        }
+        let Some((slot_id, sched_target)) = slot else {
+            self.manual_override_by_ain.remove(&norm);
+            return;
+        };
+        let is_overridden =
+            device.is_none_or(|dev| !matches_slot_target(dev, slot_id, sched_target));
+        self.active_slot_by_ain
+            .insert(norm.clone(), slot_id.to_owned());
+        self.manual_override_by_ain.insert(norm, is_overridden);
+    }
+
+    /// Clears latched manual overrides on `ains` whose live setpoint matches the active slot.
+    pub fn clear_aligned_overrides(
+        &mut self,
+        ains: &[String],
+        config: &HeatingScheduleConfig,
+        registry: &StateRegistry,
+        now_dt: DateTime<Tz>,
+    ) {
+        if ains.is_empty() {
+            return;
+        }
+        let (slot_id, target_temp) = Self::resolve_active_slot(config, now_dt);
         for ain in ains {
             let norm = normalize_ain(ain);
-            if norm.is_empty() {
-                continue;
+            if self.manual_override_by_ain.get(&norm) == Some(&true)
+                && self.active_slot_by_ain.get(&norm).map(String::as_str) == Some(slot_id.as_str())
+                && let Some(dev) = registry.get_device(ain)
+                && matches_slot_target(&dev, &slot_id, target_temp)
+            {
+                self.manual_override_by_ain.insert(norm, false);
             }
-            if let Some(sid) = slot_id {
-                self.active_slot_by_ain.insert(norm.clone(), sid.to_owned());
-            }
-            self.manual_override_by_ain.insert(norm, true);
         }
     }
 
@@ -268,7 +300,7 @@ impl HeatingScheduleRule {
         .await;
     }
 
-    /// Detects manual physical dial or switch changes while remaining inside the same `slot_id`.
+    /// Detects or clears intra-slot manual overrides when physical state diverges or realigns.
     fn latch_intra_slot_override(
         &mut self,
         device: &DeviceState,
@@ -278,12 +310,13 @@ impl HeatingScheduleRule {
         cur_target: f64,
     ) {
         if device.device_type == device_types::SWITCH {
-            let desired = !slot_id.contains(":eco:") && target_temp > 0.0;
-            if device.as_switch().is_some_and(|s| s.state != desired) {
-                self.manual_override_by_ain.insert(norm, true);
+            if device.as_switch().is_some() {
+                let over = !matches_slot_target(device, slot_id, target_temp);
+                self.manual_override_by_ain.insert(norm, over);
             }
-        } else if cur_target > 0.0 && (cur_target - target_temp).abs() >= RULE_TEMP_EPSILON {
-            self.manual_override_by_ain.insert(norm, true);
+        } else if cur_target > 0.0 {
+            let over = (cur_target - target_temp).abs() >= RULE_TEMP_EPSILON;
+            self.manual_override_by_ain.insert(norm, over);
         }
     }
 
@@ -364,4 +397,17 @@ impl HeatingScheduleRule {
             });
         }
     }
+}
+
+// =============================================================================
+/// Returns `true` when `device`'s live target/state matches `(slot_id, target_temp)`.
+#[must_use]
+fn matches_slot_target(device: &DeviceState, slot_id: &str, target_temp: f64) -> bool {
+    if device.device_type == device_types::SWITCH {
+        let desired = !slot_id.contains(":eco:") && target_temp > 0.0;
+        return device.as_switch().is_some_and(|s| s.state == desired);
+    }
+    device.as_thermostat().is_some_and(|t| {
+        t.temperature_target > 0.0 && (t.temperature_target - target_temp).abs() < RULE_TEMP_EPSILON
+    })
 }

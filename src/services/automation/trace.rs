@@ -16,7 +16,7 @@ use super::climate::{VacationModeRule, WeatherSmartHeatingRule};
 use super::humidity::HumidityControlRule;
 use super::presence::PresenceProfilingRule;
 use super::schedule::HeatingScheduleRule;
-pub(super) use super::scope_binding::resolve_device_schedule_slot_id;
+pub(super) use super::scope_binding::resolve_device_schedule_slot;
 use super::scopes::{
     ScopeConfigMap, parse_feature_cfg, resolve_preheat_state, resolve_schedule_transition,
     resolve_scheduled_base_temp,

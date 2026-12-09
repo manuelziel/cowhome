@@ -275,6 +275,9 @@ impl AdaptiveStartRule {
         #[allow(clippy::cast_possible_truncation)]
         let epoch_key = target_epoch as i64;
         self.rehydrate_twin_latches(devices, target_epoch, target_temp, epoch_key, now_ts);
+        if !self.has_eligible_preheat_device(devices, epoch_key) {
+            return false;
+        }
         let already_latched = now_ts < target_epoch
             && devices
                 .iter()
@@ -289,16 +292,30 @@ impl AdaptiveStartRule {
                 && now_ts >= (target_epoch - preheat_mins * SECS_PER_MIN)
                 && now_ts < target_epoch);
         if in_window {
-            for dev in devices {
-                let norm = normalize_ain(&dev.ain);
-                if !dev.as_thermostat().is_some_and(|t| t.window_open)
-                    && self.aborted_epochs.get(&norm) != Some(&epoch_key)
-                {
-                    self.latched_epochs.insert(norm, epoch_key);
-                }
-            }
+            self.latch_eligible_devices(devices, epoch_key);
         }
         in_window
+    }
+
+    /// Returns `true` if any closed-window target has not aborted `epoch_key`.
+    #[must_use]
+    fn has_eligible_preheat_device(&self, devices: &[DeviceState], epoch_key: i64) -> bool {
+        devices.iter().any(|d| {
+            !d.as_thermostat().is_some_and(|t| t.window_open)
+                && self.aborted_epochs.get(&normalize_ain(&d.ain)) != Some(&epoch_key)
+        })
+    }
+
+    /// Inserts `epoch_key` into `latched_epochs` for all closed-window unaborted `devices`.
+    fn latch_eligible_devices(&mut self, devices: &[DeviceState], epoch_key: i64) {
+        for dev in devices {
+            let norm = normalize_ain(&dev.ain);
+            if !dev.as_thermostat().is_some_and(|t| t.window_open)
+                && self.aborted_epochs.get(&norm) != Some(&epoch_key)
+            {
+                self.latched_epochs.insert(norm, epoch_key);
+            }
+        }
     }
 
     /// Rehydrates active pre-heat latches from persisted Digital Twin flags after daemon restart.

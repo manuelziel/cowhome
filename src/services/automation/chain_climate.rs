@@ -39,26 +39,15 @@ impl RulesEngine {
         if all_targets.is_empty() {
             return active_targets.to_vec();
         }
-        let mut eligible = self.prepare_adaptive_candidates(rules, all_targets, active_targets);
-        let (preheat_on, adp_map) = resolve_preheat_state(configs);
-        let mut adp_cfg: AdaptiveStartConfig =
-            serde_json::from_value(Value::Object(adp_map)).unwrap_or_default();
-        if is_global && (!adp_cfg.target_ains.is_empty() || !adp_cfg.target_ain.trim().is_empty()) {
-            let exp = if !adp_cfg.target_ains.is_empty() {
-                adp_cfg.target_ains.clone()
-            } else {
-                vec![adp_cfg.target_ain.clone()]
-            };
-            eligible = filter_target_list(&exp, &eligible);
-        }
-        if !preheat_on || eligible.is_empty() {
+        self.reconcile_schedule_aligned_overrides(rules, configs, active_targets, now_dt);
+        let eligible = self.prepare_adaptive_candidates(rules, all_targets, active_targets);
+        let (preheat_on, adp_opt) = resolve_bound_adaptive_cfg(configs, eligible, is_global);
+        let Some(adp_cfg) = adp_opt else {
             rules
                 .adaptive_start
                 .clear_devices(all_targets, preheat_on, Some(&self.registry));
             return active_targets.to_vec();
-        }
-        adp_cfg.target_ain = eligible[0].clone();
-        adp_cfg.target_ains = eligible;
+        };
         let next_trans = resolve_schedule_transition(configs, now_dt);
         rules
             .adaptive_start
@@ -130,6 +119,34 @@ impl RulesEngine {
             .filter(|t| !rules.schedule.is_manual_override_active(t))
             .cloned()
             .collect()
+    }
+
+    /// Clears `HeatingSchedule` manual overrides on unguarded devices that returned to slot target.
+    fn reconcile_schedule_aligned_overrides(
+        &self,
+        rules: &mut RuleSet,
+        configs: &ScopeConfigMap,
+        active_targets: &[String],
+        now_dt: DateTime<Tz>,
+    ) {
+        let (sch_on, sch_cfg) =
+            parse_feature_cfg::<HeatingScheduleConfig>(configs, HEATING_SCHEDULE);
+        if !sch_on || active_targets.is_empty() {
+            return;
+        }
+        let now_ts = now_epoch_f64();
+        let boosting = rules.humidity.active_boost_ains();
+        let unguarded: Vec<String> = active_targets
+            .iter()
+            .filter(|t| {
+                !rules.adaptive_start.is_device_preheating(t, now_ts)
+                    && !boosting.contains(&normalize_ain(t))
+            })
+            .cloned()
+            .collect();
+        rules
+            .schedule
+            .clear_aligned_overrides(&unguarded, &sch_cfg, &self.registry, now_dt);
     }
 
     /// Runs `HumidityControl` v2 with $T_{\text{eff}} = \max(T_{\text{guard}}, T_{\text{preheat}})$.
@@ -306,6 +323,32 @@ impl RulesEngine {
             .cloned()
             .collect()
     }
+}
+
+// =============================================================================
+/// Resolves `(preheat_on, bound_adaptive_config)` for `eligible` targets in `configs`.
+fn resolve_bound_adaptive_cfg(
+    configs: &ScopeConfigMap,
+    mut eligible: Vec<String>,
+    is_global: bool,
+) -> (bool, Option<AdaptiveStartConfig>) {
+    let (preheat_on, adp_map) = resolve_preheat_state(configs);
+    let mut adp_cfg: AdaptiveStartConfig =
+        serde_json::from_value(Value::Object(adp_map)).unwrap_or_default();
+    if is_global && (!adp_cfg.target_ains.is_empty() || !adp_cfg.target_ain.trim().is_empty()) {
+        let exp = if !adp_cfg.target_ains.is_empty() {
+            adp_cfg.target_ains.clone()
+        } else {
+            vec![adp_cfg.target_ain.clone()]
+        };
+        eligible = filter_target_list(&exp, &eligible);
+    }
+    if !preheat_on || eligible.is_empty() {
+        return (preheat_on, None);
+    }
+    adp_cfg.target_ain = eligible[0].clone();
+    adp_cfg.target_ains = eligible;
+    (true, Some(adp_cfg))
 }
 
 // =============================================================================

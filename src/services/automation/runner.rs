@@ -20,7 +20,7 @@ use super::scopes::{
     restore_unlinked_thermostats,
 };
 use super::trace::{
-    RuleSet, build_cycle_evaluation_trace, resolve_device_schedule_slot_id,
+    RuleSet, build_cycle_evaluation_trace, resolve_device_schedule_slot,
     sync_thermostat_group_paused_reasons,
 };
 use crate::core::constants::service_defaults::{
@@ -187,7 +187,7 @@ impl RulesEngine {
         }
     }
 
-    /// Latches a manual user override on `ains` in their active `HeatingSchedule` phase.
+    /// Synchronizes manual user override state on `ains` against their active `HeatingSchedule` slot.
     pub async fn notify_manual_override(&self, ains: &[String]) {
         let mut guard = self.rules.lock().await;
         guard
@@ -195,18 +195,19 @@ impl RulesEngine {
             .record_manual_override(ains, Some(&self.registry));
         let now_dt = self.now_local();
         for ain in ains {
-            if let Some(dev) = self.registry.get_device(ain)
-                && let Some(target_c) = dev.as_thermostat().map(|t| t.temperature_target)
+            let dev = self.registry.get_device(ain);
+            if let Some(ref d) = dev
+                && let Some(target_c) = d.as_thermostat().map(|t| t.temperature_target)
             {
                 guard
                     .humidity
-                    .update_manual_override_target(&dev.ain, target_c);
+                    .update_manual_override_target(&d.ain, target_c);
             }
-            let slot_id =
-                resolve_device_schedule_slot_id(ain, &self.db, &self.registry, now_dt).await;
+            let slot = resolve_device_schedule_slot(ain, &self.db, &self.registry, now_dt).await;
+            let slot_ref = slot.as_ref().map(|(s, t)| (s.as_str(), *t));
             guard
                 .schedule
-                .record_manual_override(std::slice::from_ref(ain), slot_id.as_deref());
+                .sync_manual_override(ain, dev.as_ref(), slot_ref);
         }
     }
 

@@ -236,13 +236,13 @@ pub fn resolve_schedule_transition(
 }
 
 // =============================================================================
-/// Resolves the active `HeatingSchedule` `slot_id` for `ain` when latching manual overrides.
-pub(super) async fn resolve_device_schedule_slot_id(
+/// Resolves the active `HeatingSchedule` `(slot_id, target_temp)` for `ain`.
+pub(super) async fn resolve_device_schedule_slot(
     ain: &str,
     db: &Database,
     registry: &StateRegistry,
     now_dt: DateTime<Tz>,
-) -> Option<String> {
+) -> Option<(String, f64)> {
     let ain_owned = ain.to_owned();
     let is_switch = registry
         .get_device(ain)
@@ -254,7 +254,7 @@ pub(super) async fn resolve_device_schedule_slot_id(
         Ok(opt) => opt?,
         Err(_) => return None,
     };
-    Some(HeatingScheduleRule::resolve_active_slot(&cfg_opt, now_dt).0)
+    Some(HeatingScheduleRule::resolve_active_slot(&cfg_opt, now_dt))
 }
 
 // =============================================================================
