@@ -29,6 +29,17 @@ api_key = "e652094e-8d4f-4f2a-875b-9a4a8b3d45c4"
 # Trusted reverse proxy IPs or CIDRs allowed to supply X-Forwarded-For / X-Real-IP headers
 trusted_proxies = ["127.0.0.1", "::1"]
 
+# ----------- DIRECTORIES -----------
+[directories]
+# SQLite database directory (relative to /var/lib/cowhome or absolute mount such as /mnt/ssd/cowhome)
+# Filename 'cowhome.db' is managed automatically; changes via CLI migrate existing data safely.
+path_data = "/var/lib/cowhome"
+
+# ----------- STORAGE & LIFECYCLE -----------
+[storage]
+# Automatic time-series & presence history retention period in days (1..3650, default: 365)
+retention_days = 365
+
 # ----------- RATE LIMITING (Brute-Force & DoS Protection) -----------
 [rate_limit]
 # Enable sliding-window rate limiting and auth brute-force protection

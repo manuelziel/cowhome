@@ -8,6 +8,7 @@
 pub mod config;
 pub mod config_io;
 pub mod config_schema;
+pub mod config_storage;
 pub mod config_sudo;
 pub mod constants;
 pub mod diagnostics;

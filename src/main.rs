@@ -7,9 +7,7 @@
 use std::path::Path;
 use std::process;
 
-use cowhome::cli::args::{
-    CliCommand, ParsedCli, parse_cli_args, peek_raw_flags, print_help, print_version,
-};
+use cowhome::cli::args::{CliCommand, parse_cli_args, peek_raw_flags, print_help, print_version};
 use cowhome::cli::config_menu::run_config_menu;
 use cowhome::cli::fritz_test::run_fritz_connection_test;
 use cowhome::cli::import_export::{ExportRequest, run_export, run_import};
@@ -21,8 +19,9 @@ use cowhome::cli::runtime_menu::{elevate_subcommand_via_sudo, run_runtime_menu};
 use cowhome::cli::setup_menu::execute_setup_action;
 use cowhome::cli::status_view::show_runtime_status;
 use cowhome::core::config::{
-    AppConfig, DebugConfig, load_config_for_editor, load_runtime_config,
-    load_runtime_config_lenient, resolve_database_path, validate_config_file,
+    AppConfig, DebugConfig, effective_explicit_config_path, is_system_etc_path,
+    load_config_for_editor, load_runtime_config, load_runtime_config_lenient, resolve_config_path,
+    resolve_database_path, validate_config_file,
 };
 use cowhome::core::constants::app_meta::NAME;
 use cowhome::core::constants::cli_style::{EXIT_SIGINT, EXIT_SUCCESS};
@@ -34,11 +33,12 @@ use cowhome::core::logger::{ColorChoice, LogLevel, Logger};
 use cowhome::core::process::{
     enable_sighup_reload, install_signal_handlers, is_shutdown_requested, received_sigint,
 };
-use cowhome::core::security::{PathPresence, is_write_restricted, probe_path_presence};
+use cowhome::core::security::{PathPresence, is_root, is_write_restricted, probe_path_presence};
+use cowhome::core::validation::validate_host_or_ip;
 use cowhome::db::Database;
 use cowhome::services::diagnostics::DiagnosticsService;
 use cowhome::setup::systemd::control_service_unit;
-use cowhome::web::daemon::run_daemon_supervisor;
+use cowhome::web::daemon::{DaemonCliOverrides, run_daemon_supervisor};
 
 // =============================================================================
 /// Application entry point translating [`AppResult`] into POSIX process exit codes.
@@ -79,17 +79,12 @@ fn main() {
 /// # Errors
 /// Returns [`AppError`] on invalid CLI usage, configuration errors, or failed subcommands.
 fn dispatch(raw_args: &[String]) -> AppResult<i32> {
-    let ParsedCli {
-        command,
-        debug,
-        quiet,
-        color,
-    } = parse_cli_args(raw_args)?;
-    let default_dbg = DebugConfig::default();
-    let logger = build_default_logger(debug, color, &default_dbg);
+    let cli = parse_cli_args(raw_args)?;
+    let flags @ (debug, quiet, color) = (cli.debug, cli.quiet, cli.color);
+    let logger = build_default_logger(debug, color, &DebugConfig::default());
     let printer = ConsolePrinter::new(logger.colors_enabled());
 
-    match command {
+    match cli.command {
         CliCommand::Help(text) => {
             write_stdout_line(text.trim_end());
             Ok(EXIT_SUCCESS)
@@ -99,15 +94,16 @@ fn dispatch(raw_args: &[String]) -> AppResult<i32> {
             Ok(EXIT_SUCCESS)
         }
         CliCommand::InteractiveMenu(cfg) => run_interactive_or_help(cfg.as_deref(), debug, color),
-        CliCommand::Daemon(cfg) => run_daemon(cfg.as_deref(), debug, color),
-        CliCommand::Start | CliCommand::Stop | CliCommand::Restart | CliCommand::Reload => {
-            dispatch_unit_command(&command, &logger, printer, quiet)
+        CliCommand::Daemon {
+            config_file: cfg,
+            host,
+            port,
+        } => run_daemon(cfg.as_deref(), (host.as_deref(), port), debug, color),
+        cmd @ (CliCommand::Start | CliCommand::Stop | CliCommand::Restart | CliCommand::Reload) => {
+            dispatch_unit_command(&cmd, &logger, printer, quiet)
         }
-        CliCommand::Setup(action) => {
-            execute_setup_action(action, (debug, quiet, color), &logger, printer)?;
-            Ok(EXIT_SUCCESS)
-        }
-        other => dispatch_config_commands(other, (debug, quiet, color), &logger, printer),
+        CliCommand::Setup(act) => execute_setup_action(act, flags, &logger, printer).map(|()| 0),
+        other => dispatch_config_commands(other, flags, &logger, printer),
     }
 }
 
@@ -151,7 +147,7 @@ fn dispatch_config_commands(
     logger: &Logger,
     printer: ConsolePrinter,
 ) -> AppResult<i32> {
-    let (debug, quiet, color) = flags;
+    let (debug, _, color) = flags;
     match cmd {
         CliCommand::Status(cfg) => run_status_cmd(cfg.as_deref(), flags)?,
         CliCommand::Test(cfg) => run_test_cmd(cfg.as_deref(), debug, color)?,
@@ -160,7 +156,7 @@ fn dispatch_config_commands(
         }
         CliCommand::Config(cfg) => run_config_cmd(cfg.as_deref(), debug, color, printer)?,
         CliCommand::Validate(cfg) => run_validate(cfg.as_deref(), flags)?,
-        other => dispatch_backup_command(other, quiet, logger, printer)?,
+        other => dispatch_backup_command(other, flags, logger, printer)?,
     }
     Ok(EXIT_SUCCESS)
 }
@@ -172,10 +168,11 @@ fn dispatch_config_commands(
 /// Returns [`AppError`] if exporting or importing fails.
 fn dispatch_backup_command(
     cmd: CliCommand,
-    quiet: bool,
+    flags: (bool, bool, ColorChoice),
     logger: &Logger,
     printer: ConsolePrinter,
 ) -> AppResult<()> {
+    let (_, quiet, _) = flags;
     match cmd {
         CliCommand::Export {
             format,
@@ -198,7 +195,7 @@ fn dispatch_backup_command(
             config_file,
         } => {
             let cfg_ref = config_file.as_deref();
-            run_import(&source, overwrite, cfg_ref, quiet, logger, printer).map(|_| ())
+            run_import(&source, overwrite, cfg_ref, flags, logger, printer).map(|_| ())
         }
         _ => Ok(()),
     }
@@ -242,13 +239,18 @@ fn run_config_cmd(
     color: ColorChoice,
     printer: ConsolePrinter,
 ) -> AppResult<()> {
+    let resolved = resolve_config_path(explicit_file);
+    let forwarded = effective_explicit_config_path(explicit_file);
+    if is_system_etc_path(&resolved) && !is_root() && stdin_is_interactive() {
+        return elevate_subcommand_via_sudo("config", forwarded.as_deref(), debug, color, printer);
+    }
     match load_config_for_editor(explicit_file) {
         Ok((cfg, path)) => {
             let (logger, _printer) = build_runtime_context(&cfg, debug, color, true);
             run_config_menu(&cfg, &path, false, (debug, color), &logger)
         }
         Err(AppError::Auth(_)) if stdin_is_interactive() => {
-            elevate_subcommand_via_sudo("config", explicit_file, debug, color, printer)
+            elevate_subcommand_via_sudo("config", forwarded.as_deref(), debug, color, printer)
         }
         Err(err) => Err(err),
     }
@@ -279,6 +281,7 @@ fn run_interactive_or_help(
 /// Returns [`AppError`] if `CREATE_SERVICE = false`, config validation, or port binding fails.
 fn run_daemon(
     explicit_file: Option<&Path>,
+    (host_override, port_override): (Option<&str>, Option<u16>),
     debug_override: bool,
     color: ColorChoice,
 ) -> AppResult<i32> {
@@ -288,10 +291,23 @@ fn run_daemon(
         )));
     }
     enable_sighup_reload();
-    let (cfg, _path) = load_runtime_config(explicit_file)?;
+    let (mut cfg, _path) = load_runtime_config(explicit_file)?;
+    if let Some(host) = host_override {
+        validate_host_or_ip(host)?;
+        cfg.server.host = host.to_owned();
+    }
+    if let Some(port) = port_override {
+        cfg.server.port = port;
+    }
     cfg.validate()?;
     let (logger, _printer) = build_runtime_context(&cfg, debug_override, color, true);
-    run_daemon_supervisor(cfg, explicit_file, debug_override, logger)
+    let overrides = DaemonCliOverrides {
+        explicit_cfg_path: explicit_file.map(Path::to_path_buf),
+        host_override: host_override.map(str::to_owned),
+        port_override,
+        debug_override,
+    };
+    run_daemon_supervisor(cfg, overrides, logger)
 }
 
 // =============================================================================
@@ -325,14 +341,14 @@ fn open_diagnostics_db(
     cfg_path: &Path,
     logger: &Logger,
 ) -> (Option<Database>, bool, Option<String>) {
-    let db_path = resolve_database_path(Some(cfg_path));
-    match probe_path_presence(db_path) {
+    let db_path = resolve_database_path(cfg, Some(cfg_path));
+    match probe_path_presence(&db_path) {
         PathPresence::Missing => return (None, false, None),
         PathPresence::Restricted => return (None, true, None),
-        PathPresence::Present if is_write_restricted(db_path) => return (None, true, None),
+        PathPresence::Present if is_write_restricted(&db_path) => return (None, true, None),
         PathPresence::Present => {}
     }
-    match Database::open(db_path, &cfg.weather.timezone, logger.clone()) {
+    match Database::open(&db_path, &cfg.weather.timezone, logger.clone()) {
         Ok(db) => (Some(db), false, None),
         Err(AppError::Auth(_)) => (None, true, None),
         Err(err) => {

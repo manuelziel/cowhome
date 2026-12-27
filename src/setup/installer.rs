@@ -8,6 +8,7 @@ use std::fs::{self, Permissions};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 
+use crate::core::config::{custom_external_data_dir, load_config_for_editor};
 use crate::core::constants::app_meta::{SOFTWARE_NAME, VERSION};
 use crate::core::constants::embedded_assets::DEFAULT_CONFIG_TOML;
 use crate::core::constants::fhs_paths::{
@@ -28,6 +29,9 @@ use crate::setup::deps::ensure_dependencies_installed;
 pub use crate::setup::status::{
     SetupStatusReport, get_installed_version, has_residual_install_state, inspect_setup_status,
     is_installed,
+};
+use crate::setup::storage_migration::{
+    provision_external_data_dir_best_effort, purge_custom_external_db_files,
 };
 use crate::setup::systemd::{
     install_or_update_unit, restart_unit_after_update, stop_disable_and_remove_unit,
@@ -125,7 +129,15 @@ fn provision_all_system_files(
     provision_fhs_directories(on_event)?;
     install_self_binary(logger, on_event)?;
     install_default_config_if_missing(logger, on_event)?;
-    install_or_update_unit(logger, on_event)
+    let cfg_path = Path::new(CONFIG_FILE);
+    let cfg = load_config_for_editor(Some(cfg_path))
+        .map(|(c, _)| c)
+        .unwrap_or_default();
+    let ext_dir = custom_external_data_dir(&cfg, Some(cfg_path));
+    if let Some(ref dir) = ext_dir {
+        provision_external_data_dir_best_effort(dir, logger, on_event)?;
+    }
+    install_or_update_unit(ext_dir.as_deref(), logger, on_event)
 }
 
 // =============================================================================
@@ -147,7 +159,15 @@ pub fn uninstall(logger: &Logger, on_event: &mut dyn FnMut(SetupEvent)) -> AppRe
 /// Returns [`AppError`] if root privileges are missing or directory deletion fails.
 pub fn purge(logger: &Logger, on_event: &mut dyn FnMut(SetupEvent)) -> AppResult<()> {
     ensure_root_privileges()?;
+    let cfg_path = Path::new(CONFIG_FILE);
+    let ext_dir = match load_config_for_editor(Some(cfg_path)) {
+        Ok((cfg, _)) => custom_external_data_dir(&cfg, Some(cfg_path)),
+        Err(_) => None,
+    };
     cleanup_installed_artifacts(logger, on_event)?;
+    if let Some(ref dir) = ext_dir {
+        purge_custom_external_db_files(dir, logger, on_event)?;
+    }
     remove_dir_if_present(Path::new(STATE_DIR), "Data directory", logger, on_event)?;
     remove_dir_if_present(Path::new(CONFIG_DIR), "Config directory", logger, on_event)?;
     remove_service_account_on_purge(logger, on_event);

@@ -141,20 +141,20 @@ fn render_offline_sqlite_summary(
     logger: &Logger,
     printer: ConsolePrinter,
 ) {
-    let db_path = resolve_database_path(Some(config_path));
-    match probe_path_presence(db_path) {
+    let db_path = resolve_database_path(config, Some(config_path));
+    match probe_path_presence(&db_path) {
         PathPresence::Missing => return,
         PathPresence::Restricted => {
             print_offline_db_restricted(printer);
             return;
         }
-        PathPresence::Present if is_write_restricted(db_path) => {
+        PathPresence::Present if is_write_restricted(&db_path) => {
             print_offline_db_restricted(printer);
             return;
         }
         PathPresence::Present => {}
     }
-    match Database::open(db_path, &config.weather.timezone, logger.clone()) {
+    match Database::open(&db_path, &config.weather.timezone, logger.clone()) {
         Ok(db) => {
             match db.get_storage_stats() {
                 Ok(stats) => render_storage_details(&stats, printer),

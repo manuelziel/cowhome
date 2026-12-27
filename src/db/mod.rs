@@ -29,6 +29,7 @@ use std::time::Duration;
 
 use rusqlite::{Connection, Transaction, TransactionBehavior};
 
+use crate::core::constants::service_defaults::SERVICE_USER;
 use crate::core::constants::{
     database_defaults::{
         BUSY_TIMEOUT_MS, CACHE_SIZE_KIB, DEFAULT_POOL_SIZE, FOREIGN_KEYS, JOURNAL_MODE,
@@ -41,7 +42,7 @@ use crate::core::constants::{
 use crate::core::domain_constants::automation::weather_defaults::TIMEZONE;
 use crate::core::error::{AppError, AppResult};
 use crate::core::logger::Logger;
-use crate::core::security::{ensure_not_symlink, stat_regular_nofollow};
+use crate::core::security::{ensure_not_symlink, lookup_passwd_by_name, stat_regular_nofollow};
 use recorder::RecorderCaches;
 use schema::{ensure_database_ownership, initialize_and_verify_schema, seed_lww_timestamps};
 
@@ -292,7 +293,9 @@ fn prepare_database_target(db_path: &Path) -> AppResult<()> {
         ensure_not_symlink(parent)?;
         if !parent.exists() {
             let p_disp = parent.display();
-            let mode = if parent.starts_with(STATE_DIR) {
+            let is_service_dir = parent.starts_with(STATE_DIR)
+                || (parent.is_absolute() && lookup_passwd_by_name(SERVICE_USER).is_ok());
+            let mode = if is_service_dir {
                 PRIVATE_DIR_MODE
             } else {
                 DIR_MODE

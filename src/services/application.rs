@@ -51,8 +51,8 @@ impl RuntimeStack {
         config_path: Option<&Path>,
         logger: &Logger,
     ) -> AppResult<Self> {
-        let db_path = resolve_database_path(config_path);
-        let db = Database::open(db_path, &config.weather.timezone, logger.clone())?;
+        let db_path = resolve_database_path(config, config_path);
+        let db = Database::open(&db_path, &config.weather.timezone, logger.clone())?;
         let registry = Arc::new(StateRegistry::new());
         let rate_limiter = Arc::new(RateLimiter::new(logger.clone()));
         let (aha, tr064, weather_service) = build_gateway_clients(config, &db, &registry, logger)?;
@@ -86,31 +86,21 @@ impl RuntimeStack {
             logger.warning("Reloaded configuration contains an insecure or placeholder API key!");
         }
         self.db.set_default_timezone(&new_cfg.weather.timezone);
+        let fb = &new_cfg.fritzbox;
         self.aha
-            .reconfigure(
-                &new_cfg.fritzbox.host,
-                &new_cfg.fritzbox.username,
-                new_cfg.fritzbox.password_str(),
-            )
+            .reconfigure(&fb.host, &fb.username, fb.password_str())
             .await;
         self.tr064
-            .reconfigure(
-                &new_cfg.fritzbox.host,
-                &new_cfg.fritzbox.username,
-                new_cfg.fritzbox.password_str(),
-            )
+            .reconfigure(&fb.host, &fb.username, fb.password_str())
             .await;
         self.weather_service.reconfigure(new_cfg.weather.clone());
+        let days = new_cfg.storage.retention_days;
         self.poller
-            .reconfigure(new_cfg.fritzbox.poll_interval, new_cfg.rate_limit.window);
+            .reconfigure(fb.poll_interval, new_cfg.rate_limit.window, days);
         self.rules_engine.reconfigure(new_cfg.automation.interval);
-
         logger.info(&format!(
             "Applied reloaded configuration (fritzbox: {}, poll: {}s, rules: {}s, tz: {})",
-            new_cfg.fritzbox.host,
-            new_cfg.fritzbox.poll_interval,
-            new_cfg.automation.interval,
-            new_cfg.weather.timezone
+            fb.host, fb.poll_interval, new_cfg.automation.interval, new_cfg.weather.timezone
         ));
     }
 }
@@ -176,6 +166,7 @@ fn build_workers_and_engine(
     let poller = Arc::new(FritzPollingWorker::new(PollingWorkerDeps {
         poll_interval_secs: config.fritzbox.poll_interval,
         rate_limit_window_secs: config.rate_limit.window,
+        retention_days: config.storage.retention_days,
         registry: Arc::clone(registry),
         db: db.clone(),
         aha: Arc::clone(aha),

@@ -312,12 +312,13 @@ fn ensure_root_etc_parent(target_path: &Path, group: &str, dir_mode: u32) -> App
 /// Renders `config` into commented `TOML v1.0` preserving all `assets/config.default.toml` comments.
 #[must_use]
 pub fn format_config_toml(config: &AppConfig) -> String {
-    let mut out = String::with_capacity(2048);
+    let mut out = String::with_capacity(2560);
     out.push_str(
         "# =========================\n# CowHome Configuration\n# =========================\n\n",
     );
     append_debug_and_server_toml(&mut out, config);
-    append_api_and_rate_limit_toml(&mut out, config);
+    append_api_and_storage_toml(&mut out, config);
+    append_rate_limit_toml(&mut out, config);
     append_fritzbox_and_daemon_toml(&mut out, config);
     append_weather_and_automation_toml(&mut out, config);
     out
@@ -349,11 +350,11 @@ fn append_debug_and_server_toml(out: &mut String, config: &AppConfig) {
 }
 
 // =============================================================================
-/// Appends commented `[api]` and `[rate_limit]` TOML tables to `out`.
-fn append_api_and_rate_limit_toml(out: &mut String, config: &AppConfig) {
+/// Appends commented `[api]`, `[directories]`, and `[storage]` TOML tables to `out`.
+fn append_api_and_storage_toml(out: &mut String, config: &AppConfig) {
     let proxies = toml::Value::from(config.api.trusted_proxies.clone()).to_string();
     let api_key = toml_quote(config.api.api_key_str());
-    let rl = &config.rate_limit;
+    let data_dir = toml_quote(&config.directories.path_data);
     out.push_str("# ----------- API SECURITY -----------\n[api]\n");
     out.push_str(&format!(
         "# Master API Key required for all REST requests (must be >= 16 printable ASCII chars)\napi_key = {api_key}\n\n"
@@ -361,6 +362,25 @@ fn append_api_and_rate_limit_toml(out: &mut String, config: &AppConfig) {
     out.push_str(&format!(
         "# Trusted reverse proxy IPs or CIDRs allowed to supply X-Forwarded-For / X-Real-IP headers\ntrusted_proxies = {proxies}\n\n"
     ));
+    out.push_str("# ----------- DIRECTORIES -----------\n[directories]\n");
+    out.push_str(
+        "# SQLite database directory (relative to /var/lib/cowhome or absolute mount such as /mnt/ssd/cowhome)\n",
+    );
+    out.push_str(
+        "# Filename 'cowhome.db' is managed automatically; changes via CLI migrate existing data safely.\n",
+    );
+    out.push_str(&format!("path_data = {data_dir}\n\n"));
+    out.push_str("# ----------- STORAGE & LIFECYCLE -----------\n[storage]\n");
+    out.push_str(&format!(
+        "# Automatic time-series & presence history retention period in days (1..3650, default: 365)\nretention_days = {}\n\n",
+        config.storage.retention_days
+    ));
+}
+
+// =============================================================================
+/// Appends commented `[rate_limit]` TOML table to `out`.
+fn append_rate_limit_toml(out: &mut String, config: &AppConfig) {
+    let rl = &config.rate_limit;
     out.push_str(
         "# ----------- RATE LIMITING (Brute-Force & DoS Protection) -----------\n[rate_limit]\n",
     );

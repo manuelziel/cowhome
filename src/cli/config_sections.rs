@@ -1,21 +1,21 @@
-//! Interactive `inquire` section editors for `cowhome config`.
+//! Interactive `inquire` editors for `Server`, `FritzBox`, and `Weather` (`cowhome config -> Settings`).
 //!
-//! Groups configuration prompts into focused 2–5 field dialogs (`Server`, `FritzBox`,
-//! `Weather`, and `Limits` with `Rate-Limiting`, `Automation`, and `Logging`), supporting
-//! field-by-field `Esc` step-back without discarding earlier inputs.
+//! Re-exports [`edit_storage_section`], [`edit_rate_limit_section`], and [`edit_general_section`]
+//! from `config_sections_sys` so both TUI modules remain compact (`< 360` lines).
 
 use secrecy::{ExposeSecret, SecretString};
 
+pub use super::config_sections_sys::{
+    edit_general_section, edit_rate_limit_section, edit_storage_section,
+};
 use crate::cli::config_prompts::{
-    EditorFeedback, edit_debug_section, prompt_api_key, prompt_checked_host,
-    prompt_checked_timezone, prompt_checked_url, prompt_float, prompt_fritz_password,
-    prompt_trusted_proxies, prompt_u32_positive, prompt_u64_seconds,
+    EditorFeedback, prompt_api_key, prompt_checked_host, prompt_checked_timezone,
+    prompt_checked_url, prompt_float, prompt_fritz_password, prompt_trusted_proxies,
+    prompt_u64_seconds,
 };
-use crate::cli::input::{prompt_confirm, prompt_int, prompt_select, prompt_text};
+use crate::cli::input::{prompt_int, prompt_text};
 use crate::cli::output::ConsolePrinter;
-use crate::core::config::{
-    AppConfig, FritzboxConfig, RateLimitConfig, ServerConfig, WeatherConfig,
-};
+use crate::core::config::{AppConfig, FritzboxConfig, ServerConfig, WeatherConfig};
 use crate::core::constants::service_defaults::DEFAULT_SERVER_PORT;
 use crate::core::domain_constants::automation::weather_defaults::MAX_FORECAST_DAYS;
 use crate::core::error::AppResult;
@@ -24,7 +24,7 @@ use crate::core::validation::{constant_time_eq, validate_coordinates};
 // =============================================================================
 /// Outcome of a single stepped prompt inside a multi-field section dialog.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum StepOutcome {
+pub(super) enum StepOutcome {
     /// Advance to `step + 1`.
     Next,
     /// Step back to `step - 1` (or leave section when `step == 0`).
@@ -34,26 +34,7 @@ enum StepOutcome {
 }
 
 // =============================================================================
-/// Typed sub-sections inside `Limits`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SystemSubsection {
-    /// Edit sliding-window HTTP rate limiter bounds (`[rate_limit]`).
-    RateLimiting,
-    /// Edit rules evaluation interval, vacation mode, and daemon flag.
-    AutomationAndDaemon,
-    /// Edit log verbosity and ANSI console colors (`[debug]`).
-    LoggingAndColors,
-}
-
-/// Sub-sections inside `Limits` using concise 1-word M3 noun labels (`design_guidelines.md` § 8).
-const SYSTEM_SUBSECTIONS: &[(SystemSubsection, &str)] = &[
-    (SystemSubsection::RateLimiting, "Rate-Limiting"),
-    (SystemSubsection::AutomationAndDaemon, "Automation"),
-    (SystemSubsection::LoggingAndColors, "Logging"),
-];
-
-// =============================================================================
-/// Draft state across the 5 prompts of `Configure -> Server`.
+/// Draft state across the 5 prompts of `Settings -> Server`.
 struct ServerDraft {
     /// Draft `[server]` fields (`host`, `port`, `base_url`).
     server: ServerConfig,
@@ -68,7 +49,7 @@ struct ServerDraft {
 ///
 /// # Errors
 /// Returns [`crate::core::error::AppError`] on `Ctrl+C` or terminal failure.
-fn run_stepped_prompts<F>(total_steps: usize, mut prompt_fn: F) -> AppResult<bool>
+pub(super) fn run_stepped_prompts<F>(total_steps: usize, mut prompt_fn: F) -> AppResult<bool>
 where
     F: FnMut(usize) -> AppResult<StepOutcome>,
 {
@@ -86,7 +67,7 @@ where
 
 // =============================================================================
 /// Maps `Option<T>` (`None` on `Esc`) into [`StepOutcome`] while updating `slot`.
-fn apply_opt<T>(opt: Option<T>, slot: &mut T) -> StepOutcome {
+pub(super) fn apply_opt<T>(opt: Option<T>, slot: &mut T) -> StepOutcome {
     match opt {
         Some(val) => {
             *slot = val;
@@ -128,7 +109,7 @@ pub fn edit_server_and_api_section(
 }
 
 // =============================================================================
-/// Executes one field prompt (`0..5`) of `Configure -> Server`.
+/// Executes one field prompt (`0..5`) of `Settings -> Server`.
 ///
 /// # Errors
 /// Returns [`crate::core::error::AppError`] on `Ctrl+C` or terminal failure.
@@ -200,7 +181,7 @@ pub fn edit_fritzbox_section(
 }
 
 // =============================================================================
-/// Executes one field prompt (`0..4`) of `Configure -> FritzBox`.
+/// Executes one field prompt (`0..4`) of `Settings -> FritzBox`.
 ///
 /// # Errors
 /// Returns [`crate::core::error::AppError`] on `Ctrl+C` or terminal failure.
@@ -259,7 +240,7 @@ pub fn edit_weather_section(
 }
 
 // =============================================================================
-/// Executes one field prompt (`0..5`) of `Configure -> Weather`.
+/// Executes one field prompt (`0..5`) of `Settings -> Weather`.
 ///
 /// # Errors
 /// Returns [`crate::core::error::AppError`] on `Ctrl+C` or terminal failure.
@@ -293,7 +274,7 @@ fn prompt_weather_step(
 }
 
 // =============================================================================
-/// Prompts `longitude` and validates the `(latitude, longitude)` pair (`Retry` on `(0, 0)`).
+/// Prompts `longitude` and validates the `(latitude, longitude)` pair.
 ///
 /// # Errors
 /// Returns [`crate::core::error::AppError`] on `Ctrl+C` or terminal failure.
@@ -314,147 +295,4 @@ fn prompt_longitude_step(draft: &mut WeatherConfig, colors: bool) -> AppResult<S
         return Ok(StepOutcome::Retry);
     }
     Ok(StepOutcome::Next)
-}
-
-// =============================================================================
-/// Opens the `Limits` sub-selector (`Rate-Limiting`, `Automation`, `Logging`; `Esc` = back).
-///
-/// # Errors
-/// Returns [`crate::core::error::AppError`] on `Ctrl+C` or terminal failure.
-pub fn edit_system_and_limits_section(
-    working: &mut AppConfig,
-    colors: bool,
-) -> AppResult<Option<EditorFeedback>> {
-    ConsolePrinter::new(colors).print_subsection("Limits");
-    loop {
-        let Some(selected) = prompt_select("", SYSTEM_SUBSECTIONS, "Back", colors)? else {
-            return Ok(None);
-        };
-        eprintln!();
-        let res = match selected {
-            SystemSubsection::RateLimiting => edit_rate_limit_fields(working, colors)?,
-            SystemSubsection::AutomationAndDaemon => {
-                edit_automation_and_daemon_fields(working, colors)?
-            }
-            SystemSubsection::LoggingAndColors => edit_debug_section(working, colors)?,
-        };
-        if res.is_some() {
-            return Ok(res);
-        }
-    }
-}
-
-// =============================================================================
-/// Edits `working.rate_limit` (`enabled`, `window`, `max_login_attempts`, `rpm`) with 1-field `Esc`.
-///
-/// # Errors
-/// Returns [`crate::core::error::AppError`] on `Ctrl+C` or terminal failure.
-fn edit_rate_limit_fields(
-    working: &mut AppConfig,
-    colors: bool,
-) -> AppResult<Option<EditorFeedback>> {
-    let mut draft = working.rate_limit.clone();
-    if !run_stepped_prompts(4, |step| prompt_rate_limit_step(&mut draft, step, colors))? {
-        return Ok(None);
-    }
-    if draft == working.rate_limit {
-        return Ok(Some(EditorFeedback::Info(
-            "Rate-Limiting unchanged.".into(),
-        )));
-    }
-    working.rate_limit = draft;
-    Ok(Some(EditorFeedback::Success(
-        "Updated Rate-Limiting settings.".into(),
-    )))
-}
-
-// =============================================================================
-/// Executes one field prompt (`0..4`) of `Configure -> Limits -> Rate-Limiting`.
-///
-/// # Errors
-/// Returns [`crate::core::error::AppError`] on `Ctrl+C` or terminal failure.
-fn prompt_rate_limit_step(
-    draft: &mut RateLimitConfig,
-    step: usize,
-    colors: bool,
-) -> AppResult<StepOutcome> {
-    match step {
-        0 => Ok(apply_opt(
-            prompt_confirm("Enable rate limiting?", draft.enabled, colors)?,
-            &mut draft.enabled,
-        )),
-        1 => Ok(apply_opt(
-            prompt_u64_seconds("Lockout window in seconds", draft.window, colors)?,
-            &mut draft.window,
-        )),
-        2 => Ok(apply_opt(
-            prompt_u32_positive("Max failed logins", draft.max_login_attempts, colors)?,
-            &mut draft.max_login_attempts,
-        )),
-        _ => Ok(apply_opt(
-            prompt_u32_positive(
-                "Max requests/min per IP",
-                draft.max_requests_per_minute_per_ip,
-                colors,
-            )?,
-            &mut draft.max_requests_per_minute_per_ip,
-        )),
-    }
-}
-
-// =============================================================================
-/// Edits `working.automation` (`interval`, `vacation_mode`) and `working.daemon.enabled`.
-///
-/// # Errors
-/// Returns [`crate::core::error::AppError`] on `Ctrl+C` or terminal failure.
-fn edit_automation_and_daemon_fields(
-    working: &mut AppConfig,
-    colors: bool,
-) -> AppResult<Option<EditorFeedback>> {
-    let mut draft = (
-        working.automation.interval,
-        working.automation.vacation_mode,
-        working.daemon.enabled,
-    );
-    if !run_stepped_prompts(3, |step| prompt_automation_step(&mut draft, step, colors))? {
-        return Ok(None);
-    }
-    let unchanged = draft.0 == working.automation.interval
-        && draft.1 == working.automation.vacation_mode
-        && draft.2 == working.daemon.enabled;
-    working.automation.interval = draft.0;
-    working.automation.vacation_mode = draft.1;
-    working.daemon.enabled = draft.2;
-    let fb = if unchanged {
-        EditorFeedback::Info("Automation settings unchanged.".into())
-    } else {
-        EditorFeedback::Success("Updated Automation settings.".into())
-    };
-    Ok(Some(fb))
-}
-
-// =============================================================================
-/// Executes one field prompt (`0..3`) of `Configure -> Limits -> Automation`.
-///
-/// # Errors
-/// Returns [`crate::core::error::AppError`] on `Ctrl+C` or terminal failure.
-fn prompt_automation_step(
-    draft: &mut (u64, bool, bool),
-    step: usize,
-    colors: bool,
-) -> AppResult<StepOutcome> {
-    match step {
-        0 => Ok(apply_opt(
-            prompt_u64_seconds("Rules evaluation interval in seconds", draft.0, colors)?,
-            &mut draft.0,
-        )),
-        1 => Ok(apply_opt(
-            prompt_confirm("Enable global vacation mode?", draft.1, colors)?,
-            &mut draft.1,
-        )),
-        _ => Ok(apply_opt(
-            prompt_confirm("Enable background workers?", draft.2, colors)?,
-            &mut draft.2,
-        )),
-    }
 }

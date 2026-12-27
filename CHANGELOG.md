@@ -5,6 +5,17 @@ All notable changes to **CowHome** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.0.5] - 2026-12-27
+
+### Added
+- Added CLI-exclusive SQLite storage configuration (`[directories] path_data`, `[storage] retention_days = 1..3650`) with zero-data-loss live database migration (`systemctl stop` on `active`/`activating`/`reloading`, verified `(busy == 0)` `PRAGMA wal_checkpoint(TRUNCATE)` & post-stop `statvfs` check, `EXDEV`-safe `.tmp` copy + pre-rename `PRAGMA quick_check(1)`, `.bak` target rollback with WAL-loss guard, `(dev, ino)` same-inode, `/var`/mount-root & `umask 0077`-safe `SERVICE_USER` `+x` traversal guards, and fault-tolerant `ReadWritePaths=-` `cowhome.service` sync) plus `cowhome daemon -a/--host -p/--port` CLI bind overrides preserved across `SIGHUP` (`config_storage.rs`, `storage_migration.rs`, `storage_io.rs`, `systemd.rs`, `args.rs`, `daemon.rs`).
+
+### Changed
+- Harmonized CLI & TUI with `cowbox`, `cownet`, and `cowapi`: introduced a 2-stage `cowhome config` hub (`Settings`, `Test`, `Automations`, `Import`, `Export`) with session-wide `restart_pending` above the 6-section `Settings` draft editor (`Server`, `FritzBox`, `Weather`, `Storage`, `Limits`, `General`), added `ConsolePrinter::print_kv_line`, 1-field `Esc` step-back & draft retention in `Import`/`Export`, daemon restart sync after SQLite entity backup imports, `CONFIG_FILE` forwarding across `sudo`, and interactive export (`cowhome-backup.<ext>`) (`config_menu.rs`, `config_toml_menu.rs`, `config_sections.rs`, `output.rs`, `import_export.rs`, `import_flow.rs`, `runtime_menu.rs`, `main.rs`).
+
+### Security
+- Masked `api.api_key` and `fritzbox.password` as `"**REDACTED**"` in exported TOML backups while preserving only validated (`is_api_key_secure`) on-disk secrets on import, stripped host storage paths from REST `/api/v1/system/storage` & `/api/v1/system/diagnostics` (`system.rs`, `openapi.yaml`), and synced `_project_template` `v0.0.13` type-preserving `redact_sensitive_json` + recursive `sanitize_log_uri` scrubbing (`diagnostics.rs`, `config_schema.rs`).
+
 ## [0.0.4] - 2026-12-09
 
 ### Fixed

@@ -53,6 +53,26 @@ struct FileArg {
 }
 
 // =============================================================================
+/// `cowhome daemon` options supporting `-f`/`--file`, `-a`/`--host`, and `-p`/`--port`.
+#[derive(Debug, Clone, Default, clap::Args)]
+struct DaemonArgs {
+    /// Optional explicit configuration file path.
+    #[command(flatten)]
+    file_arg: FileArg,
+    /// Optional HTTP bind host or IP override (`--host` / `--address` / `-a`).
+    #[arg(short = 'a', long = "host", alias = "address", value_name = "HOST")]
+    host: Option<String>,
+    /// Optional HTTP listen port override (`--port` / `-p`, `1..=65535`).
+    #[arg(
+        short = 'p',
+        long = "port",
+        value_name = "PORT",
+        value_parser = clap::value_parser!(u16).range(1..=65535)
+    )]
+    port: Option<u16>,
+}
+
+// =============================================================================
 /// Declarative root CLI definition parsed via [`clap::Parser`].
 #[derive(Debug, Parser)]
 #[command(
@@ -99,7 +119,7 @@ enum RootSubcommand {
     Status(FileArg),
     /// Probe live FritzBox `TR-064` & `AHA` credentials without daemon (`test`).
     Test(FileArg),
-    /// Open the interactive `inquire` configuration & admin manager.
+    /// Open the interactive `inquire` configuration hub (`Settings`, `Test`, `Automations`, `Import`, `Export`).
     Config(FileArg),
     /// Strictly validate TOML syntax, schema, security bounds, and symlinks.
     Validate(FileArg),
@@ -143,7 +163,7 @@ enum RootSubcommand {
     },
     /// Run foreground service loop (`systemd` `ExecStart=` target).
     #[command(hide = !CREATE_SERVICE)]
-    Daemon(FileArg),
+    Daemon(DaemonArgs),
     /// Start `<name>.service` via `systemctl`.
     #[command(hide = !CREATE_SERVICE)]
     Start,
@@ -183,7 +203,14 @@ pub enum CliCommand {
     /// Launch interactive Runtime TUI menu (no arguments or `-i` / `--interactive`).
     InteractiveMenu(Option<PathBuf>),
     /// Run foreground service loop (`daemon`).
-    Daemon(Option<PathBuf>),
+    Daemon {
+        /// Optional explicit configuration file (`--file <path>`).
+        config_file: Option<PathBuf>,
+        /// Optional bind host override (`--host <host>` / `-a <host>`).
+        host: Option<String>,
+        /// Optional listen port override (`--port <port>` / `-p <port>`).
+        port: Option<u16>,
+    },
     /// Start `<name>.service` via `systemctl`.
     Start,
     /// Stop `<name>.service` via `systemctl`.
@@ -432,8 +459,12 @@ fn convert_service_subcommand(
             "'{NAME}' is an on-demand CLI tool without a background systemd service"
         )));
     }
-    if let RootSubcommand::Daemon(fa) = cmd {
-        return Ok(CliCommand::Daemon(merge_file(top_file, fa.file)?));
+    if let RootSubcommand::Daemon(da) = cmd {
+        return Ok(CliCommand::Daemon {
+            config_file: merge_file(top_file, da.file_arg.file)?,
+            host: da.host,
+            port: da.port,
+        });
     }
     if top_file.is_some() {
         return Err(AppError::Usage(

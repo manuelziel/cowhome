@@ -20,6 +20,7 @@ use crate::core::error::{AppError, AppResult};
 use crate::core::logger::{LogRecord, Logger};
 use crate::core::process::run_command_captured;
 use crate::core::time_util::{format_epoch_utc_iso8601, now_utc_iso8601};
+use crate::core::validation::sanitize_log_uri;
 
 /// Monotonic process start instant initialized on first access.
 static PROCESS_START: OnceLock<Instant> = OnceLock::new();
@@ -72,22 +73,35 @@ pub fn validate_diagnostics_range(range: Option<&str>) -> AppResult<&'static str
 }
 
 // =============================================================================
-/// Recursively redacts sensitive credential keys inside a `serde_json::Value` tree.
+/// Recursively redacts sensitive credential strings inside a `serde_json::Value` tree.
 #[must_use]
 pub fn redact_sensitive_json(value: &Value) -> Value {
     match value {
         Value::Object(map) => {
             let mut out = Map::with_capacity(map.len());
             for (k, v) in map {
-                if is_sensitive_json_key(k) && !v.is_object() {
-                    out.insert(k.clone(), Value::String(REDACTED_VALUE.to_owned()));
+                let clean = if is_sensitive_json_key(k) {
+                    redact_sensitive_value(v)
                 } else {
-                    out.insert(k.clone(), redact_sensitive_json(v));
-                }
+                    redact_sensitive_json(v)
+                };
+                out.insert(k.clone(), clean);
             }
             Value::Object(out)
         }
         Value::Array(items) => Value::Array(items.iter().map(redact_sensitive_json).collect()),
+        Value::String(s) => Value::String(sanitize_log_uri(s)),
+        other => other.clone(),
+    }
+}
+
+// =============================================================================
+/// Redacts strings (and string array items) under a sensitive key while preserving numbers/booleans.
+fn redact_sensitive_value(value: &Value) -> Value {
+    match value {
+        Value::String(_) => Value::String(REDACTED_VALUE.to_owned()),
+        Value::Array(items) => Value::Array(items.iter().map(redact_sensitive_value).collect()),
+        Value::Object(_) => redact_sensitive_json(value),
         other => other.clone(),
     }
 }
@@ -102,9 +116,12 @@ fn is_sensitive_json_key(key: &str) -> bool {
     {
         return true;
     }
-    lower
-        .split(['_', '-'])
-        .any(|seg| matches!(seg, "pass" | "hash" | "sid"))
+    lower == "pass"
+        || lower.ends_with("_pass")
+        || lower.ends_with("-pass")
+        || lower
+            .split(['_', '-'])
+            .any(|seg| matches!(seg, "hash" | "sid"))
 }
 
 // =============================================================================

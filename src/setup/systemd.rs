@@ -68,9 +68,9 @@ impl ServiceUnitStatus {
 }
 
 // =============================================================================
-/// Renders `assets/template.service` and strips lines whose placeholder resolved empty.
+/// Renders `assets/cowhome.service` including optional fault-tolerant external `ReadWritePaths=-`.
 #[must_use]
-pub fn render_systemd_unit() -> String {
+pub fn render_systemd_unit(external_data_dir: Option<&Path>) -> String {
     let exec_start = if SERVICE_EXEC_SUBCOMMAND.is_empty() {
         BINARY_PATH.to_owned()
     } else {
@@ -79,20 +79,56 @@ pub fn render_systemd_unit() -> String {
     let restart_sec = SERVICE_RESTART_SEC.to_string();
     let start_sec = SERVICE_TIMEOUT_START_SEC.to_string();
     let stop_sec = SERVICE_TIMEOUT_STOP_SEC.to_string();
+    let rw_paths = build_extra_read_write_paths(external_data_dir);
     let mut rendered = SYSTEMD_UNIT_TEMPLATE.to_owned();
-    for (token, value) in unit_placeholder_pairs(&exec_start, &restart_sec, &start_sec, &stop_sec) {
+    for (token, value) in
+        unit_placeholder_pairs(&exec_start, &restart_sec, &start_sec, &stop_sec, &rw_paths)
+    {
         rendered = rendered.replace(token, value);
     }
     strip_empty_unit_directives(&rendered)
 }
 
 // =============================================================================
-/// Returns all `(placeholder, value)` pairs applied to `assets/template.service`.
+/// Formats optional `ReadWritePaths=` token(s) with `-` mount tolerance for external data dirs.
+fn build_extra_read_write_paths(external_data_dir: Option<&Path>) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if !SERVICE_READ_WRITE_PATHS.trim().is_empty() {
+        parts.push(SERVICE_READ_WRITE_PATHS.trim().to_owned());
+    }
+    if let Some(dir) = external_data_dir.filter(|d| d.is_absolute() && !d.starts_with(STATE_DIR)) {
+        let escaped = dir
+            .to_string_lossy()
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"");
+        if escaped.contains(char::is_whitespace) {
+            parts.push(format!("-\"{escaped}\""));
+        } else {
+            parts.push(format!("-{escaped}"));
+        }
+    }
+    parts.join(" ")
+}
+
+// =============================================================================
+/// Returns `true` when `/etc/systemd/system/<name>.service` exists and differs from the rendered unit.
+#[must_use]
+pub fn systemd_unit_needs_update(external_data_dir: Option<&Path>) -> bool {
+    if !CREATE_SERVICE || fs::symlink_metadata(SYSTEMD_UNIT_PATH).is_err() {
+        return false;
+    }
+    let desired = render_systemd_unit(external_data_dir);
+    fs::read_to_string(SYSTEMD_UNIT_PATH).map_or(true, |existing| existing != desired)
+}
+
+// =============================================================================
+/// Returns all `(placeholder, value)` pairs applied to `assets/cowhome.service`.
 fn unit_placeholder_pairs<'a>(
     exec_start: &'a str,
     restart_sec: &'a str,
     start_sec: &'a str,
     stop_sec: &'a str,
+    rw_paths: &'a str,
 ) -> [(&'static str, &'a str); 21] {
     [
         ("{{SOFTWARE_NAME}}", SOFTWARE_NAME),
@@ -118,7 +154,7 @@ fn unit_placeholder_pairs<'a>(
         ("{{SERVICE_PRIVATE_DEVICES}}", SERVICE_PRIVATE_DEVICES),
         ("{{SERVICE_PROTECT_SYSTEM}}", SERVICE_PROTECT_SYSTEM),
         ("{{SERVICE_PROTECT_HOME}}", SERVICE_PROTECT_HOME),
-        ("{{SERVICE_READ_WRITE_PATHS}}", SERVICE_READ_WRITE_PATHS),
+        ("{{SERVICE_READ_WRITE_PATHS}}", rw_paths),
     ]
 }
 
@@ -154,13 +190,14 @@ fn strip_empty_unit_directives(unit_body: &str) -> String {
 /// # Errors
 /// Returns [`AppError`] on symlink/write or `systemctl daemon-reload` failure.
 pub fn install_or_update_unit(
+    external_data_dir: Option<&Path>,
     logger: &Logger,
     on_event: &mut dyn FnMut(SetupEvent),
 ) -> AppResult<()> {
     if !CREATE_SERVICE {
         return stop_disable_and_remove_unit(logger, on_event);
     }
-    let rendered = render_systemd_unit();
+    let rendered = render_systemd_unit(external_data_dir);
     atomic_write_file(
         Path::new(SYSTEMD_UNIT_PATH),
         rendered.as_bytes(),
@@ -184,7 +221,7 @@ pub fn control_service_unit(verb: &str, logger: &Logger) -> AppResult<()> {
             "{SOFTWARE_NAME} runs on-demand without a systemd service"
         )));
     }
-    if !Path::new(SYSTEMD_UNIT_PATH).exists() {
+    if fs::symlink_metadata(SYSTEMD_UNIT_PATH).is_err() {
         return Err(AppError::Service(format!(
             "Service unit '{SYSTEMD_UNIT_PATH}' is not installed (run 'sudo ./setup.sh install')"
         )));
@@ -287,7 +324,8 @@ pub fn stop_disable_and_remove_unit(
 ) -> AppResult<()> {
     let unit_path = Path::new(SYSTEMD_UNIT_PATH);
     ensure_not_symlink(unit_path)?;
-    if is_systemd_running() && unit_path.exists() {
+    let unit_present = fs::symlink_metadata(unit_path).is_ok();
+    if is_systemd_running() && unit_present {
         on_event(SetupEvent::Step(format!(
             "Stopping and disabling {SYSTEMD_UNIT_NAME}..."
         )));
@@ -299,7 +337,7 @@ pub fn stop_disable_and_remove_unit(
             }
         }
     }
-    if unit_path.exists() {
+    if unit_present {
         fs::remove_file(unit_path)
             .map_err(|err| AppError::io(format!("Failed removing '{SYSTEMD_UNIT_PATH}'"), err))?;
         logger.info(&format!("Removed systemd unit '{SYSTEMD_UNIT_PATH}'"));
@@ -323,7 +361,7 @@ pub fn query_unit_status() -> ServiceUnitStatus {
             active_state: String::from("not-applicable"),
         };
     }
-    let unit_file_installed = Path::new(SYSTEMD_UNIT_PATH).exists();
+    let unit_file_installed = fs::symlink_metadata(SYSTEMD_UNIT_PATH).is_ok();
     if !is_systemd_running() {
         return ServiceUnitStatus {
             unit_file_installed,
@@ -367,7 +405,7 @@ fn reload_systemd_daemon(logger: &Logger, on_event: &mut dyn FnMut(SetupEvent)) 
 // =============================================================================
 /// Returns `true` if `/run/systemd/system` exists and `systemctl` is executable.
 fn is_systemd_running() -> bool {
-    Path::new("/run/systemd/system").exists() && find_system_binary("systemctl").is_some()
+    fs::symlink_metadata("/run/systemd/system").is_ok() && find_system_binary("systemctl").is_some()
 }
 
 // =============================================================================

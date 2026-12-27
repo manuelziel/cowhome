@@ -146,12 +146,24 @@ pub async fn get_system_calls(State(state): State<Arc<AppState>>) -> ApiResult<R
 /// # Errors
 /// Returns [`ApiError`] (`503 Service Unavailable`) if querying SQLite storage fails.
 pub async fn get_system_storage(State(state): State<Arc<AppState>>) -> ApiResult<Response> {
-    let stats = state
+    let mut stats = state
         .db
         .run_blocking(|db| db.get_storage_stats())
         .await
         .map_err(|e| ApiError::logged(e, &state.logger))?;
+    strip_rest_storage_paths(&mut stats);
     Ok(api_success(stats, "Storage diagnostics retrieved"))
+}
+
+// =============================================================================
+/// Strips host filesystem paths (`database.path`, `disk.mount_point`) from REST storage responses.
+fn strip_rest_storage_paths(stats: &mut Value) {
+    if let Some(db_obj) = stats.get_mut("database").and_then(Value::as_object_mut) {
+        db_obj.remove("path");
+    }
+    if let Some(disk_obj) = stats.get_mut("disk").and_then(Value::as_object_mut) {
+        disk_obj.remove("mount_point");
+    }
 }
 
 // =============================================================================
@@ -265,31 +277,7 @@ pub async fn get_system_diagnostics(
     State(state): State<Arc<AppState>>,
     Query(params): Query<HashMap<String, String>>,
 ) -> ApiResult<Response> {
-    let range_raw = params.get("range").map_or(DEFAULT_RANGE, String::as_str);
-    let range_str = validate_diagnostics_range(Some(range_raw))?.to_owned();
-
-    let log_limit = match params.get("limit") {
-        None => DEFAULT_LOG_LIMIT,
-        Some(raw) => {
-            let parsed = raw.trim().parse::<usize>().map_err(|_| {
-                AppError::Validation("Parameter 'limit' must be an integer.".into())
-            })?;
-            if !(1..=MAX_LOG_LIMIT).contains(&parsed) {
-                return Err(AppError::Validation(format!(
-                    "Parameter 'limit' must be between 1 and {MAX_LOG_LIMIT}."
-                ))
-                .into());
-            }
-            parsed
-        }
-    };
-    let device = params
-        .get("device")
-        .map(String::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-
+    let query = parse_diagnostics_query(&params)?;
     let collector = DiagnosticsService::new(
         state.config_snapshot(),
         Some(state.db.clone()),
@@ -299,16 +287,50 @@ pub async fn get_system_diagnostics(
         Some(Arc::clone(&state.rate_limiter)),
         state.logger.clone(),
     );
-    let report = collector
-        .collect_report_async(DiagnosticsQuery {
-            range: Some(range_str),
-            limit: Some(log_limit),
-            device,
-        })
+    let mut report = collector
+        .collect_report_async(query)
         .await
         .map_err(|e| ApiError::logged(e, &state.logger))?;
-
+    if let Some(cfg_obj) = report
+        .get_mut("config_sanitized")
+        .and_then(Value::as_object_mut)
+    {
+        cfg_obj.remove("directories");
+    }
     Ok(api_success(report, "System diagnostics report generated"))
+}
+
+// =============================================================================
+/// Validates `range`, `limit`, and `device` query parameters for `/system/diagnostics`.
+///
+/// # Errors
+/// Returns [`ApiError`] (`400 Bad Request`) if `range` or `limit` is malformed or out of bounds.
+fn parse_diagnostics_query(params: &HashMap<String, String>) -> ApiResult<DiagnosticsQuery> {
+    let range_raw = params.get("range").map_or(DEFAULT_RANGE, String::as_str);
+    let range_str = validate_diagnostics_range(Some(range_raw))?.to_owned();
+    let log_limit = match params.get("limit") {
+        None => DEFAULT_LOG_LIMIT,
+        Some(raw) => {
+            let n = raw.trim().parse::<usize>().map_err(|_| {
+                AppError::Validation("Parameter 'limit' must be an integer.".into())
+            })?;
+            if !(1..=MAX_LOG_LIMIT).contains(&n) {
+                let msg = format!("Parameter 'limit' must be between 1 and {MAX_LOG_LIMIT}.");
+                return Err(AppError::Validation(msg).into());
+            }
+            n
+        }
+    };
+    let device = params
+        .get("device")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    Ok(DiagnosticsQuery {
+        range: Some(range_str),
+        limit: Some(log_limit),
+        device,
+    })
 }
 
 // =============================================================================

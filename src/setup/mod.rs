@@ -7,6 +7,8 @@
 pub mod deps;
 pub mod installer;
 pub mod status;
+mod storage_io;
+pub mod storage_migration;
 pub mod systemd;
 pub mod users;
 

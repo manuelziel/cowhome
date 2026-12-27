@@ -47,7 +47,7 @@ pub fn build_full_health_checks(
     weather: Option<&WeatherService>,
     rate_limiter: Option<&RateLimiter>,
 ) -> Value {
-    let (db_chk, storage_chk) = collect_db_and_storage_checks(offline_db, db);
+    let (db_chk, storage_chk) = collect_db_and_storage_checks(config, offline_db, db);
     json!({
         "database": db_chk,
         "storage": storage_chk,
@@ -152,10 +152,12 @@ pub fn resolve_overall_health_status(health: &Value, alerts: &[Value]) -> &'stat
 // =============================================================================
 /// Collects `database` and `storage` health blocks with `resolve_storage_probe_dir` fallback.
 fn collect_db_and_storage_checks(
+    config: &AppConfig,
     (config_path, force_restricted, open_err): OfflineDbProbe<'_>,
     db: Option<&Database>,
 ) -> (Value, Value) {
-    let db_path = db.map_or_else(|| resolve_database_path(config_path), Database::db_path);
+    let resolved_db = resolve_database_path(config, config_path);
+    let db_path = db.map_or(resolved_db.as_path(), Database::db_path);
     let probe_dir = resolve_storage_probe_dir(db_path);
     let Some(database) = db else {
         let offline_chk = build_offline_db_check(db_path, force_restricted, open_err);

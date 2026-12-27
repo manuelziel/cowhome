@@ -106,6 +106,12 @@ impl ConsolePrinter {
         eprintln!("  {label_col:<STATUS_LABEL_WIDTH$} {colored}");
     }
 
+    /// Prints a 15-char aligned key-value metadata row (`  Label:          Value`).
+    pub fn print_kv_line(self, label: &str, value: &str) {
+        let label_col = format!("{label}:");
+        eprintln!("  {label_col:<STATUS_LABEL_WIDTH$} {value}");
+    }
+
     /// Prints a green `✓` success line on `stderr`.
     pub fn print_success(self, message: &str) {
         eprintln!(
@@ -377,7 +383,15 @@ fn scan_color_or_valued_flag(
     }
     if matches!(
         tok,
-        "--file" | "--output" | "--format" | "--limit" | "--range" | "--device"
+        "--file"
+            | "--output"
+            | "--format"
+            | "--limit"
+            | "--range"
+            | "--device"
+            | "--host"
+            | "--address"
+            | "--port"
     ) {
         return Some((None, 1));
     }
@@ -385,14 +399,14 @@ fn scan_color_or_valued_flag(
 }
 
 // =============================================================================
-/// Scans a POSIX short-flag cluster, stopping at value-taking flags (`-f` outside `setup`, `-o`).
+/// Scans a POSIX short-flag cluster, stopping at value-taking flags (`-f`, `-o`, `-a`, `-p`).
 fn scan_short_cluster(cluster: &str, in_setup: bool) -> (bool, bool) {
     let mut dbg = false;
     let mut chars = cluster.chars().peekable();
     while let Some(ch) = chars.next() {
         if matches!(ch, 'v' | 'd') {
             dbg = true;
-        } else if ch == 'o' || (ch == 'f' && !in_setup) {
+        } else if matches!(ch, 'o' | 'a' | 'p') || (ch == 'f' && !in_setup) {
             return (dbg, chars.peek().is_none());
         }
     }

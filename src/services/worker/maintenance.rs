@@ -14,7 +14,6 @@ use super::poller::{FritzPollingWorker, WorkerCycleState};
 use super::state_builder::TEMP_CHANGE_THRESHOLD;
 use crate::core::constants::service_defaults::RATE_LIMIT_CLEANUP_SECS;
 use crate::core::domain_constants::{
-    analytics::history_defaults::DEFAULT_RETENTION_DAYS,
     automation::automation_identifiers::{PRESENCE_PROFILING, SCOPE_GLOBAL},
     hardware::{
         device_types,
@@ -163,7 +162,7 @@ impl FritzPollingWorker {
     }
 
     /// Runs daily `00:00` local-time history pruning and passive `WAL` checkpointing.
-    pub(super) async fn prune_history_if_due(&self, now_ts: f64) {
+    pub(super) async fn prune_history_if_due(&self, now_ts: f64, retention_days: u32) {
         let tz_name = self
             .weather_service
             .as_ref()
@@ -171,10 +170,11 @@ impl FritzPollingWorker {
         let Some(today) = pending_prune_date(now_ts, &tz_name, &self.cycle_state) else {
             return;
         };
+        let keep_days = retention_days.max(1);
         let res = self
             .db
-            .run_blocking(|db| {
-                let removed = db.prune_history(DEFAULT_RETENTION_DAYS)?;
+            .run_blocking(move |db| {
+                let removed = db.prune_history(keep_days)?;
                 db.wal_checkpoint();
                 Ok(removed)
             })

@@ -31,6 +31,20 @@ use crate::core::process::{
 use crate::services::application::RuntimeStack;
 
 // =============================================================================
+/// Immutable CLI flag overrides preserved across live `SIGHUP` reloads (`Defaults < Config < ENV < CLI`).
+#[derive(Debug, Clone, Default)]
+pub struct DaemonCliOverrides {
+    /// Optional explicit `--file` configuration path.
+    pub explicit_cfg_path: Option<std::path::PathBuf>,
+    /// Optional `-a` / `--host` bind address override.
+    pub host_override: Option<String>,
+    /// Optional `-p` / `--port` listen port override.
+    pub port_override: Option<u16>,
+    /// Whether `-v` / `--verbose` / `-d` / `--debug` was passed on the command line.
+    pub debug_override: bool,
+}
+
+// =============================================================================
 /// Runs the full CowHome daemon in the foreground until `SIGINT` or `SIGTERM`.
 ///
 /// # Errors
@@ -38,8 +52,7 @@ use crate::services::application::RuntimeStack;
 /// `server.host:server.port` fails.
 pub fn run_daemon_supervisor(
     initial_config: AppConfig,
-    explicit_cfg_path: Option<&Path>,
-    debug_override: bool,
+    overrides: DaemonCliOverrides,
     logger: Logger,
 ) -> AppResult<i32> {
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -47,13 +60,7 @@ pub fn run_daemon_supervisor(
         .build()
         .map_err(|err| AppError::Service(format!("Failed initializing tokio runtime: {err}")))?;
 
-    let cfg_path_buf = explicit_cfg_path.map(Path::to_path_buf);
-    rt.block_on(run_async_daemon(
-        initial_config,
-        cfg_path_buf.as_deref(),
-        debug_override,
-        logger,
-    ))
+    rt.block_on(run_async_daemon(initial_config, &overrides, logger))
 }
 
 // =============================================================================
@@ -63,14 +70,13 @@ pub fn run_daemon_supervisor(
 /// Returns [`AppError`] if initializing [`RuntimeStack`], binding TCP, or registering signals fails.
 async fn run_async_daemon(
     initial_config: AppConfig,
-    explicit_cfg_path: Option<&Path>,
-    debug_override: bool,
+    overrides: &DaemonCliOverrides,
     logger: Logger,
 ) -> AppResult<i32> {
     logger.info(&format!(
         "{SOFTWARE_NAME} v{VERSION} daemon starting in foreground"
     ));
-    let cfg_path = resolve_config_path(explicit_cfg_path);
+    let cfg_path = resolve_config_path(overrides.explicit_cfg_path.as_deref());
     let stack = RuntimeStack::build(&initial_config, Some(&cfg_path), &logger)?;
     let web_state = build_web_state(&initial_config, &stack, &logger);
     let listener = bind_http_listener(&initial_config, &logger).await?;
@@ -83,14 +89,7 @@ async fn run_async_daemon(
     );
     let worker_hs = spawn_background_workers(&initial_config, &stack, &shutdown_rx, &logger);
 
-    let code = supervise_os_signals(
-        &stack,
-        &web_state,
-        explicit_cfg_path,
-        debug_override,
-        &logger,
-    )
-    .await?;
+    let code = supervise_os_signals(&stack, &web_state, overrides, &logger).await?;
     drain_daemon_tasks(shutdown_tx, http_h, worker_hs, &logger).await;
     stack.db.wal_checkpoint();
     stack.db.close();
@@ -247,8 +246,7 @@ fn register_daemon_signals() -> AppResult<(Signal, Signal, Signal)> {
 async fn supervise_os_signals(
     stack: &RuntimeStack,
     web_state: &AppState,
-    explicit_cfg_path: Option<&Path>,
-    debug_override: bool,
+    overrides: &DaemonCliOverrides,
     logger: &Logger,
 ) -> AppResult<i32> {
     let (mut sigint, mut sigterm, mut sighup) = register_daemon_signals()?;
@@ -260,7 +258,7 @@ async fn supervise_os_signals(
         });
     }
     if take_reload_requested() {
-        handle_sighup_reload(stack, web_state, explicit_cfg_path, debug_override, logger).await;
+        handle_sighup_reload(stack, web_state, overrides, logger).await;
     }
     loop {
         tokio::select! {
@@ -275,7 +273,7 @@ async fn supervise_os_signals(
                 return Ok(EXIT_SUCCESS);
             }
             _ = sighup.recv() => {
-                handle_sighup_reload(stack, web_state, explicit_cfg_path, debug_override, logger).await;
+                handle_sighup_reload(stack, web_state, overrides, logger).await;
             }
         }
     }
@@ -286,27 +284,29 @@ async fn supervise_os_signals(
 async fn handle_sighup_reload(
     stack: &RuntimeStack,
     web_state: &AppState,
-    explicit_cfg_path: Option<&Path>,
-    debug_override: bool,
+    overrides: &DaemonCliOverrides,
     logger: &Logger,
 ) {
     logger.info("Received SIGHUP; reloading runtime configuration...");
-    let (new_cfg, path) = match load_runtime_config(explicit_cfg_path) {
+    let (mut new_cfg, path) = match load_runtime_config(overrides.explicit_cfg_path.as_deref()) {
         Ok(pair) => pair,
         Err(err) => {
-            logger.error(&format!(
-                "SIGHUP reload failed (keeping previous config): {err}"
-            ));
+            logger.error(&format!("SIGHUP reload failed (keeping previous): {err}"));
             return;
         }
     };
+    if let Some(ref host) = overrides.host_override {
+        new_cfg.server.host.clone_from(host);
+    }
+    if let Some(port) = overrides.port_override {
+        new_cfg.server.port = port;
+    }
     if let Err(err) = new_cfg.validate() {
-        logger.error(&format!(
-            "SIGHUP reload rejected (keeping previous config): {err}"
-        ));
+        logger.error(&format!("SIGHUP reload rejected (keeping previous): {err}"));
         return;
     }
-    apply_validated_sighup_config(stack, web_state, new_cfg, &path, debug_override, logger).await;
+    let dbg = overrides.debug_override;
+    apply_validated_sighup_config(stack, web_state, new_cfg, &path, dbg, logger).await;
 }
 
 // =============================================================================
@@ -320,23 +320,24 @@ async fn apply_validated_sighup_config(
     logger: &Logger,
 ) {
     let prev = web_state.config_snapshot();
-    if prev.server != new_cfg.server || prev.daemon != new_cfg.daemon {
+    if prev.server != new_cfg.server
+        || prev.daemon != new_cfg.daemon
+        || prev.directories != new_cfg.directories
+    {
         logger.warning(
-            "SIGHUP reload: server/daemon changes require 'systemctl restart' to take effect.",
+            "SIGHUP reload: server/daemon/directories changes require 'systemctl restart'.",
         );
         new_cfg.server = prev.server;
         new_cfg.daemon = prev.daemon;
+        new_cfg.directories = prev.directories;
     }
     let lvl = if debug_override {
         LogLevel::Debug
     } else {
         new_cfg.debug.level
     };
-    logger.reconfigure(
-        lvl,
-        new_cfg.debug.console_colors,
-        &[new_cfg.api.api_key_str(), new_cfg.fritzbox.password_str()],
-    );
+    let secrets = [new_cfg.api.api_key_str(), new_cfg.fritzbox.password_str()];
+    logger.reconfigure(lvl, new_cfg.debug.console_colors, &secrets);
     stack.apply_reload(&new_cfg, logger).await;
     web_state.reconfigure(new_cfg);
     logger.info(&format!("Reloaded configuration from '{}'", path.display()));

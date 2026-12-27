@@ -13,7 +13,8 @@ use crate::cli::input::{prompt_select, wait_for_enter};
 use crate::cli::output::ConsolePrinter;
 use crate::cli::status_view::{show_runtime_header_status, show_runtime_status};
 use crate::core::config::{
-    AppConfig, load_config_for_editor, load_runtime_config_lenient, validate_config_file,
+    AppConfig, effective_explicit_config_path, is_system_etc_path, load_config_for_editor,
+    load_runtime_config_lenient, validate_config_file,
 };
 use crate::core::constants::{
     fhs_paths::SYSTEMD_UNIT_NAME,
@@ -22,6 +23,7 @@ use crate::core::constants::{
 use crate::core::error::{AppError, AppResult};
 use crate::core::logger::{ColorChoice, LogLevel, Logger};
 use crate::core::process::{is_shutdown_requested, run_command_inherited};
+use crate::core::security::is_root;
 use crate::core::validation::validate_cli_path;
 use crate::setup::systemd::control_service_unit;
 
@@ -221,10 +223,11 @@ fn dispatch_runtime_action(action: RuntimeMenuAction, ctx: &RuntimeActionCtx<'_>
 /// # Errors
 /// Returns [`AppError`] if loading configuration, interactive editing, or `sudo` elevation fails.
 fn launch_config_editor(ctx: &RuntimeActionCtx<'_>) -> AppResult<()> {
-    if ctx.cfg_locked {
+    let forwarded_cfg = effective_explicit_config_path(ctx.explicit_file);
+    if ctx.cfg_locked || (is_system_etc_path(ctx.config_path) && !is_root()) {
         return elevate_subcommand_via_sudo(
             "config",
-            ctx.explicit_file,
+            forwarded_cfg.as_deref(),
             ctx.debug_override,
             ctx.color_choice,
             ctx.printer,
@@ -240,7 +243,7 @@ fn launch_config_editor(ctx: &RuntimeActionCtx<'_>) -> AppResult<()> {
         ),
         Err(AppError::Auth(_)) => elevate_subcommand_via_sudo(
             "config",
-            ctx.explicit_file,
+            forwarded_cfg.as_deref(),
             ctx.debug_override,
             ctx.color_choice,
             ctx.printer,

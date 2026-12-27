@@ -7,7 +7,7 @@
 use std::path::Path;
 
 use crate::cli::emergency_disable::run_emergency_disable_automations;
-use crate::cli::input::{prompt_select, wait_for_enter};
+use crate::cli::input::wait_for_enter;
 use crate::cli::output::ConsolePrinter;
 use crate::core::config::AppConfig;
 use crate::core::constants::service_defaults::{
@@ -19,52 +19,11 @@ use crate::core::process::is_shutdown_requested;
 use crate::services::fritz::{FritzAhaClient, FritzTr064Client};
 
 // =============================================================================
-/// Typed actions inside the interactive `Configure -> Tools` sub-selector (`Back` / `Esc`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ToolsMenuAction {
-    /// Run live `TR-064` & `AHA` connection test with current working settings.
-    ConnectionTest,
-    /// Break-glass shutdown of all active automations across scopes.
-    Automations,
-}
-
-/// Ordered 1-word `(action, label)` slice for `Configure -> Tools`.
-const TOOLS_MENU_ITEMS: &[(ToolsMenuAction, &str)] = &[
-    (ToolsMenuAction::ConnectionTest, "Test"),
-    (ToolsMenuAction::Automations, "Automations"),
-];
-
-// =============================================================================
-/// Opens the 2-item `Tools` selector (`Test` / `Automations`; `Esc` returns immediately).
-///
-/// # Errors
-/// Returns [`AppError`] on `Ctrl+C` / `EOF` or terminal failure.
-pub fn run_tools_submenu(
-    saved: &AppConfig,
-    working: &AppConfig,
-    config_path: &Path,
-    color_choice: ColorChoice,
-    logger: &Logger,
-) -> AppResult<()> {
-    let colors = logger.colors_enabled();
-    ConsolePrinter::new(colors).print_subsection("Tools");
-    let Some(tool) = prompt_select("", TOOLS_MENU_ITEMS, "Back", colors)? else {
-        return Ok(());
-    };
-    match tool {
-        ToolsMenuAction::ConnectionTest => {
-            run_paused_fritz_test((saved, working), config_path, color_choice, logger)
-        }
-        ToolsMenuAction::Automations => run_paused_automations_tool(working, config_path, logger),
-    }
-}
-
-// =============================================================================
 /// Runs `cowhome test` with an isolated logger so unsaved drafts never mutate editor state.
 ///
 /// # Errors
 /// Returns [`AppError::Cancelled`] on `Ctrl+C`/`EOF` or terminal failure.
-fn run_paused_fritz_test(
+pub fn run_paused_fritz_test(
     (saved, working): (&AppConfig, &AppConfig),
     config_path: &Path,
     color_choice: ColorChoice,
@@ -105,7 +64,7 @@ fn run_paused_fritz_test(
 ///
 /// # Errors
 /// Returns [`AppError::Cancelled`] on `Ctrl+C`/`EOF` or terminal failure.
-fn run_paused_automations_tool(
+pub fn run_paused_automations_tool(
     working: &AppConfig,
     config_path: &Path,
     logger: &Logger,

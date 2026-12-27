@@ -60,8 +60,8 @@ pub fn build_db_backup_value(
     logger: &Logger,
 ) -> AppResult<Value> {
     let exported_at = Local::now().format("%Y-%m-%dT%H:%M:%S").to_string();
-    let db_path = resolve_database_path(config_path);
-    match probe_path_presence(db_path) {
+    let db_path = resolve_database_path(config, config_path);
+    match probe_path_presence(&db_path) {
         PathPresence::Missing => return Ok(empty_backup_document(&exported_at)),
         PathPresence::Restricted => {
             return Err(AppError::Auth(format!(
@@ -71,7 +71,7 @@ pub fn build_db_backup_value(
         }
         PathPresence::Present => {}
     }
-    let db = Database::open(db_path, &config.weather.timezone, logger.clone())?;
+    let db = Database::open(&db_path, &config.weather.timezone, logger.clone())?;
     let payload = collect_db_backup_sections(&db, &exported_at);
     db.close();
     payload
@@ -159,8 +159,8 @@ pub fn import_db_backup_value(
     let obj = data
         .as_object()
         .ok_or_else(|| AppError::Validation("Backup root must be a mapping/object".into()))?;
-    let db_path = resolve_database_path(config_path);
-    let db = Database::open(db_path, &config.weather.timezone, logger.clone())?;
+    let db_path = resolve_database_path(config, config_path);
+    let db = Database::open(&db_path, &config.weather.timezone, logger.clone())?;
 
     let result = (|| -> AppResult<()> {
         if let Some(groups) = obj.get("software_groups") {

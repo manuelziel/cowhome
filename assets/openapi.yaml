@@ -2,7 +2,7 @@ openapi: 3.0.3
 info:
   title: CowHome API
   description: REST API for the CowHome Smart Home Hub. Acts as a digital twin for FritzBox connected devices.
-  version: 0.0.4
+  version: 0.0.5
   contact:
     name: Manuel Ziel
     email: ManuelZiel@gmail.com
@@ -1087,7 +1087,7 @@ components:
               example: CowHome
             version:
               type: string
-              example: "0.0.4"
+              example: "0.0.5"
             syslog_identifier:
               type: string
               example: cowhome
@@ -1130,7 +1130,7 @@ components:
               example: null
         config_sanitized:
           type: object
-          description: "Block 2: Complete application configuration (TOML) with all secrets, passwords, API keys, and tokens recursively replaced by '**REDACTED**'."
+          description: "Block 2: Sanitized runtime configuration (TOML sections) with all secrets, passwords, API keys, and tokens recursively replaced by '**REDACTED**' (CLI-exclusive host storage paths under 'directories' are omitted on HTTP REST)."
         health_checks:
           type: object
           description: "Block 3: Subsystem health checks (SQLite database, host disk storage, systemd unit state, weather service, and 2-tier RateLimiter)."
@@ -2171,9 +2171,6 @@ paths:
                       database:
                         type: object
                         properties:
-                          path:
-                            type: string
-                            example: /var/lib/cowhome/cowhome.db
                           db_size_bytes:
                             type: integer
                             example: 14745600
@@ -2236,9 +2233,6 @@ paths:
                       disk:
                         type: object
                         properties:
-                          mount_point:
-                            type: string
-                            example: /var/lib/cowhome
                           free_bytes:
                             type: integer
                             example: 19756843008

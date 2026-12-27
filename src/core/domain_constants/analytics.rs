@@ -16,6 +16,8 @@ pub mod history_defaults {
     pub const MAX_LIMIT: usize = 100_000;
     /// Default retention period in days before daily `00:00` auto-pruning removes rows.
     pub const DEFAULT_RETENTION_DAYS: u32 = 365;
+    /// Maximum configurable retention period in days (`10` years).
+    pub const MAX_RETENTION_DAYS: u32 = 3_650;
     /// Supported `range` tokens on `GET /api/v1/history`.
     pub const SUPPORTED_RANGES: &[&str] = &["24h", "7d", "30d", "90d", "180d", "365d", "1y", "all"];
 

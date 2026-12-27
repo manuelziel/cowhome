@@ -3,13 +3,15 @@
 //! Separated from [`super::setup_menu`] so interactive menu rendering and privileged
 //! `sudo` handoff / `inquire` confirmation workflows stay focused.
 
+use std::path::Path;
 use std::time::Duration;
 
 use crate::cli::input::{prompt_confirm, stdin_is_interactive};
 use crate::cli::output::ConsolePrinter;
+use crate::core::config::{custom_external_data_dir, load_config_for_editor};
 use crate::core::constants::{
     app_meta::{NAME, SOFTWARE_NAME, SYSLOG_IDENTIFIER},
-    fhs_paths::{CONFIG_DIR, STATE_DIR, SYSTEMD_UNIT_NAME},
+    fhs_paths::{CONFIG_DIR, CONFIG_FILE, STATE_DIR, SYSTEMD_UNIT_NAME},
     service_defaults::{CREATE_SERVICE, ELEVATED_SETUP_TIMEOUT_SECS, SUDO_TIMEOUT_SECS},
 };
 use crate::core::error::{AppError, AppResult};
@@ -192,9 +194,10 @@ fn print_uninstall_preserved_note(quiet: bool, printer: ConsolePrinter) {
     if quiet {
         return;
     }
+    let data_desc = describe_installed_data_dirs();
     printer.print_success(&format!("{SOFTWARE_NAME} uninstalled completely!"));
     printer.print_info(&format!(
-        "Note: Config ({CONFIG_DIR}) and data ({STATE_DIR}) were preserved"
+        "Note: Config ({CONFIG_DIR}) and data ({data_desc}) were preserved"
     ));
     printer.print_info("Use 'purge' or 'uninstall --purge' to remove all configuration and data");
 }
@@ -246,10 +249,23 @@ pub fn run_purge(
 /// Prints the destructive purge header and data-directory warning unless `--quiet` is set.
 fn print_purge_banner(quiet: bool, printer: ConsolePrinter) {
     if !quiet {
+        let data_desc = describe_installed_data_dirs();
         printer.print_header(&format!("Purging {SOFTWARE_NAME}"));
         printer.print_warning("This will remove ALL configuration and data!");
-        printer.print_warning(&format!("Data directory: {STATE_DIR}"));
+        printer.print_warning(&format!("Data directory: {data_desc}"));
     }
+}
+
+// =============================================================================
+/// Formats `STATE_DIR` plus any configured external `directories.path_data` for setup notices.
+fn describe_installed_data_dirs() -> String {
+    let cfg_path = Path::new(CONFIG_FILE);
+    if let Ok((cfg, _)) = load_config_for_editor(Some(cfg_path))
+        && let Some(ext) = custom_external_data_dir(&cfg, Some(cfg_path))
+    {
+        return format!("{STATE_DIR} + {}", ext.display());
+    }
+    STATE_DIR.to_owned()
 }
 
 // =============================================================================

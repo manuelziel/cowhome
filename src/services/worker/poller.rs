@@ -21,6 +21,7 @@ use crate::core::constants::service_defaults::{
     WORKER_STARTUP_DELAY_SECS,
 };
 use crate::core::domain_constants::{
+    analytics::history_defaults::DEFAULT_RETENTION_DAYS,
     automation::sync_defaults::TARGET_HOLD_SECONDS,
     hardware::{device_types, fritz_bitmask, special_devices::ROUTER_AIN},
 };
@@ -56,6 +57,8 @@ pub struct PollingWorkerDeps {
     pub poll_interval_secs: u64,
     /// Initial rate-limiter window in seconds.
     pub rate_limit_window_secs: u64,
+    /// Initial time-series history retention period in days.
+    pub retention_days: u32,
     /// Shared Digital Twin registry.
     pub registry: Arc<StateRegistry>,
     /// Pooled SQLite `WAL` database.
@@ -76,8 +79,8 @@ pub struct PollingWorkerDeps {
 /// Async background FritzBox polling worker shared via `Arc<FritzPollingWorker>`.
 #[derive(Debug)]
 pub struct FritzPollingWorker {
-    /// Hot-reloadable `(poll_interval_secs, rate_limit_window_secs)`.
-    timing: RwLock<(u64, u64)>,
+    /// Hot-reloadable `(poll_interval_secs, rate_limit_window_secs, retention_days)`.
+    timing: RwLock<(u64, u64, u32)>,
     /// Digital Twin state registry.
     pub(super) registry: Arc<StateRegistry>,
     /// SQLite database.
@@ -106,7 +109,11 @@ impl FritzPollingWorker {
             .map_or_else(|| deps.db.default_timezone(), |ws| ws.get_timezone_name());
         let init_prune = init_prune_date_guard(now_epoch_f64(), &tz_name);
         Self {
-            timing: RwLock::new((deps.poll_interval_secs.max(5), deps.rate_limit_window_secs)),
+            timing: RwLock::new((
+                deps.poll_interval_secs.max(5),
+                deps.rate_limit_window_secs,
+                deps.retention_days.max(1),
+            )),
             registry: deps.registry,
             db: deps.db,
             aha: deps.aha,
@@ -121,10 +128,19 @@ impl FritzPollingWorker {
         }
     }
 
-    /// Updates `poll_interval_secs` and `rate_limit_window_secs` on `SIGHUP` reload.
-    pub fn reconfigure(&self, poll_interval_secs: u64, rate_limit_window_secs: u64) {
+    /// Updates `poll_interval_secs`, `rate_limit_window_secs`, and `retention_days` on `SIGHUP`.
+    pub fn reconfigure(
+        &self,
+        poll_interval_secs: u64,
+        rate_limit_window_secs: u64,
+        retention_days: u32,
+    ) {
         if let Ok(mut guard) = self.timing.write() {
-            *guard = (poll_interval_secs.max(5), rate_limit_window_secs);
+            *guard = (
+                poll_interval_secs.max(5),
+                rate_limit_window_secs,
+                retention_days.max(1),
+            );
         }
     }
 
@@ -156,12 +172,17 @@ impl FritzPollingWorker {
             if is_stop_signaled(Some(shutdown_rx)) {
                 break;
             }
-            let (poll_secs, rl_win) = self.timing.read().map_or(
-                (DEFAULT_FRITZBOX_POLL_SECS, DEFAULT_RATE_LIMIT_WINDOW_SECS),
+            let (poll_secs, rl_win, retention_days) = self.timing.read().map_or(
+                (
+                    DEFAULT_FRITZBOX_POLL_SECS,
+                    DEFAULT_RATE_LIMIT_WINDOW_SECS,
+                    DEFAULT_RETENTION_DAYS,
+                ),
                 |g| *g,
             );
             self.cleanup_rate_limiter_if_due(started, rl_win);
-            self.prune_history_if_due(now_epoch_f64()).await;
+            self.prune_history_if_due(now_epoch_f64(), retention_days)
+                .await;
             let sleep_secs = poll_secs
                 .saturating_sub(started.elapsed().as_secs())
                 .max(WORKER_MIN_SLEEP_SECS);

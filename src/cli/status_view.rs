@@ -7,12 +7,14 @@ use std::path::Path;
 
 use crate::cli::output::{ConsolePrinter, write_stdout_line};
 use crate::cli::status_live::render_live_cowhome_telemetry;
-use crate::core::config::{AppConfig, resolve_database_path};
+use crate::core::config::{
+    AppConfig, custom_external_data_dir, load_config_for_editor, resolve_database_path,
+};
 use crate::core::constants::app_meta::{
     AUTHORS, LAST_MODIFIED, LICENSE, NAME, SOFTWARE_NAME, VERSION,
 };
 use crate::core::constants::cli_style::{
-    ANSI_BLUE, ANSI_GREEN, ANSI_RED, ANSI_YELLOW, STATUS_LABEL_WIDTH, SYM_ERR, SYM_INFO, SYM_OK,
+    ANSI_BLUE, ANSI_GREEN, ANSI_RED, ANSI_YELLOW, SYM_ERR, SYM_INFO, SYM_OK,
 };
 use crate::core::constants::diagnostics_defaults::{
     BYTES_PER_GIB, DISK_FAIL_PERCENT, DISK_WARN_PERCENT,
@@ -42,7 +44,7 @@ pub fn show_runtime_status(
         logger.min_level()
     ));
     render_active_config_section(config, config_path, config_locked, printer);
-    render_service_and_storage_section(config_path, printer);
+    render_service_and_storage_section(config, config_path, printer);
     if !config_locked {
         render_live_cowhome_telemetry(config, config_path, logger, printer);
     }
@@ -57,19 +59,19 @@ fn render_active_config_section(
     printer: ConsolePrinter,
 ) {
     printer.print_header("Active Configuration");
-    print_kv("Config File:", &config_path.display().to_string());
+    printer.print_kv_line("Config File", &config_path.display().to_string());
     if config_locked {
         printer.print_info(&format!(
             "Protected (0750/0640) — run 'sudo {NAME} status' for full config & live devices"
         ));
         return;
     }
-    render_unlocked_config_rows(config, printer);
+    render_unlocked_config_rows(config, config_path, printer);
 }
 
 // =============================================================================
 /// Prints non-secret and masked credential key-value rows when `config.toml` is readable.
-fn render_unlocked_config_rows(config: &AppConfig, printer: ConsolePrinter) {
+fn render_unlocked_config_rows(config: &AppConfig, config_path: &Path, printer: ConsolePrinter) {
     let fb_user = Some(config.fritzbox.username.as_str())
         .filter(|s| !s.trim().is_empty())
         .unwrap_or("default");
@@ -77,26 +79,34 @@ fn render_unlocked_config_rows(config: &AppConfig, printer: ConsolePrinter) {
     let dmn = printer.enabled_badge(config.daemon.enabled, "enabled", "disabled");
     let listen = format_host_port(&config.server.host, config.server.port);
     let fb_pass = mask_secret(config.fritzbox.password_str());
+    let fb = &config.fritzbox;
     let fb_line = format!(
         "{} · User: {fb_user} · Pass: {fb_pass} · Poll: {}s",
-        config.fritzbox.host, config.fritzbox.poll_interval
+        fb.host, fb.poll_interval
     );
     let w = &config.weather;
     let w_line = format!("{:.4}, {:.4} · {}", w.latitude, w.longitude, w.timezone);
-    let srv_line = format!("{listen} · {}", config.server.base_url);
+    let db_path = resolve_database_path(config, Some(config_path));
+    let st_line = format!(
+        "{} · Retention: {}d",
+        db_path.display(),
+        config.storage.retention_days
+    );
     let auto_line = format!(
         "{}s cycle · Vacation: {vac} · Workers: {dmn}",
         config.automation.interval
     );
-    print_kv("Log Level:", config.debug.level.as_str());
-    print_kv("HTTP Server:", &srv_line);
-    print_kv(
-        "API Key:",
-        &format_api_key_badge(config.api.api_key_str(), printer),
+    let key_badge = format_api_key_badge(config.api.api_key_str(), printer);
+    printer.print_kv_line("Log Level", config.debug.level.as_str());
+    printer.print_kv_line(
+        "HTTP Server",
+        &format!("{listen} · {}", config.server.base_url),
     );
-    print_kv("FritzBox:", &fb_line);
-    print_kv("Weather:", &w_line);
-    print_kv("Automation:", &auto_line);
+    printer.print_kv_line("API Key", &key_badge);
+    printer.print_kv_line("FritzBox", &fb_line);
+    printer.print_kv_line("Weather", &w_line);
+    printer.print_kv_line("Storage", &st_line);
+    printer.print_kv_line("Automation", &auto_line);
 }
 
 // =============================================================================
@@ -113,14 +123,12 @@ pub fn format_api_key_badge(api_key: &str, printer: ConsolePrinter) -> String {
 }
 
 // =============================================================================
-/// Prints a 2-space indented key-value row aligned to `STATUS_LABEL_WIDTH`.
-fn print_kv(label: &str, value: &str) {
-    eprintln!("  {label:<STATUS_LABEL_WIDTH$} {value}");
-}
-
-// =============================================================================
 /// Prints live `systemd` unit state, database path, and `statvfs` disk space telemetry.
-fn render_service_and_storage_section(config_path: &Path, printer: ConsolePrinter) {
+fn render_service_and_storage_section(
+    config: &AppConfig,
+    config_path: &Path,
+    printer: ConsolePrinter,
+) {
     let section_title = if CREATE_SERVICE {
         "Service & Storage Health"
     } else {
@@ -131,8 +139,8 @@ fn render_service_and_storage_section(config_path: &Path, printer: ConsolePrinte
     render_software_status_lines(&report, printer);
     render_service_status_line(&report, printer);
 
-    let db_path = resolve_database_path(Some(config_path));
-    let (db_color, db_sym, db_state) = match probe_path_presence(db_path) {
+    let db_path = resolve_database_path(config, Some(config_path));
+    let (db_color, db_sym, db_state) = match probe_path_presence(&db_path) {
         PathPresence::Present => (ANSI_GREEN, SYM_OK, "present"),
         PathPresence::Restricted => (ANSI_BLUE, SYM_INFO, "restricted — re-run with sudo"),
         PathPresence::Missing => (ANSI_BLUE, SYM_INFO, "not initialized"),
@@ -143,7 +151,7 @@ fn render_service_and_storage_section(config_path: &Path, printer: ConsolePrinte
         db_sym,
         &format!("{} ({db_state})", db_path.display()),
     );
-    render_disk_space_line(resolve_storage_probe_dir(db_path), printer);
+    render_disk_space_line(resolve_storage_probe_dir(&db_path), printer);
 }
 
 // =============================================================================
@@ -293,6 +301,11 @@ pub fn show_detailed_setup_status(skip_deps: bool, printer: ConsolePrinter) {
     eprintln!("  • Binary:          {BINARY_PATH}");
     eprintln!("  • Config file:     {}", report.config_path.display());
     eprintln!("  • State directory: {STATE_DIR}");
+    if let Ok((cfg, _)) = load_config_for_editor(Some(&report.config_path))
+        && let Some(ext_dir) = custom_external_data_dir(&cfg, Some(&report.config_path))
+    {
+        eprintln!("  • Data directory:  {}", ext_dir.display());
+    }
     eprintln!("  • Runtime path:    {RUN_DIR}");
     if ENABLE_DESKTOP_ENTRY {
         eprintln!("  • Desktop entry:   {DESKTOP_ENTRY_PATH}");

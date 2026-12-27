@@ -46,11 +46,11 @@ pub fn run_emergency_disable_automations(
     printer: ConsolePrinter,
 ) -> AppResult<()> {
     printer.print_subsection("Emergency: Disable All Automations");
-    let db_path = resolve_database_path(Some(config_path));
-    if !check_break_glass_db_ready(db_path, printer)? {
+    let db_path = resolve_database_path(config, Some(config_path));
+    if !check_break_glass_db_ready(&db_path, printer)? {
         return Ok(());
     }
-    let db = Database::open(db_path, &config.weather.timezone, logger.clone())?;
+    let db = Database::open(&db_path, &config.weather.timezone, logger.clone())?;
     let active_scopes = collect_active_scopes(&db)?;
     if active_scopes.is_empty() {
         db.close();

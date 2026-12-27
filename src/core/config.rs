@@ -14,18 +14,22 @@ pub use crate::core::config_io::{
     load_runtime_config, load_runtime_config_lenient, save_config, save_config_checked,
 };
 pub use crate::core::config_schema::{
-    parse_strict_config_toml, parse_strict_json_value, validate_config_file,
+    parse_strict_config_toml, parse_strict_import_json, parse_strict_import_toml,
+    parse_strict_json_value, validate_config_file,
 };
-use crate::core::constants::fhs_paths::{
-    BINARY_PATH, CONFIG_DIR, CONFIG_FILE, DB_FILE, LOCAL_CONFIG_FILE, LOCAL_DB_FILE, STATE_DIR,
+pub use crate::core::config_storage::{
+    DirectoriesConfig, StorageConfig, custom_external_data_dir, effective_explicit_config_path,
+    is_system_data_context, resolve_data_directory, resolve_database_path,
+    validate_data_directory_path, validate_storage_and_directories,
 };
+use crate::core::constants::fhs_paths::{BINARY_PATH, CONFIG_DIR, CONFIG_FILE, LOCAL_CONFIG_FILE};
 use crate::core::constants::service_defaults::{
     DEFAULT_CONSOLE_COLORS, DEFAULT_DAEMON_ENABLED, DEFAULT_FRITZBOX_HOST,
     DEFAULT_FRITZBOX_POLL_SECS, DEFAULT_LOG_LEVEL, DEFAULT_MAX_LOGIN_ATTEMPTS,
     DEFAULT_MAX_REQUESTS_PER_MIN, DEFAULT_PLACEHOLDER_API_KEY, DEFAULT_RATE_LIMIT_ENABLED,
     DEFAULT_RATE_LIMIT_WINDOW_SECS, DEFAULT_SERVER_BASE_URL, DEFAULT_SERVER_HOST,
     DEFAULT_SERVER_PORT, DEFAULT_TRUSTED_PROXIES, GROUP_CONFIG_MODE, MIN_API_KEY_LEN,
-    PRIVATE_FILE_MODE, SERVICE_USER,
+    PRIVATE_FILE_MODE, REDACTED_VALUE, SERVICE_USER,
 };
 use crate::core::domain_constants::automation::{
     automation_defaults::{ENGINE_INTERVAL_SECS, VACATION_MODE_DEFAULT},
@@ -52,6 +56,10 @@ pub struct AppConfig {
     pub server: ServerConfig,
     /// Inbound REST API authentication key and reverse-proxy trust (`[api]`).
     pub api: ApiConfig,
+    /// Persistent SQLite storage directory (`[directories]`).
+    pub directories: DirectoriesConfig,
+    /// Automated time-series & presence retention (`[storage]`).
+    pub storage: StorageConfig,
     /// Two-tier sliding-window DoS & auth lockout settings (`[rate_limit]`).
     pub rate_limit: RateLimitConfig,
     /// FritzBox AHA & TR-064 gateway credentials and poll interval (`[fritzbox]`).
@@ -100,6 +108,7 @@ impl AppConfig {
                 "rate_limit window and attempt thresholds must be >= 1".into(),
             ));
         }
+        validate_storage_and_directories(&self.directories, &self.storage)?;
         self.validate_hardware_and_weather()
     }
 
@@ -142,6 +151,19 @@ impl AppConfig {
         } else {
             PRIVATE_FILE_MODE
         }
+    }
+
+    /// Returns a cloned [`AppConfig`] with non-empty secrets replaced by `**REDACTED**` for export.
+    #[must_use]
+    pub fn redacted_for_export(&self) -> Self {
+        let mut out = self.clone();
+        if !out.api.api_key_str().trim().is_empty() {
+            out.api.api_key = SecretString::from(REDACTED_VALUE.to_owned());
+        }
+        if !out.fritzbox.password_str().trim().is_empty() {
+            out.fritzbox.password = SecretString::from(REDACTED_VALUE.to_owned());
+        }
+        out
     }
 }
 
@@ -432,31 +454,9 @@ fn expand_if_tilde(path: &Path) -> PathBuf {
 }
 
 // =============================================================================
-/// Resolves the fixed FHS 3.0 SQLite path (`/var/lib/cowhome/cowhome.db`, or `cowhome.db` locally).
-#[must_use]
-pub fn resolve_database_path(active_config_path: Option<&Path>) -> &'static Path {
-    if let Some(cfg_path) = active_config_path {
-        if is_system_etc_path(cfg_path) {
-            return Path::new(DB_FILE);
-        }
-        if !is_installed_context() {
-            return Path::new(LOCAL_DB_FILE);
-        }
-    }
-    if is_installed_context()
-        || (probe_path_presence(Path::new(CONFIG_FILE)) != PathPresence::Missing
-            && probe_path_presence(Path::new(STATE_DIR)) != PathPresence::Missing)
-    {
-        Path::new(DB_FILE)
-    } else {
-        Path::new(LOCAL_DB_FILE)
-    }
-}
-
-// =============================================================================
 /// Returns `true` when `path` targets `/etc/` (including relative paths resolved via `cwd`).
 #[must_use]
-pub(crate) fn is_system_etc_path(path: &Path) -> bool {
+pub fn is_system_etc_path(path: &Path) -> bool {
     if path == Path::new("/etc") || path.starts_with("/etc/") || path.starts_with(CONFIG_DIR) {
         return true;
     }
@@ -475,7 +475,8 @@ pub(crate) fn is_system_etc_path(path: &Path) -> bool {
 
 // =============================================================================
 /// Returns `true` when running from `/usr/local/bin/cowhome`.
-fn is_installed_context() -> bool {
+#[must_use]
+pub(crate) fn is_installed_context() -> bool {
     std::env::current_exe()
         .map(|exe| exe == Path::new(BINARY_PATH))
         .unwrap_or(false)

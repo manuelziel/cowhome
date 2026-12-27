@@ -18,7 +18,10 @@ use crate::core::constants::{
 };
 use crate::core::error::{AppError, AppResult};
 use crate::core::logger::Logger;
-use crate::core::security::{apply_ownership_if_root, ensure_not_symlink, is_root};
+use crate::core::security::{
+    apply_caller_ownership_if_sudo, apply_ownership_if_root, ensure_not_symlink, is_root,
+    lookup_passwd_by_name,
+};
 use crate::core::time_util::{
     build_automation_lww_key, build_group_lww_key, build_name_lww_key, build_setting_lww_key,
 };
@@ -124,12 +127,20 @@ pub(super) fn initialize_and_verify_schema(conn: &Connection, logger: &Logger) -
 }
 
 // =============================================================================
-/// Hands off `0750` `STATE_DIR` and `.db` / `-wal` / `-shm` ownership to `cowhome:cowhome` when root.
+/// Hands off `0750` DB directory and `.db` / `-wal` / `-shm` ownership when running as `root`.
 pub(super) fn ensure_database_ownership(db_path: &Path, logger: &Logger) {
     if db_path.as_os_str() == ":memory:" || !is_root() {
         return;
     }
-    if let Some(parent) = db_path.parent().filter(|p| p.starts_with(STATE_DIR))
+    let service_ctx = db_path.starts_with(STATE_DIR)
+        || (db_path.is_absolute() && lookup_passwd_by_name(SERVICE_USER).is_ok());
+    if !service_ctx {
+        handoff_local_db_to_caller(db_path, logger);
+        return;
+    }
+    if let Some(parent) = db_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty() && *p != Path::new("/"))
         && parent.exists()
         && ensure_not_symlink(parent).is_ok()
     {
@@ -144,6 +155,25 @@ pub(super) fn ensure_database_ownership(db_path: &Path, logger: &Logger) {
         }
     }
     chown_db_files(db_path, logger);
+}
+
+// =============================================================================
+/// Hands off local relative `.db`, `-wal`, and `-shm` files back to `SUDO_USER` in dev mode.
+fn handoff_local_db_to_caller(db_path: &Path, logger: &Logger) {
+    for candidate in [
+        db_path.to_path_buf(),
+        sidecar_path(db_path, "-wal"),
+        sidecar_path(db_path, "-shm"),
+    ] {
+        if candidate.exists()
+            && let Err(err) = apply_caller_ownership_if_sudo(&candidate)
+        {
+            logger.debug(&format!(
+                "Skipped local SUDO_USER DB handoff on '{}': {err}",
+                candidate.display()
+            ));
+        }
+    }
 }
 
 // =============================================================================
