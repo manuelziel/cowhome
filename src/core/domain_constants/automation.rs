@@ -279,6 +279,8 @@ pub mod automation_defaults {
     pub const ENERGY_GUARD_MIN_MAX_DAILY_KWH: f64 = 0.0;
     /// Maximum daily energy limit (`10_000.0 kWh/day`) for `EnergyGuard`.
     pub const ENERGY_GUARD_MAX_DAILY_KWH: f64 = 10_000.0;
+    /// Pre-warning ratio (`0.90` = `90 %` of `max_daily_kwh`) for `EnergyGuard` `"warning"` status.
+    pub const ENERGY_GUARD_PREWARN_RATIO: f64 = 0.90;
     /// Default warning/trend tolerance percentage (`20.0 %`) for `EnergyGuard`.
     pub const ENERGY_GUARD_DEFAULT_TOLERANCE_PCT: f64 = 20.0;
     /// Minimum warning/trend tolerance percentage (`1.0 %`) for `EnergyGuard`.

@@ -738,7 +738,7 @@ components:
 
     EnergyGuardConfig:
       type: object
-      description: Configuration for EnergyGuard (per-switch or switch-group daily kWh cap, 7-day trend alert, and optional edge-triggered auto-cutoff with same-day manual bypass; supported strictly on 'device' [smart switch / power meter] and 'group' scopes — HTTP 400 on 'global' or non-switch devices).
+      description: Configuration for EnergyGuard (per-switch or summed switch-group daily kWh cap, 90% pre-warning when max_daily_kwh > 0, trend-only 7d-vs-30d monitoring when max_daily_kwh = 0, and optional edge-triggered auto-cutoff with same-day manual bypass; supported strictly on 'device' [smart switch / power meter] and 'group' scopes — HTTP 400 on 'global' or non-switch devices).
       properties:
         affected_devices:
           type: array
@@ -752,20 +752,20 @@ components:
           maximum: 10000.0
           default: 2.0
           example: 2.5
-          description: Maximum daily energy consumption since 00:00 local home time in kWh (0.0 = trend-only monitoring; > 0.0 required when action_on_limit='turn_off'; alias 'daily_limit_kwh')
+          description: Maximum daily energy consumption since 00:00 local home time in kWh (evaluated against the summed group total on 'group' scopes; emits 'warning' at >= 90%; 0.0 = trend-only monitoring; > 0.0 required when action_on_limit='turn_off'; alias 'daily_limit_kwh')
         tolerance_percent:
           type: number
           minimum: 1.0
           maximum: 200.0
           default: 20.0
           example: 20.0
-          description: Pre-warning margin and 7-day rising trend threshold in percent (1.0 to 200.0)
+          description: 7-day rising trend threshold in percent for trend-only mode when max_daily_kwh = 0.0 (1.0 to 200.0)
         action_on_limit:
           type: string
           enum: [notify_only, turn_off]
           default: notify_only
           example: notify_only
-          description: Action when today_kwh >= max_daily_kwh ('notify_only' default; 'turn_off' rejected with HTTP 400 on read-only power meters without 'switch' capability; alias 'action')
+          description: Action when scope today_kwh >= max_daily_kwh ('notify_only' default; 'turn_off' rejected with HTTP 400 on read-only power meters without 'switch' capability; alias 'action')
 
     AutomationFeatureConfig:
       type: object
@@ -1026,7 +1026,7 @@ components:
         dynamic_daily_allowance_kwh:
           type: number
           example: 9.684
-          description: Dynamically rebalanced daily allowance (remaining_budget_kwh / remaining_period_days)
+          description: Dynamically rebalanced daily allowance (nominal_daily_budget_kwh + budget_balance_kwh / max(remaining_period_days, 30.0), smoothed across a minimum 30-day rolling horizon near year-end)
         dynamic_monthly_allowance_kwh:
           type: number
           example: 290.51
@@ -1193,7 +1193,7 @@ components:
         energy_guard_status:
           type: string
           nullable: true
-          enum: [cutoff_active, exceeded, manual_bypass, trend_warning]
+          enum: [cutoff_active, exceeded, manual_bypass]
           example: cutoff_active
           description: Active EnergyGuard status on the switch (present for device_energy_cutoff and device_daily_kwh_exceeded alerts)
         humidity:

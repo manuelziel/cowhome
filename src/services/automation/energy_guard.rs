@@ -13,9 +13,9 @@ use chrono_tz::Tz;
 use serde_json::Value;
 
 use super::energy_guard_helpers::{
-    build_energy_guard_trace_json, classify_sub_limit_status, clear_switch_guard_twin,
-    collect_target_switches, fetch_latest_switch_snapshot, fetch_switch_energy_summary,
-    send_switch_cutoff_command, update_switch_guard_twin,
+    SwitchEvalCtx, build_energy_guard_trace_json, classify_sub_limit_status,
+    clear_switch_guard_twin, collect_target_switches, fetch_latest_switch_snapshot,
+    fetch_scope_switch_summaries, send_switch_cutoff_command, update_switch_guard_twin,
 };
 use crate::core::domain_constants::{
     automation::{
@@ -27,14 +27,13 @@ use crate::core::domain_constants::{
     },
     hardware::device_capabilities,
 };
-use crate::core::energy_analytics::EnergySummary;
 use crate::core::logger::Logger;
 use crate::core::process::is_shutdown_requested;
 use crate::core::time_util::{normalize_ain, now_epoch_f64, resolve_local_midnight_ts};
 use crate::db::Database;
 use crate::models::automation::EnergyGuardConfig;
 use crate::models::device::DeviceState;
-use crate::models::registry::{LiveSwitchTelemetry, StateRegistry};
+use crate::models::registry::StateRegistry;
 use crate::services::fritz::FritzAhaClient;
 
 // =============================================================================
@@ -151,35 +150,55 @@ impl EnergyGuardRule {
         now_dt: DateTime<Tz>,
     ) -> (HashSet<String>, Vec<String>) {
         let local_day = now_dt.format("%Y-%m-%d").to_string();
-        let released = self.evict_stale_day_entries(&local_day);
+        let mut released = self.evict_stale_day_entries(&local_day);
         let switch_devs = collect_target_switches(targets, registry);
         if switch_devs.is_empty() {
             return (HashSet::new(), released);
         }
         if !is_active {
-            let cleared = self.clear_inactive_switches(&switch_devs, registry);
-            let mut all_rel = released;
-            all_rel.extend(cleared);
-            return (HashSet::new(), all_rel);
+            released.extend(self.clear_inactive_switches(&switch_devs, registry));
+            return (HashSet::new(), released);
         }
-        let tz_name = now_dt.timezone().name().to_owned();
-        let live_sw = registry.get_live_switch_states();
-        let mut scope_blocked = HashSet::new();
-        for dev in &switch_devs {
+        let tz = now_dt.timezone().name();
+        let blocked = self
+            .evaluate_active_switches(&switch_devs, config, &local_day, tz, registry, db, aha)
+            .await;
+        (blocked, released)
+    }
+
+    /// Fetches scope switch summaries and evaluates each switch against summed `scope_today_kwh`.
+    #[allow(clippy::too_many_arguments)]
+    async fn evaluate_active_switches(
+        &mut self,
+        switches: &[DeviceState],
+        cfg: &EnergyGuardConfig,
+        local_day: &str,
+        tz_name: &str,
+        registry: &StateRegistry,
+        db: &Database,
+        aha: &FritzAhaClient,
+    ) -> HashSet<String> {
+        for dev in switches {
             self.cycle_active_ains.insert(normalize_ain(&dev.ain));
+        }
+        let live = registry.get_live_switch_states();
+        let (items, sum_kwh) =
+            fetch_scope_switch_summaries(switches, tz_name, &live, db, &self.logger).await;
+        let mut blocked = HashSet::new();
+        for (dev, summary) in &items {
             if is_shutdown_requested() {
                 break;
             }
-            if let Some(norm) = self
-                .evaluate_single_switch(
-                    dev, config, &local_day, &tz_name, &live_sw, registry, db, aha,
-                )
+            let norm = normalize_ain(&dev.ain);
+            let ctx = SwitchEvalCtx::new(dev, &norm, cfg, summary, sum_kwh, local_day);
+            if let Some(a) = self
+                .evaluate_single_switch(&ctx, tz_name, registry, db, aha)
                 .await
             {
-                scope_blocked.insert(norm);
+                blocked.insert(a);
             }
         }
-        (scope_blocked, released)
+        blocked
     }
 
     /// Builds the per-scope `EnergyGuard` diagnostic decision trace JSON object.
@@ -282,40 +301,31 @@ impl EnergyGuardRule {
         }
     }
 
-    /// Evaluates one switch against daily kWh & trend rules, returning its normalized AIN if locked.
-    #[allow(clippy::too_many_arguments)]
+    /// Evaluates one switch against summed scope daily kWh & trend rules, returning its normalized AIN if locked.
     async fn evaluate_single_switch(
         &mut self,
-        dev: &DeviceState,
-        cfg: &EnergyGuardConfig,
-        local_day: &str,
+        ctx: &SwitchEvalCtx<'_>,
         tz_name: &str,
-        live_sw: &HashMap<String, LiveSwitchTelemetry>,
         registry: &StateRegistry,
         db: &Database,
         aha: &FritzAhaClient,
     ) -> Option<String> {
-        let norm = normalize_ain(&dev.ain);
-        self.hydrate_switch_if_needed(dev, &norm, local_day, tz_name, db)
+        self.hydrate_switch_if_needed(ctx.dev, ctx.norm, ctx.local_day, tz_name, db)
             .await;
-        let summary =
-            fetch_switch_energy_summary(db, &dev.ain, tz_name, live_sw, &self.logger).await?;
-        if cfg.max_daily_kwh > 0.0 && summary.today_kwh >= cfg.max_daily_kwh {
-            return self
-                .handle_limit_exceeded(dev, &norm, cfg, &summary, local_day, registry, aha)
-                .await;
+        if ctx.cfg.max_daily_kwh > 0.0 && ctx.scope_today_kwh >= ctx.cfg.max_daily_kwh {
+            return self.handle_limit_exceeded(ctx, registry, aha).await;
         }
-        self.tripped_day_by_ain.remove(&norm);
-        self.manual_bypass_day_by_ain.remove(&norm);
-        self.blocked_schedule_ains.remove(&norm);
-        self.cutoff_hold_until.remove(&norm);
-        self.cutoff_off_confirmed.remove(&norm);
-        let status = classify_sub_limit_status(&summary, cfg);
-        let cap_opt = (cfg.max_daily_kwh > 0.0).then_some(cfg.max_daily_kwh);
+        self.tripped_day_by_ain.remove(ctx.norm);
+        self.manual_bypass_day_by_ain.remove(ctx.norm);
+        self.blocked_schedule_ains.remove(ctx.norm);
+        self.cutoff_hold_until.remove(ctx.norm);
+        self.cutoff_off_confirmed.remove(ctx.norm);
+        let status = classify_sub_limit_status(ctx.scope_today_kwh, ctx.summary, ctx.cfg);
+        let cap_opt = (ctx.cfg.max_daily_kwh > 0.0).then_some(ctx.cfg.max_daily_kwh);
         update_switch_guard_twin(
             registry,
-            &dev.ain,
-            summary.today_kwh,
+            &ctx.dev.ain,
+            ctx.summary.today_kwh,
             cap_opt,
             status,
             false,
@@ -325,166 +335,133 @@ impl EnergyGuardRule {
     }
 
     /// Handles daily kWh limit exceedance with edge-triggered cutoff and same-day manual bypass.
-    #[allow(clippy::too_many_arguments)]
     async fn handle_limit_exceeded(
         &mut self,
-        dev: &DeviceState,
-        norm: &str,
-        cfg: &EnergyGuardConfig,
-        summary: &EnergySummary,
-        local_day: &str,
+        ctx: &SwitchEvalCtx<'_>,
         registry: &StateRegistry,
         aha: &FritzAhaClient,
     ) -> Option<String> {
-        let can_switch = dev.capabilities.is_empty()
-            || dev
+        let can_switch = ctx.dev.capabilities.is_empty()
+            || ctx
+                .dev
                 .capabilities
                 .iter()
                 .any(|c| c == device_capabilities::SWITCH);
-        if cfg.action_on_limit != ENERGY_ACTION_TURN_OFF || !can_switch {
-            self.blocked_schedule_ains.remove(norm);
+        if ctx.cfg.action_on_limit != ENERGY_ACTION_TURN_OFF || !can_switch {
+            self.blocked_schedule_ains.remove(ctx.norm);
             update_switch_guard_twin(
                 registry,
-                &dev.ain,
-                summary.today_kwh,
-                Some(cfg.max_daily_kwh),
+                &ctx.dev.ain,
+                ctx.summary.today_kwh,
+                Some(ctx.cfg.max_daily_kwh),
                 ENERGY_GUARD_STATUS_EXCEEDED,
                 false,
                 None,
             );
             return None;
         }
-        if self.tripped_day_by_ain.get(norm).map(String::as_str) != Some(local_day) {
-            return self
-                .dispatch_initial_cutoff(dev, norm, cfg, summary, local_day, registry, aha)
-                .await;
+        if self.tripped_day_by_ain.get(ctx.norm).map(String::as_str) != Some(ctx.local_day) {
+            return self.dispatch_initial_cutoff(ctx, registry, aha).await;
         }
-        self.handle_already_tripped_switch(dev, norm, cfg, summary, local_day, registry, aha)
-            .await
+        self.handle_already_tripped_switch(ctx, registry, aha).await
     }
 
     /// Performs the one-shot daily cutoff (`set_switch(false)`) with monotonic DECT-ULE hold.
-    #[allow(clippy::too_many_arguments)]
     async fn dispatch_initial_cutoff(
         &mut self,
-        dev: &DeviceState,
-        norm: &str,
-        cfg: &EnergyGuardConfig,
-        summary: &EnergySummary,
-        local_day: &str,
+        ctx: &SwitchEvalCtx<'_>,
         registry: &StateRegistry,
         aha: &FritzAhaClient,
     ) -> Option<String> {
-        let is_on = dev.as_switch().is_some_and(|s| s.state);
-        let hold_opt = if dev.present && is_on {
-            if !send_switch_cutoff_command(dev, cfg, summary, registry, aha, &self.logger).await {
+        let is_on = ctx.dev.as_switch().is_some_and(|s| s.state);
+        let hold_opt = if ctx.dev.present && is_on {
+            if !send_switch_cutoff_command(ctx, registry, aha, &self.logger).await {
                 return None;
             }
             let hold = Instant::now() + Duration::from_secs(TARGET_HOLD_SECONDS as u64);
-            self.cutoff_hold_until.insert(norm.to_owned(), hold);
-            self.cutoff_off_confirmed.remove(norm);
+            self.cutoff_hold_until.insert(ctx.norm.to_owned(), hold);
+            self.cutoff_off_confirmed.remove(ctx.norm);
             Some(hold)
         } else {
-            self.cutoff_off_confirmed.insert(norm.to_owned());
-            self.cutoff_hold_until.remove(norm);
+            self.cutoff_off_confirmed.insert(ctx.norm.to_owned());
+            self.cutoff_hold_until.remove(ctx.norm);
             None
         };
         self.tripped_day_by_ain
-            .insert(norm.to_owned(), local_day.to_owned());
-        self.blocked_schedule_ains.insert(norm.to_owned());
+            .insert(ctx.norm.to_owned(), ctx.local_day.to_owned());
+        self.blocked_schedule_ains.insert(ctx.norm.to_owned());
         update_switch_guard_twin(
             registry,
-            &dev.ain,
-            summary.today_kwh,
-            Some(cfg.max_daily_kwh),
+            &ctx.dev.ain,
+            ctx.summary.today_kwh,
+            Some(ctx.cfg.max_daily_kwh),
             ENERGY_GUARD_STATUS_CUTOFF_ACTIVE,
             false,
             Some(hold_opt),
         );
-        Some(norm.to_owned())
+        Some(ctx.norm.to_owned())
     }
 
     /// Keeps cutoff locked, retries unconfirmed radio drops, or latches physical `manual_bypass`.
-    #[allow(clippy::too_many_arguments)]
     async fn handle_already_tripped_switch(
         &mut self,
-        dev: &DeviceState,
-        norm: &str,
-        cfg: &EnergyGuardConfig,
-        summary: &EnergySummary,
-        local_day: &str,
+        ctx: &SwitchEvalCtx<'_>,
         registry: &StateRegistry,
         aha: &FritzAhaClient,
     ) -> Option<String> {
-        let is_on = dev.as_switch().is_some_and(|s| s.state);
+        let is_on = ctx.dev.as_switch().is_some_and(|s| s.state);
         if !is_on {
-            self.cutoff_off_confirmed.insert(norm.to_owned());
-            self.cutoff_hold_until.remove(norm);
+            self.cutoff_off_confirmed.insert(ctx.norm.to_owned());
+            self.cutoff_hold_until.remove(ctx.norm);
         }
         let in_hold = self
             .cutoff_hold_until
-            .get(norm)
+            .get(ctx.norm)
             .is_some_and(|&until| Instant::now() < until);
-        let bypassed =
-            self.manual_bypass_day_by_ain.get(norm).map(String::as_str) == Some(local_day);
-        if bypassed || (is_on && !in_hold && self.cutoff_off_confirmed.contains(norm)) {
-            self.latch_same_day_bypass(&dev.ain, norm, cfg, summary.today_kwh, local_day, registry);
+        let bypassed = self
+            .manual_bypass_day_by_ain
+            .get(ctx.norm)
+            .map(String::as_str)
+            == Some(ctx.local_day);
+        if bypassed || (is_on && !in_hold && self.cutoff_off_confirmed.contains(ctx.norm)) {
+            self.latch_same_day_bypass(ctx, registry);
             return None;
         }
-        if is_on && !in_hold && !self.cutoff_off_confirmed.contains(norm) {
-            return self
-                .dispatch_initial_cutoff(dev, norm, cfg, summary, local_day, registry, aha)
-                .await;
+        if is_on && !in_hold && !self.cutoff_off_confirmed.contains(ctx.norm) {
+            return self.dispatch_initial_cutoff(ctx, registry, aha).await;
         }
-        self.keep_cutoff_locked(
-            &dev.ain,
-            norm,
-            cfg.max_daily_kwh,
-            summary.today_kwh,
-            registry,
-        )
+        self.keep_cutoff_locked(ctx, registry)
     }
 
-    /// Re-asserts `cutoff_active` twin state and schedule lock for `norm`.
+    /// Re-asserts `cutoff_active` twin state and schedule lock for `ctx.norm`.
     fn keep_cutoff_locked(
         &mut self,
-        ain: &str,
-        norm: &str,
-        max_daily_kwh: f64,
-        today_kwh: f64,
+        ctx: &SwitchEvalCtx<'_>,
         registry: &StateRegistry,
     ) -> Option<String> {
-        self.blocked_schedule_ains.insert(norm.to_owned());
+        self.blocked_schedule_ains.insert(ctx.norm.to_owned());
         update_switch_guard_twin(
             registry,
-            ain,
-            today_kwh,
-            Some(max_daily_kwh),
+            &ctx.dev.ain,
+            ctx.summary.today_kwh,
+            Some(ctx.cfg.max_daily_kwh),
             ENERGY_GUARD_STATUS_CUTOFF_ACTIVE,
             false,
             None,
         );
-        Some(norm.to_owned())
+        Some(ctx.norm.to_owned())
     }
 
-    /// Latches a same-day `manual_bypass` entry and unblocks `PowerSchedule` for `norm`.
-    fn latch_same_day_bypass(
-        &mut self,
-        ain: &str,
-        norm: &str,
-        cfg: &EnergyGuardConfig,
-        today_kwh: f64,
-        local_day: &str,
-        registry: &StateRegistry,
-    ) {
+    /// Latches a same-day `manual_bypass` entry and unblocks `PowerSchedule` for `ctx.norm`.
+    fn latch_same_day_bypass(&mut self, ctx: &SwitchEvalCtx<'_>, registry: &StateRegistry) {
         self.manual_bypass_day_by_ain
-            .insert(norm.to_owned(), local_day.to_owned());
-        self.blocked_schedule_ains.remove(norm);
+            .insert(ctx.norm.to_owned(), ctx.local_day.to_owned());
+        self.blocked_schedule_ains.remove(ctx.norm);
         update_switch_guard_twin(
             registry,
-            ain,
-            today_kwh,
-            Some(cfg.max_daily_kwh),
+            &ctx.dev.ain,
+            ctx.summary.today_kwh,
+            Some(ctx.cfg.max_daily_kwh),
             ENERGY_GUARD_STATUS_MANUAL_BYPASS,
             true,
             Some(None),

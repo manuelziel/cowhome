@@ -18,8 +18,8 @@ use crate::core::domain_constants::{
     automation::{
         automation_defaults::{
             ENERGY_GUARD_STATUS_CUTOFF_ACTIVE, ENERGY_GUARD_STATUS_EXCEEDED,
-            ENERGY_GUARD_STATUS_MANUAL_BYPASS, ENERGY_GUARD_STATUS_TREND_WARNING,
-            FROST_RISK_TRIGGER_TEMP_C, WINDOW_OPEN_ALERT_MAX_OUTDOOR_C, WINDOW_OPEN_ALERT_MINUTES,
+            ENERGY_GUARD_STATUS_MANUAL_BYPASS, FROST_RISK_TRIGGER_TEMP_C,
+            WINDOW_OPEN_ALERT_MAX_OUTDOOR_C, WINDOW_OPEN_ALERT_MINUTES,
         },
         psychrometrics::{ADVICE_DO_NOT_VENTILATE, ADVICE_VENTILATE_NOW},
     },
@@ -300,12 +300,6 @@ fn append_switch_energy_alerts(dev: &Value, ain: &str, name: &str, alerts: &mut 
         ENERGY_GUARD_STATUS_EXCEEDED | ENERGY_GUARD_STATUS_MANUAL_BYPASS => (
             ALERT_DEVICE_ENERGY_EXCEEDED,
             format!("Switch '{name}' ({ain}) exceeded its daily EnergyGuard kWh limit ({st})"),
-        ),
-        ENERGY_GUARD_STATUS_TREND_WARNING => (
-            ALERT_DEVICE_ENERGY_EXCEEDED,
-            format!(
-                "Switch '{name}' ({ain}) shows a rising electricity trend above EnergyGuard tolerance"
-            ),
         ),
         _ => return,
     };

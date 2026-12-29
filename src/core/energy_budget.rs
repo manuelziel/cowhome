@@ -154,7 +154,7 @@ pub fn compute_house_budget_summary(
     );
     let annual = cfg.annual_budget_kwh.max(0.0);
     let tol = cfg.budget_tolerance_percent;
-    let status = classify_budget_status(annual, tol, today_kwh, rate_7d_kwh, m.4, m.2, m.3);
+    let status = classify_budget_status(annual, tol, today_kwh, rate_7d_kwh, m.4, m.2, m.0);
     assemble_budget_summary(cfg, &win, (elapsed, observed, remaining_denom), m, status)
 }
 
@@ -174,7 +174,8 @@ fn compute_prorated_budget_metrics(
     }
     let balance = observed_days * nominal_daily - period_kwh;
     let remaining_budget = (actual_remaining_days * nominal_daily + balance).max(0.0);
-    let dynamic_daily = remaining_budget / actual_remaining_days.max(1.0);
+    let rebalance_days = actual_remaining_days.max(MONTH_DAYS);
+    let dynamic_daily = (nominal_daily + balance / rebalance_days).max(0.0);
     (
         period_kwh,
         nominal_daily,
@@ -213,7 +214,7 @@ fn classify_budget_status(
     rate_7d: f64,
     dynamic_daily: f64,
     balance_kwh: f64,
-    remaining_budget_kwh: f64,
+    period_consumed_kwh: f64,
 ) -> &'static str {
     if annual_budget_kwh <= 0.0 {
         return BUDGET_STATUS_DISABLED;
@@ -221,9 +222,8 @@ fn classify_budget_status(
     let tol = (tolerance_pct / 100.0).max(0.01);
     let trend_limit = dynamic_daily * (1.0 + tol);
     let spike_limit = dynamic_daily * (1.0 + 2.0 * tol);
-    if remaining_budget_kwh <= 0.0
-        || rate_7d > trend_limit
-        || (today_kwh > spike_limit && balance_kwh <= 0.0)
+    let annual_exhausted = period_consumed_kwh >= annual_budget_kwh || dynamic_daily <= 0.0;
+    if annual_exhausted || rate_7d > trend_limit || (today_kwh > spike_limit && balance_kwh <= 0.0)
     {
         return BUDGET_STATUS_EXCEEDED;
     }

@@ -18,7 +18,7 @@ use crate::core::domain_constants::{
     analytics::efficiency_defaults::TREND_RISING,
     automation::{
         automation_defaults::{
-            ENERGY_GUARD_STATUS_EXCEEDED, ENERGY_GUARD_STATUS_OK,
+            ENERGY_GUARD_PREWARN_RATIO, ENERGY_GUARD_STATUS_EXCEEDED, ENERGY_GUARD_STATUS_OK,
             ENERGY_GUARD_STATUS_TREND_WARNING, ENERGY_GUARD_STATUS_WARNING,
         },
         automation_identifiers::ENERGY_GUARD,
@@ -28,6 +28,8 @@ use crate::core::domain_constants::{
 use crate::core::energy_analytics::EnergySummary;
 use crate::core::error::AppError;
 use crate::core::logger::Logger;
+use crate::core::process::is_shutdown_requested;
+use crate::core::psychrometrics::round_decimals;
 use crate::core::time_util::normalize_ain;
 use crate::db::Database;
 use crate::models::automation::EnergyGuardConfig;
@@ -111,22 +113,52 @@ pub(super) async fn fetch_latest_switch_snapshot(
 }
 
 // =============================================================================
-/// Classifies sub-limit consumption into `"trend_warning"`, `"warning"`, or `"ok"`.
+/// Loads today's [`EnergySummary`] for all `switches` in a scope and sums `scope_today_kwh`.
+pub(super) async fn fetch_scope_switch_summaries(
+    switches: &[DeviceState],
+    tz_name: &str,
+    live_sw: &HashMap<String, LiveSwitchTelemetry>,
+    db: &Database,
+    logger: &Logger,
+) -> (Vec<(DeviceState, EnergySummary)>, f64) {
+    let mut items = Vec::with_capacity(switches.len());
+    let mut total_kwh = 0.0_f64;
+    for dev in switches {
+        if is_shutdown_requested() {
+            break;
+        }
+        if let Some(sum) = fetch_switch_energy_summary(db, &dev.ain, tz_name, live_sw, logger).await
+        {
+            total_kwh += sum.today_kwh.max(0.0);
+            items.push((dev.clone(), sum));
+        }
+    }
+    (items, round_decimals(total_kwh, 3))
+}
+
+// =============================================================================
+/// Classifies sub-limit consumption into `"warning"`, `"trend_warning"`, or `"ok"`.
+///
+/// When `max_daily_kwh > 0.0`, evaluates strictly against the configured daily cap
+/// (`>= 90 %` -> `"warning"`, `< 90 %` -> `"ok"`) so rising 7d-vs-30d trends never
+/// fire false warnings well below the user's cap. `"trend_warning"` applies only
+/// in trend-only mode (`max_daily_kwh <= 0.0`).
 #[must_use]
 pub(super) fn classify_sub_limit_status(
+    scope_today_kwh: f64,
     summary: &EnergySummary,
     cfg: &EnergyGuardConfig,
 ) -> &'static str {
+    if cfg.max_daily_kwh > 0.0 {
+        if scope_today_kwh >= cfg.max_daily_kwh * ENERGY_GUARD_PREWARN_RATIO {
+            return ENERGY_GUARD_STATUS_WARNING;
+        }
+        return ENERGY_GUARD_STATUS_OK;
+    }
     if summary.flat_forecast.trend_direction == TREND_RISING
         && summary.flat_forecast.trend_delta_percent > cfg.tolerance_percent
     {
         return ENERGY_GUARD_STATUS_TREND_WARNING;
-    }
-    if cfg.max_daily_kwh > 0.0 {
-        let warn_ratio = (1.0 - (cfg.tolerance_percent.clamp(5.0, 50.0) / 100.0)).clamp(0.5, 0.95);
-        if summary.today_kwh >= cfg.max_daily_kwh * warn_ratio {
-            return ENERGY_GUARD_STATUS_WARNING;
-        }
     }
     ENERGY_GUARD_STATUS_OK
 }
@@ -208,22 +240,60 @@ pub(super) fn build_energy_guard_trace_json(
 }
 
 // =============================================================================
+/// Borrowed per-switch evaluation context shared across `EnergyGuard` cutoff helpers.
+pub(super) struct SwitchEvalCtx<'a> {
+    /// Target switch device snapshot.
+    pub dev: &'a DeviceState,
+    /// Normalized switch AIN (`normalize_ain(&dev.ain)`).
+    pub norm: &'a str,
+    /// Active `EnergyGuard` scope configuration.
+    pub cfg: &'a EnergyGuardConfig,
+    /// Per-switch daily/rolling [`EnergySummary`].
+    pub summary: &'a EnergySummary,
+    /// Summed daily kWh across all switches in the active scope.
+    pub scope_today_kwh: f64,
+    /// Current local calendar day (`"YYYY-MM-DD"`).
+    pub local_day: &'a str,
+}
+
+impl<'a> SwitchEvalCtx<'a> {
+    /// Creates a borrowed [`SwitchEvalCtx`] for `dev`.
+    #[must_use]
+    pub(super) fn new(
+        dev: &'a DeviceState,
+        norm: &'a str,
+        cfg: &'a EnergyGuardConfig,
+        summary: &'a EnergySummary,
+        scope_today_kwh: f64,
+        local_day: &'a str,
+    ) -> Self {
+        Self {
+            dev,
+            norm,
+            cfg,
+            summary,
+            scope_today_kwh,
+            local_day,
+        }
+    }
+}
+
+// =============================================================================
 /// Sends `set_switch(false)` via AHA, returning `true` if cutoff succeeded.
 pub(super) async fn send_switch_cutoff_command(
-    dev: &DeviceState,
-    cfg: &EnergyGuardConfig,
-    summary: &EnergySummary,
+    ctx: &SwitchEvalCtx<'_>,
     registry: &StateRegistry,
     aha: &FritzAhaClient,
     logger: &Logger,
 ) -> bool {
-    match aha.set_switch(&dev.ain, false).await {
+    let (ain, name, cap) = (&ctx.dev.ain, &ctx.dev.name, ctx.cfg.max_daily_kwh);
+    match aha.set_switch(ain, false).await {
         Ok(()) => {
             logger.info(&format!(
-                "EnergyGuard [{}]: daily limit {:.3}/{:.3} kWh reached -> turned OFF.",
-                dev.name, summary.today_kwh, cfg.max_daily_kwh
+                "EnergyGuard [{name}]: daily limit {:.3}/{cap:.3} kWh reached -> turned OFF.",
+                ctx.scope_today_kwh
             ));
-            registry.mutate_device(&dev.ain, |d| {
+            registry.mutate_device(ain, |d| {
                 if let Some(sw) = d.as_switch_mut() {
                     sw.state = false;
                 }
@@ -232,12 +302,12 @@ pub(super) async fn send_switch_cutoff_command(
         }
         Err(AppError::Cancelled) => false,
         Err(err) => {
-            logger.warning(&format!("EnergyGuard cutoff failed on {}: {err}", dev.name));
+            logger.warning(&format!("EnergyGuard cutoff failed on {name}: {err}"));
             update_switch_guard_twin(
                 registry,
-                &dev.ain,
-                summary.today_kwh,
-                Some(cfg.max_daily_kwh),
+                ain,
+                ctx.summary.today_kwh,
+                Some(cap),
                 ENERGY_GUARD_STATUS_EXCEEDED,
                 false,
                 None,
