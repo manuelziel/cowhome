@@ -82,8 +82,8 @@ impl HeatingScheduleRule {
         self.manual_override_by_ain.insert(norm, is_overridden);
     }
 
-    /// Clears latched manual overrides on `ains` whose live setpoint matches the active slot.
-    pub fn clear_aligned_overrides(
+    /// Reconciles intra-slot manual overrides on unguarded `ains` already anchored to the active slot.
+    pub fn reconcile_intra_slot_overrides(
         &mut self,
         ains: &[String],
         config: &HeatingScheduleConfig,
@@ -93,16 +93,23 @@ impl HeatingScheduleRule {
         if ains.is_empty() {
             return;
         }
+        let now_ts = now_epoch_f64();
         let (slot_id, target_temp) = Self::resolve_active_slot(config, now_dt);
         for ain in ains {
             let norm = normalize_ain(ain);
-            if self.manual_override_by_ain.get(&norm) == Some(&true)
-                && self.active_slot_by_ain.get(&norm).map(String::as_str) == Some(slot_id.as_str())
-                && let Some(dev) = registry.get_device(ain)
-                && matches_slot_target(&dev, &slot_id, target_temp)
-            {
-                self.manual_override_by_ain.insert(norm, false);
+            if self.active_slot_by_ain.get(&norm).map(String::as_str) != Some(slot_id.as_str()) {
+                continue;
             }
+            let Some(dev) = registry.get_device(ain).filter(|d| d.present) else {
+                continue;
+            };
+            if dev.as_thermostat().is_some_and(|t| {
+                t.window_open || t.target_hold_until > now_ts || t.temperature_target <= 0.0
+            }) {
+                continue;
+            }
+            let over = !matches_slot_target(&dev, &slot_id, target_temp);
+            self.manual_override_by_ain.insert(norm, over);
         }
     }
 

@@ -17,6 +17,7 @@ use crate::core::domain_constants::analytics::{
         TREND_DEADBAND_KWH_DAILY, WEEK_DAYS, WH_PER_KWH, YEAR_DAYS,
     },
 };
+use crate::core::energy_budget::EnergyBudgetSummary;
 use crate::core::psychrometrics::round_decimals;
 use crate::core::time_util::{now_epoch_f64, resolve_local_midnight_ts};
 
@@ -96,6 +97,9 @@ pub struct EnergySummary {
     pub flat_forecast: EnergyForecastBlock,
     /// Nested `"forecast"` mirror object matching OpenAPI v1 contract.
     pub forecast: EnergyForecastBlock,
+    /// Dynamic annual electricity budget summary (present only on house-wide totals).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget: Option<EnergyBudgetSummary>,
 }
 
 // =============================================================================
@@ -384,7 +388,7 @@ fn build_forecast_block(
 
 // =============================================================================
 /// Reconstructs the 7-day normalized rate (`kWh/d`) from a device [`EnergySummary`].
-fn reconstruct_rate_7d(summary: &EnergySummary) -> f64 {
+pub(crate) fn reconstruct_rate_7d(summary: &EnergySummary) -> f64 {
     let r_30d = summary.flat_forecast.daily_avg_kwh.max(0.0);
     let pct = summary.flat_forecast.trend_delta_percent;
     let base = r_30d.max(MIN_BASELINE_DAILY_KWH);
@@ -434,5 +438,6 @@ fn assemble_summary(
         year_cost_eur: round_decimals(y_kwh * price + (eff_base * MONTHS_PER_YEAR), 2),
         flat_forecast: forecast.clone(),
         forecast,
+        budget: None,
     }
 }

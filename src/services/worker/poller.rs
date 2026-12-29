@@ -337,6 +337,7 @@ impl FritzPollingWorker {
             .lock()
             .map(|g| g.last_target_temps.clone())
             .unwrap_or_default();
+        let house_frsi = self.db.get_thermal_bridge_frsi();
         for st in built {
             let bmap = baselines.get(&st.ain);
             preserve_enriched_twin_state(
@@ -344,6 +345,7 @@ impl FritzPollingWorker {
                 &self.registry,
                 bmap,
                 self.weather_service.as_deref(),
+                house_frsi,
                 &mut last_targets,
                 now_ts,
             );

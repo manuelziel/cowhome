@@ -5,7 +5,7 @@
 //! demand-exact guard temperatures (`T_guard`), apparent temperature, and ventilation advice.
 
 use crate::core::domain_constants::{
-    analytics::history_defaults::FLOAT_EPSILON,
+    analytics::history_defaults::{FLOAT_EPSILON, MAX_TELEMETRY_CONTINUITY_GAP_SECS},
     automation::{
         automation_defaults::{
             HUMIDITY_ACTION_TEMP_CAP, HUMIDITY_HYSTERESIS_PERCENT, HUMIDITY_MAX_TEMP_BOOST_C,
@@ -16,10 +16,11 @@ use crate::core::domain_constants::{
             ADVICE_VENTILATE_NOW, APPARENT_BASE_SUBTRACTION, APPARENT_HUMIDITY_COEFF,
             APPARENT_TEMP_FACTOR, APPARENT_TEMP_OFFSET, APPARENT_VAPOUR_COEFF, DIN_4108_FRSI,
             KELVIN_OFFSET, MAGNUS_A, MAGNUS_B_C, MAGNUS_E0_HPA, MAX_REL_HUMIDITY_PCT,
-            MIN_REL_HUMIDITY_PCT, MIN_TARGET_RH_PCT, MIN_VAPOR_PRESSURE_HPA,
-            THERMAL_BUOYANCY_DELTA_K, TRANSIENT_WINDOW_SECS, VENT_DELTA_MARGINAL_GM3,
-            VENT_DELTA_NOW_GM3, WALL_RH_TARGET_MAX_PCT, WINDOW_DROP_ABS_GM3,
-            WINDOW_DROP_WINDOW_SECS, WINDOW_REBOUND_DELTA_C,
+            MAX_THERMAL_BRIDGE_FRSI, MIN_REL_HUMIDITY_PCT, MIN_TARGET_RH_PCT,
+            MIN_THERMAL_BRIDGE_FRSI, MIN_VAPOR_PRESSURE_HPA, THERMAL_BUOYANCY_DELTA_K,
+            TRANSIENT_WINDOW_SECS, VENT_DELTA_MARGINAL_GM3, VENT_DELTA_NOW_GM3,
+            WALL_RH_TARGET_MAX_PCT, WINDOW_DROP_ABS_GM3, WINDOW_DROP_WINDOW_SECS,
+            WINDOW_REBOUND_DELTA_C,
         },
     },
     hardware::fritz_api::{HALF_DEGREE_FACTOR, MAX_THERMOSTAT_TEMP, MIN_THERMOSTAT_TEMP},
@@ -258,10 +259,11 @@ fn eval_10m_window_drop(
 }
 
 // =============================================================================
-/// Finds the first sample timestamp after the most recent non-exceeded reading.
+/// Finds the first sample timestamp after the most recent non-exceeded reading or telemetry gap.
 fn find_exceedance_start(ordered: &[ClimateSample], humidity_threshold: f64) -> f64 {
     for idx in (0..ordered.len().saturating_sub(1)).rev() {
-        if ordered[idx].rh_pct <= humidity_threshold {
+        let gap = ordered[idx + 1].timestamp - ordered[idx].timestamp;
+        if ordered[idx].rh_pct <= humidity_threshold || gap > MAX_TELEMETRY_CONTINUITY_GAP_SECS {
             return ordered[idx + 1].timestamp;
         }
     }
@@ -288,6 +290,8 @@ pub struct GuardTempParams {
     pub max_temp_boost_c: f64,
     /// Absolute comfort ceiling (`°C`).
     pub action_temp: f64,
+    /// Effective `DIN 4108-2` thermal-bridge temperature factor (`0.40..=0.95`).
+    pub thermal_bridge_frsi: f64,
 }
 
 impl Default for GuardTempParams {
@@ -302,6 +306,7 @@ impl Default for GuardTempParams {
             hysteresis_percent: HUMIDITY_HYSTERESIS_PERCENT,
             max_temp_boost_c: HUMIDITY_MAX_TEMP_BOOST_C,
             action_temp: HUMIDITY_ACTION_TEMP_CAP,
+            thermal_bridge_frsi: DIN_4108_FRSI,
         }
     }
 }
@@ -317,10 +322,13 @@ pub fn calculate_guard_temperature(p: &GuardTempParams) -> f64 {
     ));
 
     if let Some(t_out) = p.temp_out_c {
+        let frsi = p
+            .thermal_bridge_frsi
+            .clamp(MIN_THERMAL_BRIDGE_FRSI, MAX_THERMAL_BRIDGE_FRSI);
         let t_si =
             calculate_temperature_from_vapor_pressure(vp_in * (100.0 / WALL_RH_TARGET_MAX_PCT));
         req = req
-            .max(t_out + (t_si - t_out) / DIN_4108_FRSI)
+            .max(t_out + (t_si - t_out) / frsi)
             .max(t_out + THERMAL_BUOYANCY_DELTA_K);
     }
     let raw_cap = (p.temp_base_c + p.max_temp_boost_c).min(p.action_temp);
@@ -420,6 +428,8 @@ pub struct DevicePsychrometricsInput {
     pub guard_active: bool,
     /// Whether `HumidityControl` is enabled in this scope.
     pub rule_active: bool,
+    /// Effective `DIN 4108-2` thermal-bridge temperature factor (`0.40..=0.95`).
+    pub thermal_bridge_frsi: f64,
 }
 
 // =============================================================================
@@ -432,33 +442,52 @@ pub fn compute_device_psychrometrics(input: &DevicePsychrometricsInput) -> Devic
     if rh_in <= 0.0 {
         return DevicePsychrometrics::default();
     }
-    let fb_base = input
-        .fallback_target_c
-        .filter(|&t| t >= MIN_THERMOSTAT_TEMP)
-        .unwrap_or(temp_in);
-    let eff_base = input.temp_base_c.filter(|&t| t > 0.0).unwrap_or(fb_base);
     let abs_in = calculate_absolute_humidity(temp_in, rh_in);
-    let proj_rh = calculate_projected_base_humidity(temp_in, rh_in, eff_base);
-    let advice = resolve_ventilation_advice(&VentilationQuery {
-        rel_humidity_in_pct: rh_in,
-        humidity_threshold: input.humidity_threshold,
-        abs_in_gm3: abs_in,
-        abs_out_gm3: input.abs_out_gm3,
-        guard_active: input.guard_active,
-        rule_active: input.rule_active,
-        hysteresis_percent: input.hysteresis_percent,
-        proj_base_rh_pct: Some(proj_rh),
-    });
-
+    let base_t = resolve_effective_base_temp(input, temp_in);
+    let proj_rh = calculate_projected_base_humidity(temp_in, rh_in, base_t);
+    let frsi = input
+        .thermal_bridge_frsi
+        .clamp(MIN_THERMAL_BRIDGE_FRSI, MAX_THERMAL_BRIDGE_FRSI);
+    let advice = resolve_device_ventilation_advice(input, rh_in, abs_in, proj_rh);
     DevicePsychrometrics {
         dew_point_c: Some(calculate_dew_point(temp_in, rh_in)),
         abs_humidity_gm3: Some(abs_in),
         wall_surface_humidity_pct: input
             .temp_out_c
-            .map(|t_out| calculate_wall_surface_humidity(temp_in, rh_in, t_out, DIN_4108_FRSI)),
+            .map(|t_out| calculate_wall_surface_humidity(temp_in, rh_in, t_out, frsi)),
         projected_base_humidity_pct: Some(proj_rh),
         humidity_guard_active: input.guard_active,
         ventilation_advice: Some(advice.to_owned()),
         humidity_delta_outdoor_gm3: input.abs_out_gm3.map(|out| round_decimals(abs_in - out, 2)),
     }
+}
+
+// =============================================================================
+/// Evaluates [`resolve_ventilation_advice`] from a [`DevicePsychrometricsInput`] bundle.
+fn resolve_device_ventilation_advice(
+    i: &DevicePsychrometricsInput,
+    rh_in: f64,
+    abs_in: f64,
+    proj_rh: f64,
+) -> &'static str {
+    resolve_ventilation_advice(&VentilationQuery {
+        rel_humidity_in_pct: rh_in,
+        humidity_threshold: i.humidity_threshold,
+        abs_in_gm3: abs_in,
+        abs_out_gm3: i.abs_out_gm3,
+        guard_active: i.guard_active,
+        rule_active: i.rule_active,
+        hysteresis_percent: i.hysteresis_percent,
+        proj_base_rh_pct: Some(proj_rh),
+    })
+}
+
+// =============================================================================
+/// Resolves effective baseline temperature (`temp_base_c` -> `fallback_target_c` -> `temp_in`).
+fn resolve_effective_base_temp(input: &DevicePsychrometricsInput, temp_in: f64) -> f64 {
+    let fb = input
+        .fallback_target_c
+        .filter(|&t| t >= MIN_THERMOSTAT_TEMP)
+        .unwrap_or(temp_in);
+    input.temp_base_c.filter(|&t| t > 0.0).unwrap_or(fb)
 }

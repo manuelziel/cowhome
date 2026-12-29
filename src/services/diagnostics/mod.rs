@@ -6,6 +6,7 @@
 
 pub mod alerts;
 pub mod collector;
+mod device_alerts;
 mod series;
 
 pub use collector::DiagnosticsService;

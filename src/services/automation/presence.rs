@@ -29,6 +29,8 @@ pub struct PresenceProfilingRule {
     pre_setback_targets: HashMap<String, f64>,
     /// Scheduled base temperature at which setback was last applied per normalized AIN.
     setback_applied_base: HashMap<String, Option<f64>>,
+    /// Normalized AINs manually overridden while away mapped to their schedule slot at override.
+    manual_bypass_slots: HashMap<String, Option<String>>,
     /// True while running inside a `RulesEngine` multi-scope cycle.
     in_engine_cycle: bool,
     /// Per-cycle cache of active lowercased router MACs.
@@ -47,10 +49,45 @@ impl PresenceProfilingRule {
             last_setback_ains: HashSet::new(),
             pre_setback_targets: HashMap::new(),
             setback_applied_base: HashMap::new(),
+            manual_bypass_slots: HashMap::new(),
             in_engine_cycle: false,
             cycle_active_macs: None,
             cycle_pinged_macs: HashSet::new(),
             logger,
+        }
+    }
+
+    /// Records a manual thermostat override until return or the next `HeatingSchedule` slot boundary.
+    pub fn record_manual_override(&mut self, ain: &str, active_slot_id: Option<&str>) {
+        let norm = normalize_ain(ain);
+        self.manual_bypass_slots
+            .insert(norm.clone(), active_slot_id.map(str::to_owned));
+        self.last_setback_ains.remove(&norm);
+        self.setback_applied_base.remove(&norm);
+        self.pre_setback_targets.remove(&norm);
+    }
+
+    /// Expires `Auto-Away` manual bypasses once `HeatingSchedule` transitions into a new slot.
+    pub fn expire_slot_bypasses(
+        &mut self,
+        ains: &[String],
+        registry: &StateRegistry,
+        active_slot_id: Option<&str>,
+    ) {
+        let Some(active_slot) = active_slot_id else {
+            return;
+        };
+        for ain in ains {
+            let key = registry
+                .get_device(ain)
+                .map_or_else(|| normalize_ain(ain), |d| normalize_ain(&d.ain));
+            if self
+                .manual_bypass_slots
+                .get(&key)
+                .is_some_and(|saved| saved.as_deref() != Some(active_slot))
+            {
+                self.manual_bypass_slots.remove(&key);
+            }
         }
     }
 
@@ -101,6 +138,8 @@ impl PresenceProfilingRule {
         } else if anyone_home {
             self.restore_from_setback(config, registry, aha, scheduled_base_temp)
                 .await;
+        } else if !is_active {
+            self.manual_bypass_slots.clear();
         }
     }
 
@@ -140,31 +179,16 @@ impl PresenceProfilingRule {
         let mut to_insert: Vec<(String, bool)> = Vec::new();
         for mac in tracked {
             let norm = mac.trim().to_ascii_lowercase();
-            if norm.is_empty() {
-                continue;
-            }
-            let home = active_macs.contains(&norm);
-            anyone_home = anyone_home || home;
-            if !self.in_engine_cycle || self.cycle_pinged_macs.insert(norm.clone()) {
-                to_insert.push((norm, home));
+            if !norm.is_empty() {
+                let home = active_macs.contains(&norm);
+                anyone_home = anyone_home || home;
+                if !self.in_engine_cycle || self.cycle_pinged_macs.insert(norm.clone()) {
+                    to_insert.push((norm, home));
+                }
             }
         }
         if !to_insert.is_empty() {
-            let now_ts = now_epoch_f64();
-            if let Err(err) = db
-                .run_blocking(move |d| {
-                    d.with_tx(|tx| {
-                        for (mac, home) in &to_insert {
-                            d.insert_presence_ping_on(tx, mac, *home, Some(now_ts))?;
-                        }
-                        Ok(())
-                    })
-                })
-                .await
-            {
-                self.logger
-                    .warning(&format!("Failed recording presence history pings: {err}"));
-            }
+            persist_presence_batch(db, to_insert, &self.logger).await;
         }
         anyone_home
     }
@@ -178,42 +202,68 @@ impl PresenceProfilingRule {
         scheduled_base: Option<f64>,
     ) {
         for dev in resolve_presence_candidates(config, registry) {
-            let norm = normalize_ain(&dev.ain);
-            self.last_setback_ains.insert(norm.clone());
-            let cur_t = dev.as_thermostat().map_or(0.0, |t| t.temperature_target);
-            let saved = *self
-                .pre_setback_targets
-                .entry(norm.clone())
-                .or_insert(cur_t);
-            if dev.humidity_guard_active {
-                self.setback_applied_base.remove(&norm);
-                continue;
-            }
-            if self.setback_applied_base.get(&norm) == Some(&scheduled_base) {
-                continue;
-            }
-            self.setback_applied_base.insert(norm, scheduled_base);
-            let base = scheduled_base.unwrap_or(saved);
-            let raw_setback = if config.away_temp_offset >= 5.0 {
-                config.away_temp_offset
-            } else {
-                base + config.away_temp_offset
-            };
-            let setback = raw_setback.clamp(FROST_PROTECTION_TEMP, MAX_THERMOSTAT_TEMP);
-            let should_send = if scheduled_base.is_some() {
-                (cur_t - setback).abs() >= RULE_TEMP_EPSILON
-            } else {
-                cur_t > setback
-            };
-            if should_send {
-                self.logger
-                    .info(&format!("Presence setback on {} to {setback}°C.", dev.name));
-                if let Err(err) = dispatch_thermostat_target(&dev, setback, registry, aha).await {
-                    self.logger.warning(&format!(
-                        "Failed dispatching presence setback on {}: {err}",
-                        dev.name
-                    ));
-                }
+            self.apply_single_away_setback(&dev, config, registry, aha, scheduled_base)
+                .await;
+        }
+    }
+
+    /// Evaluates and dispatches away setback for a single eligible thermostat `dev`.
+    async fn apply_single_away_setback(
+        &mut self,
+        dev: &DeviceState,
+        config: &PresenceProfilingConfig,
+        registry: &StateRegistry,
+        aha: &FritzAhaClient,
+        scheduled_base: Option<f64>,
+    ) {
+        let norm = normalize_ain(&dev.ain);
+        if self.manual_bypass_slots.contains_key(&norm) {
+            return;
+        }
+        self.last_setback_ains.insert(norm.clone());
+        let cur_t = dev.as_thermostat().map_or(0.0, |t| t.temperature_target);
+        let saved = *self
+            .pre_setback_targets
+            .entry(norm.clone())
+            .or_insert(cur_t);
+        if dev.humidity_guard_active {
+            self.setback_applied_base.remove(&norm);
+            return;
+        }
+        if self.setback_applied_base.get(&norm) == Some(&scheduled_base) {
+            return;
+        }
+        self.setback_applied_base.insert(norm, scheduled_base);
+        let setback =
+            compute_setback_target(scheduled_base.unwrap_or(saved), config.away_temp_offset);
+        let is_sched = scheduled_base.is_some();
+        self.dispatch_away_setback_if_needed(dev, cur_t, setback, is_sched, registry, aha)
+            .await;
+    }
+
+    /// Sends `setback` to `dev` when required by scheduled or unscheduled setback comparison.
+    async fn dispatch_away_setback_if_needed(
+        &self,
+        dev: &DeviceState,
+        cur_t: f64,
+        setback: f64,
+        is_scheduled: bool,
+        registry: &StateRegistry,
+        aha: &FritzAhaClient,
+    ) {
+        let should_send = if is_scheduled {
+            (cur_t - setback).abs() >= RULE_TEMP_EPSILON
+        } else {
+            cur_t > setback
+        };
+        if should_send {
+            self.logger
+                .info(&format!("Presence setback on {} to {setback}°C.", dev.name));
+            if let Err(err) = dispatch_thermostat_target(dev, setback, registry, aha).await {
+                self.logger.warning(&format!(
+                    "Failed dispatching presence setback on {}: {err}",
+                    dev.name
+                ));
             }
         }
     }
@@ -228,6 +278,7 @@ impl PresenceProfilingRule {
     ) {
         for dev in resolve_presence_candidates(config, registry) {
             let norm = normalize_ain(&dev.ain);
+            self.manual_bypass_slots.remove(&norm);
             self.setback_applied_base.remove(&norm);
             let restore = self.pre_setback_targets.remove(&norm);
             if !dev.humidity_guard_active
@@ -245,6 +296,36 @@ impl PresenceProfilingRule {
             }
         }
     }
+}
+
+// =============================================================================
+/// Writes a batch of `(mac, is_present)` records in a single SQLite transaction.
+async fn persist_presence_batch(db: &Database, batch: Vec<(String, bool)>, logger: &Logger) {
+    let now_ts = now_epoch_f64();
+    if let Err(err) = db
+        .run_blocking(move |d| {
+            d.with_tx(|tx| {
+                for (mac, home) in &batch {
+                    d.insert_presence_ping_on(tx, mac, *home, Some(now_ts))?;
+                }
+                Ok(())
+            })
+        })
+        .await
+    {
+        logger.warning(&format!("Failed recording presence history pings: {err}"));
+    }
+}
+
+// =============================================================================
+/// Computes clamped away setback target (`°C`) from `base` and `away_temp_offset`.
+fn compute_setback_target(base: f64, away_temp_offset: f64) -> f64 {
+    let raw = if away_temp_offset >= 5.0 {
+        away_temp_offset
+    } else {
+        base + away_temp_offset
+    };
+    raw.clamp(FROST_PROTECTION_TEMP, MAX_THERMOSTAT_TEMP)
 }
 
 // =============================================================================

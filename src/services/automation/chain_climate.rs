@@ -12,6 +12,7 @@ use serde_json::Value;
 use super::chain::filter_target_list;
 use super::humidity::HumidityEvalParams;
 use super::runner::RulesEngine;
+use super::schedule::HeatingScheduleRule;
 use super::scopes::{
     ScopeConfigMap, parse_feature_cfg, resolve_preheat_state, resolve_schedule_transition,
     resolve_scheduled_base_temp,
@@ -121,7 +122,7 @@ impl RulesEngine {
             .collect()
     }
 
-    /// Clears `HeatingSchedule` manual overrides on unguarded devices that returned to slot target.
+    /// Reconciles intra-slot manual overrides (physical dial turns & resets) on unguarded devices.
     fn reconcile_schedule_aligned_overrides(
         &self,
         rules: &mut RuleSet,
@@ -136,17 +137,20 @@ impl RulesEngine {
         }
         let now_ts = now_epoch_f64();
         let boosting = rules.humidity.active_boost_ains();
+        let cutoff = rules.energy_guard.active_cutoff_ains();
         let unguarded: Vec<String> = active_targets
             .iter()
             .filter(|t| {
+                let norm = normalize_ain(t);
                 !rules.adaptive_start.is_device_preheating(t, now_ts)
-                    && !boosting.contains(&normalize_ain(t))
+                    && !boosting.contains(&norm)
+                    && !cutoff.contains(&norm)
             })
             .cloned()
             .collect();
         rules
             .schedule
-            .clear_aligned_overrides(&unguarded, &sch_cfg, &self.registry, now_dt);
+            .reconcile_intra_slot_overrides(&unguarded, &sch_cfg, &self.registry, now_dt);
     }
 
     /// Runs `HumidityControl` v2 with $T_{\text{eff}} = \max(T_{\text{guard}}, T_{\text{preheat}})$.
@@ -172,9 +176,10 @@ impl RulesEngine {
                 is_global,
             )
             .await;
-        let overrides = resolve_schedule_overrides(rules, configs);
+        let overrides = resolve_humidity_overrides(rules, configs);
         let base = resolve_scheduled_base_temp(configs, now_dt);
-        let ctx = (allow, base, non_summer, all_targets);
+        let active_slot = resolve_active_schedule_slot_id(configs, now_dt);
+        let ctx = (allow, base, active_slot, non_summer, all_targets);
         self.dispatch_humidity_scope(rules, hum_on, &cfg, ctx, &overrides)
             .await;
         self.finalize_humidity_step(
@@ -193,9 +198,10 @@ impl RulesEngine {
         rules: &mut RuleSet,
         hum_on: bool,
         hum_cfg: &HumidityControlConfig,
-        (heating_allowed, sched_base, non_summer, all_targets): (
+        (heating_allowed, sched_base, active_slot_id, non_summer, all_targets): (
             bool,
             Option<f64>,
+            Option<String>,
             &[String],
             &[String],
         ),
@@ -204,6 +210,7 @@ impl RulesEngine {
         if hum_on && (!all_targets.is_empty() || !hum_cfg.sensor_ain.trim().is_empty()) {
             let p = HumidityEvalParams {
                 scheduled_base_temp: sched_base,
+                active_slot_id,
                 heating_allowed,
                 manual_override_ains: overrides,
             };
@@ -283,6 +290,9 @@ impl RulesEngine {
                 .humidity
                 .release_scope_devices(non_summer, &self.registry, &self.aha, sched_base, true)
                 .await;
+            rules
+                .humidity
+                .clear_manual_targets(non_summer, &self.registry);
         }
         rules.humidity.enrich_passive_scope(
             hum_cfg,
@@ -352,14 +362,24 @@ fn resolve_bound_adaptive_cfg(
 }
 
 // =============================================================================
-/// Resolves active manual schedule overrides when `HeatingSchedule` is enabled in `configs`.
-fn resolve_schedule_overrides(rules: &RuleSet, configs: &ScopeConfigMap) -> HashSet<String> {
+/// Resolves active manual overrides from both `HeatingSchedule` and `HumidityControl`.
+fn resolve_humidity_overrides(rules: &RuleSet, configs: &ScopeConfigMap) -> HashSet<String> {
+    let mut overrides = rules.humidity.manual_override_ains();
     let (sch_on, _) = parse_feature_cfg::<HeatingScheduleConfig>(configs, HEATING_SCHEDULE);
     if sch_on {
-        rules.schedule.manual_override_ains()
-    } else {
-        HashSet::new()
+        overrides.extend(rules.schedule.manual_override_ains());
     }
+    overrides
+}
+
+// =============================================================================
+/// Resolves the active `HeatingSchedule` slot identifier when scheduled in `configs`.
+pub(super) fn resolve_active_schedule_slot_id(
+    configs: &ScopeConfigMap,
+    now_dt: DateTime<Tz>,
+) -> Option<String> {
+    let (sch_on, sch_cfg) = parse_feature_cfg::<HeatingScheduleConfig>(configs, HEATING_SCHEDULE);
+    sch_on.then(|| HeatingScheduleRule::resolve_active_slot(&sch_cfg, now_dt).0)
 }
 
 // =============================================================================

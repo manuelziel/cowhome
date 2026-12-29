@@ -35,6 +35,8 @@ const DISCRETE_STATE_KEYS: &[&str] = &[
     "boost_active",
     "humidity_guard_active",
     "preheat_active",
+    "energy_guard_status",
+    "manual_bypass_active",
     "battery_low",
     "error_code",
     "last_pressed",

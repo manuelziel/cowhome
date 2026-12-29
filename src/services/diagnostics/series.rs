@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet};
 
 use serde_json::{Map, Value, json};
 
+use super::device_alerts::query_sqlite_window_open_minutes;
 use crate::core::domain_constants::{
     analytics::history_defaults::DEFAULT_LIMIT,
     hardware::{
@@ -47,14 +48,23 @@ const WATCHED_TRANSITIONS: &[&str] = &[
     "window_open",
     "humidity_guard_active",
     "preheat_active",
+    "energy_guard_status",
+    "manual_bypass_active",
 ];
 
 // =============================================================================
-/// Serializes a live [`DeviceState`] including transient `target_hold_until` & `offset_control_active`.
+/// Serializes a live [`DeviceState`] including transient hold, offset, & runtime alert metadata.
 #[must_use]
-pub(super) fn serialize_live_device(device: &DeviceState) -> Value {
+pub(super) fn serialize_live_device(
+    device: &DeviceState,
+    registry: &StateRegistry,
+    db: Option<&Database>,
+) -> Value {
     let mut val = serde_json::to_value(device).unwrap_or_else(|_| json!({}));
-    if let (Some(obj), Some(t)) = (val.as_object_mut(), device.as_thermostat()) {
+    let Some(obj) = val.as_object_mut() else {
+        return val;
+    };
+    if let Some(t) = device.as_thermostat() {
         obj.insert(
             String::from("target_hold_until"),
             json!(round_decimals(t.target_hold_until, 3)),
@@ -63,6 +73,21 @@ pub(super) fn serialize_live_device(device: &DeviceState) -> Value {
             String::from("offset_control_active"),
             json!(t.offset_control_active),
         );
+        if t.window_open {
+            let mem_mins = registry.get_window_open_minutes(&device.ain).unwrap_or(0.0);
+            let sql_mins = query_sqlite_window_open_minutes(db, &device.ain);
+            obj.insert(
+                String::from("window_open_minutes"),
+                json!(round_decimals(mem_mins.max(sql_mins), 1)),
+            );
+        }
+    }
+    obj.insert(
+        String::from("_frost_risk_active"),
+        json!(registry.is_frost_risk_active(&device.ain)),
+    );
+    if let Some(code) = registry.get_climate_alert(&device.ain) {
+        obj.insert(String::from("_climate_alert_code"), json!(code));
     }
     val
 }
@@ -96,33 +121,27 @@ pub(super) fn load_offline_devices_from_db(db: &Database) -> Vec<Value> {
 // =============================================================================
 /// Reconstructs a single offline Digital Twin JSON device record from SQLite.
 fn build_offline_device_entry(db: &Database, ain: String, name: String, dtype: String) -> Value {
-    let mut state_map = db
-        .log_db_opt(
-            "offline_device_snapshot",
-            db.get_latest_state_snapshot(&ain),
-        )
-        .flatten()
-        .map(|(m, _)| m)
-        .unwrap_or_default();
+    let snap = db.log_db_opt(
+        "offline_device_snapshot",
+        db.get_latest_state_snapshot(&ain),
+    );
+    let mut state_map = snap.flatten().map(|(m, _)| m).unwrap_or_default();
+    state_map.entry("ain").or_insert_with(|| json!(&ain));
     state_map
-        .entry(String::from("ain"))
-        .or_insert_with(|| json!(&ain));
-    state_map
-        .entry(String::from("device_type"))
+        .entry("device_type")
         .or_insert_with(|| json!(dtype));
     if !name.is_empty() {
-        state_map
-            .entry(String::from("name"))
-            .or_insert_with(|| json!(name));
+        state_map.entry("name").or_insert_with(|| json!(name));
     }
-    let is_thermo = matches!(
-        state_map
-            .get("device_type")
-            .and_then(Value::as_str)
-            .unwrap_or(""),
+    let dt = state_map
+        .get("device_type")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if matches!(
+        dt,
         device_types::THERMOSTAT | device_types::THERMOSTAT_GROUP
-    ) || state_map.contains_key("error_code");
-    if is_thermo {
+    ) || state_map.contains_key("error_code")
+    {
         enrich_offline_thermostat(db, &ain, &mut state_map);
     }
     Value::Object(state_map)
@@ -181,7 +200,28 @@ fn match_filtered_target_identifiers(
     needle: &str,
 ) -> Vec<String> {
     let needle_low = needle.to_ascii_lowercase();
+    if let Some(group_ids) = match_group_target_identifiers(groups, &needle_low) {
+        return group_ids;
+    }
     let needle_norm = normalize_ain(&needle_low);
+    for dev in devices {
+        let ain = dev.get("ain").and_then(Value::as_str).unwrap_or("");
+        let dname = dev
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if needle_low == dname || needle_norm == normalize_ain(&ain.to_ascii_lowercase()) {
+            return vec![ain.to_owned()];
+        }
+    }
+    vec![needle.to_owned()]
+}
+
+// =============================================================================
+/// Resolves `needle_low` against software group IDs or display names, returning group + member IDs.
+fn match_group_target_identifiers(groups: &[Value], needle_low: &str) -> Option<Vec<String>> {
     for grp in groups {
         let raw_id = grp.get("id").and_then(Value::as_str).unwrap_or("");
         let gid = format!("{GROUP_ID_PREFIX}{raw_id}");
@@ -204,22 +244,10 @@ fn match_filtered_target_identifiers(
                         .map(str::to_owned),
                 );
             }
-            return out;
+            return Some(out);
         }
     }
-    for dev in devices {
-        let ain = dev.get("ain").and_then(Value::as_str).unwrap_or("");
-        let dname = dev
-            .get("name")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim()
-            .to_ascii_lowercase();
-        if needle_low == dname || needle_norm == normalize_ain(&ain.to_ascii_lowercase()) {
-            return vec![ain.to_owned()];
-        }
-    }
-    vec![needle.to_owned()]
+    None
 }
 
 // =============================================================================
@@ -263,16 +291,7 @@ fn build_entity_analysis_json(
     range_str: &str,
     hist: &Value,
 ) -> Value {
-    let cols: Vec<String> = hist
-        .get("columns")
-        .and_then(Value::as_array)
-        .map(|a| {
-            a.iter()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect()
-        })
-        .unwrap_or_default();
+    let cols = extract_string_array(hist.get("columns"));
     let pts = hist
         .get("points")
         .and_then(Value::as_array)
@@ -283,20 +302,29 @@ fn build_entity_analysis_json(
         .and_then(Value::as_str)
         .unwrap_or("");
     let is_group = identifier.to_ascii_lowercase().starts_with(GROUP_ID_PREFIX);
-    let ramps = (!is_group
-        && matches!(
-            dtype,
-            device_types::THERMOSTAT | device_types::THERMOSTAT_GROUP
-        ))
-    .then(|| database.get_heating_ramp_diagnostics(identifier, None, Some(range_str)));
+    let is_thermo = matches!(
+        dtype,
+        device_types::THERMOSTAT | device_types::THERMOSTAT_GROUP
+    );
+    let ramps = (!is_group && is_thermo)
+        .then(|| database.get_heating_ramp_diagnostics(identifier, None, Some(range_str)));
+    let field = |k: &str| hist.get(k).cloned().unwrap_or(Value::Null);
     json!({
         "device": hist.get("device").and_then(Value::as_str).unwrap_or(identifier),
-        "device_type": hist.get("device_type").cloned().unwrap_or(Value::Null),
-        "range": range_str, "curve_summary": summary,
-        "efficiency": hist.get("efficiency").cloned().unwrap_or(Value::Null),
-        "heating_forecast": hist.get("heating_forecast").cloned().unwrap_or(Value::Null),
-        "energy_summary": hist.get("energy_summary").cloned().unwrap_or(Value::Null),
-        "ramp_diagnostics": ramps,
+        "device_type": field("device_type"), "range": range_str, "curve_summary": summary,
+        "efficiency": field("efficiency"), "heating_forecast": field("heating_forecast"),
+        "energy_summary": field("energy_summary"), "ramp_diagnostics": ramps,
+    })
+}
+
+// =============================================================================
+/// Extracts owned string items from an optional JSON array value.
+fn extract_string_array(val: Option<&Value>) -> Vec<String> {
+    val.and_then(Value::as_array).map_or_else(Vec::new, |arr| {
+        arr.iter()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect()
     })
 }
 
@@ -309,25 +337,21 @@ fn summarize_history_points(columns: &[String], points: &[Value]) -> Value {
     let col_idx: HashMap<&str, usize> = columns
         .iter()
         .enumerate()
-        .map(|(i, name)| (name.as_str(), i))
+        .map(|(i, n)| (n.as_str(), i))
         .collect();
     let metrics = compute_watched_metric_stats(&col_idx, points);
     let transitions = extract_transitions(&col_idx, points);
     let tail_start = transitions.len().saturating_sub(MAX_TRANSITIONS);
-    let first_ts = points
-        .first()
-        .and_then(Value::as_array)
-        .and_then(|r| r.first())
-        .cloned()
-        .unwrap_or(Value::Null);
-    let last_ts = points
-        .last()
-        .and_then(Value::as_array)
-        .and_then(|r| r.first())
-        .cloned()
-        .unwrap_or(Value::Null);
+    let ts_of = |p: Option<&Value>| {
+        p.and_then(Value::as_array)
+            .and_then(|r| r.first())
+            .cloned()
+            .unwrap_or(Value::Null)
+    };
     json!({
-        "sample_count": points.len(), "first_timestamp": first_ts, "last_timestamp": last_ts,
+        "sample_count": points.len(),
+        "first_timestamp": ts_of(points.first()),
+        "last_timestamp": ts_of(points.last()),
         "metrics": metrics, "state_transitions": &transitions[tail_start..],
     })
 }
@@ -401,7 +425,7 @@ fn extract_transitions(col_idx: &HashMap<&str, usize>, points: &[Value]) -> Vec<
 }
 
 // =============================================================================
-/// Populates AVM error description, offsets, and `Pre-Heat` defaults on offline snapshots.
+/// Populates AVM error description, offsets, `Pre-Heat` defaults, & open-window minutes offline.
 fn enrich_offline_thermostat(db: &Database, ain: &str, state: &mut Map<String, Value>) {
     let err_code = state.get("error_code").and_then(Value::as_u64).unwrap_or(0);
     state.insert(String::from("error_code"), json!(err_code));
@@ -419,13 +443,15 @@ fn enrich_offline_thermostat(db: &Database, ain: &str, state: &mut Map<String, V
     state
         .entry(String::from("preheat_active"))
         .or_insert_with(|| json!(false));
-    state
-        .entry(String::from("preheat_target_temp"))
-        .or_insert(Value::Null);
-    state
-        .entry(String::from("preheat_target_time"))
-        .or_insert(Value::Null);
-    state
-        .entry(String::from("preheat_paused_reason"))
-        .or_insert(Value::Null);
+    for key in [
+        "preheat_target_temp",
+        "preheat_target_time",
+        "preheat_paused_reason",
+    ] {
+        state.entry(String::from(key)).or_insert(Value::Null);
+    }
+    if state.get("window_open").and_then(Value::as_bool) == Some(true) {
+        let mins = query_sqlite_window_open_minutes(Some(db), ain);
+        state.insert(String::from("window_open_minutes"), json!(mins));
+    }
 }

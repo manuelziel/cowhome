@@ -194,21 +194,45 @@ impl RulesEngine {
             .adaptive_start
             .record_manual_override(ains, Some(&self.registry));
         let now_dt = self.now_local();
+        let local_day = now_dt.format("%Y-%m-%d").to_string();
         for ain in ains {
-            let dev = self.registry.get_device(ain);
-            if let Some(ref d) = dev
-                && let Some(target_c) = d.as_thermostat().map(|t| t.temperature_target)
-            {
+            self.apply_single_manual_override(&mut guard, ain, now_dt, &local_day)
+                .await;
+        }
+    }
+
+    /// Updates `HumidityControl`, `PresenceProfiling`, `EnergyGuard`, and `HeatingSchedule` for `ain`.
+    async fn apply_single_manual_override(
+        &self,
+        guard: &mut RuleSet,
+        ain: &str,
+        now_dt: DateTime<Tz>,
+        local_day: &str,
+    ) {
+        let dev = self.registry.get_device(ain);
+        let slot = resolve_device_schedule_slot(ain, &self.db, &self.registry, now_dt).await;
+        let slot_ref = slot.as_ref().map(|(s, t)| (s.as_str(), *t));
+        if let Some(ref d) = dev {
+            if let Some(target_c) = d.as_thermostat().map(|t| t.temperature_target) {
                 guard
                     .humidity
-                    .update_manual_override_target(&d.ain, target_c);
+                    .record_manual_override(&d.ain, target_c, slot_ref);
+                guard
+                    .presence
+                    .record_manual_override(&d.ain, slot_ref.map(|(s, _)| s));
             }
-            let slot = resolve_device_schedule_slot(ain, &self.db, &self.registry, now_dt).await;
-            let slot_ref = slot.as_ref().map(|(s, t)| (s.as_str(), *t));
-            guard
-                .schedule
-                .sync_manual_override(ain, dev.as_ref(), slot_ref);
+            if let Some(sw) = d.as_switch() {
+                guard.energy_guard.record_manual_switch_state(
+                    &d.ain,
+                    sw.state,
+                    local_day,
+                    &self.registry,
+                );
+            }
         }
+        guard
+            .schedule
+            .sync_manual_override(ain, dev.as_ref(), slot_ref);
     }
 
     /// Runs the background periodic evaluation loop until `shutdown_rx` signals `true`.
@@ -277,12 +301,14 @@ impl RulesEngine {
         if is_shutdown_requested() {
             return;
         }
-        let (groups, devs, glob) = load_db_scopes(&self.db, &self.logger).await;
+        let (groups, devs, glob, house_frsi) = load_db_scopes(&self.db, &self.logger).await;
         if is_shutdown_requested() {
             return;
         }
         rules.weather.last_suppressed_ains.clear();
         rules.presence.begin_cycle();
+        rules.energy_guard.begin_cycle();
+        rules.humidity.begin_cycle(house_frsi);
         let expired = rules
             .humidity
             .check_expired_boosts(&self.registry, &self.aha, None)
@@ -365,12 +391,18 @@ impl RulesEngine {
         vacation_locked: &HashSet<String>,
         scope_traces: Vec<Value>,
     ) {
+        let eg_released = rules.energy_guard.finish_cycle(&self.registry);
+        if !eg_released.is_empty() {
+            rules.schedule.invalidate_devices(&eg_released);
+        }
+        rules.humidity.finish_cycle(&self.registry);
         sync_thermostat_group_paused_reasons(groups, &self.registry);
         restore_unlinked_thermostats(
             &rules.apparent_temp,
             &self.registry,
             self.weather_service.as_deref(),
             &self.aha,
+            rules.humidity.effective_house_frsi(),
         )
         .await;
         self.update_house_heating_efficiency().await;
@@ -417,8 +449,12 @@ impl RulesEngine {
         let (daily_fc, live_out) = match &self.weather_service {
             Some(ws) => {
                 let snap = ws.get_snapshot();
-                let out_t = snap.current.as_ref().and_then(|c| c.temperature);
-                (snap.to_forecast_inputs(), out_t)
+                if snap.is_fresh(crate::core::time_util::now_epoch_f64()) {
+                    let out_t = snap.current.as_ref().and_then(|c| c.temperature);
+                    (snap.to_forecast_inputs(), out_t)
+                } else {
+                    (Vec::new(), None)
+                }
             }
             None => (Vec::new(), None),
         };

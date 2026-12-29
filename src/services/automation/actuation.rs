@@ -2,7 +2,7 @@
 //!
 //! Centralizes DECT-ULE `90 s` target hold updates, dynamic `Offset Control` valve
 //! deferral (`offset_control_active`), and home IANA timezone (`chrono-tz`) wall-clock
-//! lookups across all 7 automation features.
+//! lookups across all 8 automation features.
 
 use chrono::{DateTime, Utc};
 use chrono_tz::Tz;

@@ -12,6 +12,7 @@ use axum::http::HeaderMap;
 use axum::response::Response;
 use serde_json::{Map, Value, json};
 
+use super::automation_guard::validate_group_energy_guard_members;
 use crate::core::domain_constants::hardware::special_devices::GROUP_ID_PREFIX;
 use crate::core::error::AppError;
 use crate::core::time_util::normalize_ain;
@@ -117,6 +118,9 @@ pub async fn update_group(
     let payload = parse_json_object(&body)?;
     let (eff_ts, _) = extract_request_timestamp(Some(&payload), None, &headers)?;
     let (name_opt, members_opt) = validate_update_payload(&payload)?;
+    if let Some(ref members) = members_opt {
+        validate_group_energy_guard_members(&state, &group_id, members).await?;
+    }
     let gid = group_id.clone();
 
     let updated = state

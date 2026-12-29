@@ -13,18 +13,20 @@ use crate::core::domain_constants::{
     automation::{
         automation_defaults::{
             HUMIDITY_ACTION_TEMP_CAP, HUMIDITY_DURATION_MINUTES, HUMIDITY_HYSTERESIS_PERCENT,
+            HUMIDITY_SAMPLE_RETENTION_SECS as SAMPLE_RETENTION_SECS,
             HUMIDITY_STEP_DOWN_DELTA_C as STEP_DOWN_DELTA_C,
             HUMIDITY_STEP_DOWN_INTERVAL_SECS as STEP_DOWN_INTERVAL_SECS, HUMIDITY_SUSTAIN_MINUTES,
             HUMIDITY_WINDOW_DROP_DELTA_C as WINDOW_DROP_DELTA_C, SCHEDULE_DEFAULT_COMFORT_TEMP,
         },
-        psychrometrics::{DIN_4108_FRSI, WALL_RH_STEPDOWN_SAFE_PCT},
+        psychrometrics::WALL_RH_STEPDOWN_SAFE_PCT,
     },
     hardware::fritz_api::MIN_THERMOSTAT_TEMP,
 };
+use crate::core::error::AppError;
 use crate::core::psychrometrics::{
-    ClimateSample, DevicePsychrometricsInput, GuardTempParams, calculate_guard_temperature,
-    calculate_projected_base_humidity, calculate_wall_surface_humidity,
-    compute_device_psychrometrics,
+    ClimateGradients, ClimateSample, DevicePsychrometricsInput, GuardTempParams,
+    calculate_guard_temperature, calculate_projected_base_humidity,
+    calculate_wall_surface_humidity, compute_climate_gradients, compute_device_psychrometrics,
 };
 use crate::core::time_util::normalize_ain;
 use crate::db::Database;
@@ -88,52 +90,89 @@ pub(super) fn resolve_scope_climate(
 
 // =============================================================================
 /// Propagates `DIN 4108-2` psychrometrics onto both `sensor_ain` and all `actor_ain` devices.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn enrich_scope_psychrometrics(
     config: &HumidityControlConfig,
     registry: &StateRegistry,
     climate: ScopeClimate,
     base_temp: f64,
-    guard_active: bool,
+    boosting_actors: &HashSet<String>,
     rh_override: Option<f64>,
     rule_active: bool,
+    eff_frsi: f64,
 ) {
     let mut targets = config.actor_ain.clone();
-    if !config.sensor_ain.trim().is_empty() {
+    let sensor_norm = normalize_ain(&config.sensor_ain);
+    if !sensor_norm.is_empty() {
         targets.push(config.sensor_ain.clone());
     }
+    let actor_norms: HashSet<String> = config.actor_ain.iter().map(|a| normalize_ain(a)).collect();
     let scope_rh = rh_override.or_else(|| (climate.1 > 0.0).then_some(climate.1));
     for ain in targets {
-        let Some(dev) = registry.get_device(&ain) else {
-            continue;
-        };
-        let Some(rh) = dev.humidity.or(scope_rh).filter(|&v| v > 0.0) else {
-            continue;
-        };
-        let dev_temp = dev
-            .as_thermostat()
-            .map(|t| t.temperature_current)
-            .or_else(|| dev.as_sensor().and_then(|s| s.temperature_current))
-            .filter(|&t| t > 0.0 && dev.humidity.is_some())
-            .or_else(|| (climate.0 > 0.0).then_some(climate.0));
-        let psych = compute_device_psychrometrics(&DevicePsychrometricsInput {
-            temp_in_c: dev_temp,
-            rel_humidity_in_pct: Some(rh),
-            fallback_target_c: dev.as_thermostat().map(|t| t.temperature_target),
-            temp_base_c: Some(base_temp),
-            temp_out_c: climate.2,
-            abs_out_gm3: climate.3,
-            humidity_threshold: config.humidity_threshold,
-            hysteresis_percent: HUMIDITY_HYSTERESIS_PERCENT,
-            guard_active: guard_active && normalize_ain(&ain) != normalize_ain(&config.sensor_ain),
-            rule_active,
-        });
-        registry.mutate_device(&ain, |d| {
-            if d.humidity.is_none() {
-                d.humidity = Some(rh);
-            }
-            d.apply_psychrometrics(psych);
-        });
+        enrich_single_scope_device(
+            &ain,
+            config,
+            registry,
+            climate,
+            base_temp,
+            scope_rh,
+            (&sensor_norm, &actor_norms, boosting_actors),
+            (rule_active, eff_frsi),
+        );
     }
+}
+
+// =============================================================================
+/// Computes and applies `DIN 4108-2` psychrometrics onto one scope device in `registry`.
+#[allow(clippy::too_many_arguments)]
+fn enrich_single_scope_device(
+    ain: &str,
+    config: &HumidityControlConfig,
+    registry: &StateRegistry,
+    climate: ScopeClimate,
+    base_temp: f64,
+    scope_rh: Option<f64>,
+    (sensor_norm, actor_norms, boosting): (&str, &HashSet<String>, &HashSet<String>),
+    (rule_active, eff_frsi): (bool, f64),
+) {
+    let Some(dev) = registry.get_device(ain) else {
+        return;
+    };
+    let Some(rh) = dev.humidity.or(scope_rh).filter(|&v| v > 0.0) else {
+        return;
+    };
+    let norm = normalize_ain(&dev.ain);
+    let sensor_only =
+        !sensor_norm.is_empty() && norm == sensor_norm && !actor_norms.contains(&norm);
+    let psych = compute_device_psychrometrics(&DevicePsychrometricsInput {
+        temp_in_c: resolve_device_temp(&dev, climate.0),
+        rel_humidity_in_pct: Some(rh),
+        fallback_target_c: dev.as_thermostat().map(|t| t.temperature_target),
+        temp_base_c: Some(base_temp),
+        temp_out_c: climate.2,
+        abs_out_gm3: climate.3,
+        humidity_threshold: config.humidity_threshold,
+        hysteresis_percent: HUMIDITY_HYSTERESIS_PERCENT,
+        guard_active: !sensor_only && boosting.contains(&norm),
+        rule_active,
+        thermal_bridge_frsi: eff_frsi,
+    });
+    let ovr = rule_active.then_some(config.thermal_bridge_frsi).flatten();
+    registry.mutate_device(ain, |d| {
+        d.humidity = d.humidity.or(Some(rh));
+        d.active_thermal_bridge_frsi = ovr;
+        d.apply_psychrometrics(psych);
+    });
+}
+
+// =============================================================================
+/// Resolves effective device indoor temperature (`°C`), falling back to scope `fallback_temp`.
+fn resolve_device_temp(dev: &DeviceState, fallback_temp: f64) -> Option<f64> {
+    dev.as_thermostat()
+        .map(|t| t.temperature_current)
+        .or_else(|| dev.as_sensor().and_then(|s| s.temperature_current))
+        .filter(|&t| t > 0.0 && dev.humidity.is_some())
+        .or_else(|| (fallback_temp > 0.0).then_some(fallback_temp))
 }
 
 // =============================================================================
@@ -196,34 +235,38 @@ pub(super) fn resolve_scope_base_temp(
     config: &HumidityControlConfig,
     registry: &StateRegistry,
     previous_targets: &HashMap<String, f64>,
+    manual_targets: &HashMap<String, (f64, Option<String>)>,
     scheduled_base: Option<f64>,
 ) -> f64 {
     if let Some(sb) = scheduled_base.filter(|&t| t >= MIN_THERMOSTAT_TEMP) {
         return sb;
     }
-    for ain in &config.actor_ain {
-        let key = registry
-            .get_device(ain)
-            .map_or_else(|| normalize_ain(ain), |d| normalize_ain(&d.ain));
-        if let Some(&saved) = previous_targets.get(&key) {
-            return saved;
-        }
-    }
-    for ain in &config.actor_ain {
-        if let Some(t) = registry
-            .get_device(ain)
-            .and_then(|d| d.as_thermostat().map(|t| t.temperature_target))
-            .filter(|&t| t >= MIN_THERMOSTAT_TEMP)
-        {
-            return t;
-        }
-    }
-    SCHEDULE_DEFAULT_COMFORT_TEMP
+    config
+        .actor_ain
+        .iter()
+        .filter_map(|ain| {
+            let dev = registry.get_device(ain);
+            let key = dev
+                .as_ref()
+                .map_or_else(|| normalize_ain(ain), |d| normalize_ain(&d.ain));
+            manual_targets
+                .get(&key)
+                .map(|&(t, _)| t)
+                .or_else(|| previous_targets.get(&key).copied())
+                .or_else(|| {
+                    dev.as_ref()
+                        .and_then(|d| d.as_thermostat().map(|t| t.temperature_target))
+                })
+                .filter(|&t| t >= MIN_THERMOSTAT_TEMP)
+        })
+        .reduce(f64::min)
+        .unwrap_or(SCHEDULE_DEFAULT_COMFORT_TEMP)
 }
 
 // =============================================================================
 /// Resolves `THERMAL_SHIELDING` vs `30 min` `-0.5 °C` `RECOVERY_CHECK` step-down.
 #[must_use]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn compute_stepdown_target(
     config: &HumidityControlConfig,
     registry: &StateRegistry,
@@ -232,6 +275,7 @@ pub(super) fn compute_stepdown_target(
     base_temp: f64,
     t_guard: f64,
     now_ts: f64,
+    eff_frsi: f64,
 ) -> (f64, &'static str) {
     let start_ts = config
         .actor_ain
@@ -250,7 +294,7 @@ pub(super) fn compute_stepdown_target(
     }
     let phi_proj = calculate_projected_base_humidity(climate.0, climate.1, base_temp);
     let wall_rh = climate.2.map_or(0.0, |t_out| {
-        calculate_wall_surface_humidity(base_temp, phi_proj, t_out, DIN_4108_FRSI)
+        calculate_wall_surface_humidity(base_temp, phi_proj, t_out, eff_frsi)
     });
     if wall_rh >= WALL_RH_STEPDOWN_SAFE_PCT {
         return (t_guard, humidity_guard_states::THERMAL_SHIELDING);
@@ -260,6 +304,39 @@ pub(super) fn compute_stepdown_target(
         (((now_ts - start_ts) - dur_sec).max(0.0) / STEP_DOWN_INTERVAL_SECS).floor() as i32 + 1;
     let stepped = (t_guard - f64::from(steps) * STEP_DOWN_DELTA_C).max(base_temp);
     (stepped, humidity_guard_states::RECOVERY_CHECK)
+}
+
+// =============================================================================
+/// Records the live sample, merges recent SQLite rows, and computes 15m/10m climate gradients.
+pub(super) async fn collect_scope_gradients(
+    recent_samples: &mut HashMap<String, Vec<ClimateSample>>,
+    source_ain: &str,
+    config: &HumidityControlConfig,
+    temp_in: f64,
+    rh_in: f64,
+    now_ts: f64,
+    db: &Database,
+) -> ClimateGradients {
+    let key_src = if !source_ain.is_empty() {
+        source_ain
+    } else {
+        config.actor_ain.first().map_or("", String::as_str)
+    };
+    let norm_key = normalize_ain(key_src);
+    let retention = SAMPLE_RETENTION_SECS.max(((HUMIDITY_SUSTAIN_MINUTES + 1) as f64) * 60.0);
+    let cutoff = now_ts - retention;
+    let buf = recent_samples.entry(norm_key).or_default();
+    buf.retain(|s| s.timestamp >= cutoff);
+    buf.push(ClimateSample {
+        timestamp: now_ts,
+        temp_c: temp_in,
+        rh_pct: rh_in,
+    });
+    let mem_copy = buf.clone();
+    let sql_cutoff = now_ts - retention.max(3600.0);
+    let mut combined = load_recent_sql_samples(source_ain, sql_cutoff, now_ts, db).await;
+    combined.extend(mem_copy);
+    compute_climate_gradients(&combined, temp_in, rh_in, config.humidity_threshold, now_ts)
 }
 
 // =============================================================================
@@ -275,25 +352,43 @@ pub(super) async fn load_recent_sql_samples(
     }
     let src = source_ain.to_owned();
     db.run_blocking(move |d| {
-        let Ok(ent) = d.resolve_entity(&src) else {
+        let ent = match d.resolve_entity(&src) {
+            Ok(e) => e,
+            Err(AppError::NotFound(_)) => return Ok(Vec::new()),
+            Err(e) => {
+                let _ = d.log_db_opt::<()>("resolve_entity_climate_samples", Err(e));
+                return Ok(Vec::new());
+            }
+        };
+        let Some(rows) = d.log_db_opt(
+            "load_recent_sql_samples",
+            d.fetch_bounded_history_rows(ent.entity_id, cutoff, now_ts),
+        ) else {
             return Ok(Vec::new());
         };
-        let rows = d.fetch_bounded_history_rows(ent.entity_id, cutoff, now_ts)?;
-        Ok(rows
-            .into_iter()
-            .filter_map(|(ts, m)| {
-                let tc = m.get("temperature_current")?.as_f64()?;
-                let rh = m.get("humidity")?.as_f64()?;
-                (tc > 0.0).then_some(ClimateSample {
-                    timestamp: ts,
-                    temp_c: tc,
-                    rh_pct: rh,
-                })
-            })
-            .collect::<Vec<_>>())
+        Ok(parse_online_climate_samples(rows))
     })
     .await
     .unwrap_or_default()
+}
+
+// =============================================================================
+/// Filters online SQLite snapshots with valid temperature (`> 0 °C`) and humidity into samples.
+fn parse_online_climate_samples(
+    rows: Vec<(f64, serde_json::Map<String, Value>)>,
+) -> Vec<ClimateSample> {
+    rows.into_iter()
+        .filter(|(_, m)| m.get("present").and_then(Value::as_bool) != Some(false))
+        .filter_map(|(ts, m)| {
+            let tc = m.get("temperature_current")?.as_f64()?;
+            let rh = m.get("humidity")?.as_f64()?;
+            (tc > 0.0).then_some(ClimateSample {
+                timestamp: ts,
+                temp_c: tc,
+                rh_pct: rh,
+            })
+        })
+        .collect()
 }
 
 // =============================================================================
@@ -309,26 +404,22 @@ pub(super) fn build_humidity_scope_trace(
     scheduled_base_temp: Option<f64>,
     scope_states: &HashMap<String, &'static str>,
     previous_targets: &HashMap<String, f64>,
+    manual_targets: &HashMap<String, (f64, Option<String>)>,
     boost_set: &HashSet<String>,
+    eff_frsi: f64,
 ) -> Value {
     let mut bound = config.clone();
     bound.actor_ain = targets.to_vec();
     let (src_ain, temp_in, rh_in) = resolve_scope_climate(&bound, registry);
     let (temp_out, _) = outdoor_climate(weather_service);
-    let base_t = resolve_scope_base_temp(&bound, registry, previous_targets, scheduled_base_temp);
-    let skey = build_scope_key(&bound);
-    let t_guard = temp_in.zip(rh_in).map(|(ti, ri)| {
-        calculate_guard_temperature(&GuardTempParams {
-            temp_in_c: ti,
-            rel_humidity_in_pct: ri,
-            temp_base_c: base_t,
-            temp_out_c: temp_out,
-            humidity_threshold: bound.humidity_threshold,
-            hysteresis_percent: HUMIDITY_HYSTERESIS_PERCENT,
-            max_temp_boost_c: bound.max_temp_boost_c,
-            action_temp: HUMIDITY_ACTION_TEMP_CAP,
-        })
-    });
+    let base_t = resolve_scope_base_temp(
+        &bound,
+        registry,
+        previous_targets,
+        manual_targets,
+        scheduled_base_temp,
+    );
+    let t_guard = compute_trace_guard_temp(&bound, (temp_in, rh_in, temp_out), base_t, eff_frsi);
     let s_dev = if !src_ain.is_empty() {
         registry.get_device(&src_ain)
     } else {
@@ -340,23 +431,59 @@ pub(super) fn build_humidity_scope_trace(
         .filter(|n| boost_set.contains(n))
         .collect();
     boosting.sort();
+    let st = scope_states
+        .get(&build_scope_key(&bound))
+        .copied()
+        .unwrap_or(humidity_guard_states::IDLE);
+    let tr = (base_t, t_guard, eff_frsi);
+    format_humidity_trace_json(&bound, is_active, st, tr, s_dev.as_ref(), boosting)
+}
+
+// =============================================================================
+/// Computes the diagnostic `guard_target_temp_c` for `HumidityControl` scope traces.
+fn compute_trace_guard_temp(
+    bound: &HumidityControlConfig,
+    (temp_in, rh_in, temp_out): (Option<f64>, Option<f64>, Option<f64>),
+    base_t: f64,
+    eff_frsi: f64,
+) -> Option<f64> {
+    let (ti, ri) = temp_in.zip(rh_in)?;
+    Some(calculate_guard_temperature(&GuardTempParams {
+        temp_in_c: ti,
+        rel_humidity_in_pct: ri,
+        temp_base_c: base_t,
+        temp_out_c: temp_out,
+        humidity_threshold: bound.humidity_threshold,
+        hysteresis_percent: HUMIDITY_HYSTERESIS_PERCENT,
+        max_temp_boost_c: bound.max_temp_boost_c,
+        action_temp: HUMIDITY_ACTION_TEMP_CAP,
+        thermal_bridge_frsi: eff_frsi,
+    }))
+}
+
+// =============================================================================
+/// Serializes a resolved `HumidityControl` scope evaluation into its diagnostic JSON payload.
+fn format_humidity_trace_json(
+    b: &HumidityControlConfig,
+    is_active: bool,
+    state: &'static str,
+    (base_t, t_guard, eff_frsi): (f64, Option<f64>, f64),
+    s: Option<&DeviceState>,
+    boosting: Vec<String>,
+) -> Value {
     json!({
-        "is_active": is_active,
-        "state": scope_states.get(&skey).copied().unwrap_or(humidity_guard_states::IDLE),
-        "sensor_ain": bound.sensor_ain,
-        "humidity_threshold": bound.humidity_threshold,
+        "is_active": is_active, "state": state, "sensor_ain": b.sensor_ain,
+        "humidity_threshold": b.humidity_threshold,
         "hysteresis_percent": HUMIDITY_HYSTERESIS_PERCENT,
-        "max_temp_boost_c": bound.max_temp_boost_c,
-        "action_temp": HUMIDITY_ACTION_TEMP_CAP,
-        "sustain_minutes": HUMIDITY_SUSTAIN_MINUTES,
-        "duration_minutes": HUMIDITY_DURATION_MINUTES,
-        "base_temp_c": base_t,
-        "guard_target_temp_c": t_guard,
-        "dew_point_c": s_dev.as_ref().and_then(|d| d.dew_point_c),
-        "abs_humidity_gm3": s_dev.as_ref().and_then(|d| d.abs_humidity_gm3),
-        "wall_surface_humidity_pct": s_dev.as_ref().and_then(|d| d.wall_surface_humidity_pct),
-        "projected_base_humidity_pct": s_dev.as_ref().and_then(|d| d.projected_base_humidity_pct),
-        "ventilation_advice": s_dev.as_ref().and_then(|d| d.ventilation_advice.clone()),
+        "max_temp_boost_c": b.max_temp_boost_c, "thermal_bridge_frsi": eff_frsi,
+        "thermal_bridge_frsi_override": b.thermal_bridge_frsi,
+        "action_temp": HUMIDITY_ACTION_TEMP_CAP, "sustain_minutes": HUMIDITY_SUSTAIN_MINUTES,
+        "duration_minutes": HUMIDITY_DURATION_MINUTES, "base_temp_c": base_t,
+        "guard_target_temp_c": t_guard, "dew_point_c": s.and_then(|d| d.dew_point_c),
+        "abs_humidity_gm3": s.and_then(|d| d.abs_humidity_gm3),
+        "wall_surface_humidity_pct": s.and_then(|d| d.wall_surface_humidity_pct),
+        "projected_base_humidity_pct": s.and_then(|d| d.projected_base_humidity_pct),
+        "ventilation_advice": s.and_then(|d| d.ventilation_advice.clone()),
         "boosting_ains": boosting,
     })
 }

@@ -9,7 +9,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::core::domain_constants::automation::weather_defaults::{
-    HOURLY_FORECAST_SLOTS, HOURLY_STEP_HOURS, TIMEZONE, UNKNOWN_WEATHER_CODE, wmo_description,
+    HOURLY_FORECAST_SLOTS, HOURLY_STEP_HOURS, TIMEZONE, UNKNOWN_WEATHER_CODE,
+    WEATHER_MAX_STALE_SECS, wmo_description,
 };
 use crate::core::heating_forecast::ForecastDayInput;
 use crate::core::psychrometrics::{calculate_absolute_humidity, calculate_dew_point};
@@ -126,6 +127,15 @@ impl Default for WeatherSnapshot {
 }
 
 impl WeatherSnapshot {
+    /// Returns `true` when `current` exists and `last_update` is within [`WEATHER_MAX_STALE_SECS`] (`3 h`).
+    #[must_use]
+    pub fn is_fresh(&self, now_ts: f64) -> bool {
+        self.current.is_some()
+            && self
+                .last_update
+                .is_some_and(|ts| ts <= now_ts + 300.0 && (now_ts - ts) <= WEATHER_MAX_STALE_SECS)
+    }
+
     /// Builds the `weather` field (`CurrentWeather | null`) embedded in `GET /api/v1/state`.
     #[must_use]
     pub fn to_state_summary(&self) -> Value {

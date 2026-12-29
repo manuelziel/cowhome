@@ -10,11 +10,20 @@ use std::collections::HashMap;
 use serde_json::Value;
 
 use crate::cli::output::{ColumnAlign, ConsolePrinter};
+use crate::core::building_physics::format_insulation_class_label;
 use crate::core::constants::cli_style::{
     ANSI_CYAN, ANSI_GREEN, ANSI_RED, ANSI_YELLOW, SYM_ERR, SYM_OK,
 };
-use crate::core::domain_constants::hardware::{
-    device_capabilities, device_types, fritz_api::LOW_BATTERY_THRESHOLD,
+use crate::core::domain_constants::{
+    analytics::energy_defaults::{
+        BUDGET_STATUS_EXCEEDED, BUDGET_STATUS_SPIKE_TOLERATED, BUDGET_STATUS_WARNING,
+    },
+    automation::automation_defaults::{
+        ENERGY_GUARD_STATUS_CUTOFF_ACTIVE, ENERGY_GUARD_STATUS_EXCEEDED,
+        ENERGY_GUARD_STATUS_MANUAL_BYPASS, ENERGY_GUARD_STATUS_TREND_WARNING,
+        ENERGY_GUARD_STATUS_WARNING, FROST_RISK_TRIGGER_TEMP_C,
+    },
+    hardware::{device_capabilities, device_types, fritz_api::LOW_BATTERY_THRESHOLD},
 };
 
 /// Column headers used by [`ConsolePrinter::print_table_aligned`] for Smart Home device lists.
@@ -31,8 +40,13 @@ const DEVICE_TABLE_ALIGN: &[ColumnAlign] = &[
 // =============================================================================
 /// Renders 24h Heating Efficiency, Smart Energy, Software Groups, & Smart Home Devices.
 pub fn render_state_section(data: &Value, printer: ConsolePrinter) {
-    render_heating_efficiency_line(data.get("heating_efficiency"), printer);
-    render_energy_summary_line(data.get("energy_summary"), printer);
+    let eff = data.get("heating_efficiency");
+    let en = data.get("energy_summary");
+    render_heating_efficiency_line(eff, printer);
+    render_energy_summary_line(en, printer);
+    let has_prior = eff.is_some_and(|v| v.get("score").is_some())
+        || en.is_some_and(|v| v.get("today_kwh").is_some());
+    render_building_climate_line(data.get("building_climate"), has_prior);
     printer.print_subsection("Smart Home Devices");
     let Some(devices) = data.get("devices").and_then(Value::as_array) else {
         eprintln!("  No devices found in Digital Twin.");
@@ -52,6 +66,20 @@ pub fn render_state_section(data: &Value, printer: ConsolePrinter) {
     if !ungrouped.is_empty() {
         eprintln!("  {}", printer.colorize("Standalone Devices:", ANSI_GREEN));
         render_device_table(&ungrouped, printer);
+    }
+}
+
+// =============================================================================
+/// Renders the house-wide `DIN 4108-2` building insulation / `f_Rsi` summary line when present.
+fn render_building_climate_line(bc_opt: Option<&Value>, has_prior: bool) {
+    let Some(bc) = bc_opt else {
+        return;
+    };
+    if let Some(frsi) = bc.get("thermal_bridge_frsi").and_then(Value::as_f64) {
+        let cls = str_or_default(bc, "building_insulation_class", "standard_din");
+        let label = format_insulation_class_label(cls);
+        let lead = if has_prior { "" } else { "\n" };
+        eprintln!("{lead}  Thermal bridge f_Rsi: {frsi:.2} ({label})");
     }
 }
 
@@ -98,9 +126,31 @@ fn render_energy_summary_line(en_opt: Option<&Value>, printer: ConsolePrinter) {
         f64_or_zero(en, "projected_month_cost_eur"),
     );
     let badge = printer.colorize(&format!("{SYM_OK} {pw} W"), ANSI_GREEN);
+    let budget_sfx = format_house_budget_suffix(en.get("budget"), printer);
     eprintln!(
-        "  Smart Energy:       {badge} · Today {tk} kWh ({te:.2} €) · 30d {mk} kWh ({me:.2} €) · Forecast {pm} kWh ({pe:.2} €)"
+        "  Smart Energy:       {badge} · Today {tk} kWh ({te:.2} €) · 30d {mk} kWh ({me:.2} €) · Forecast {pm} kWh ({pe:.2} €){budget_sfx}"
     );
+}
+
+// =============================================================================
+/// Formats the optional dynamic annual budget suffix (`ANSI/ISA-18.2` symbol + label) for CLI.
+fn format_house_budget_suffix(budget_opt: Option<&Value>, printer: ConsolePrinter) -> String {
+    let Some(b) = budget_opt.filter(|v| f64_or_zero(v, "annual_budget_kwh") > 0.0) else {
+        return String::new();
+    };
+    let allow = f64_or_zero(b, "dynamic_daily_allowance_kwh");
+    match str_or_default(b, "budget_status", "") {
+        BUDGET_STATUS_EXCEEDED => {
+            let txt = format!("{SYM_ERR} Budget {allow} kWh/d [EXCEEDED]");
+            format!(" · {}", printer.colorize(&txt, ANSI_RED))
+        }
+        BUDGET_STATUS_WARNING => {
+            let txt = format!("{SYM_ERR} Budget {allow} kWh/d [WARN]");
+            format!(" · {}", printer.colorize(&txt, ANSI_YELLOW))
+        }
+        BUDGET_STATUS_SPIKE_TOLERATED => format!(" · Budget {allow} kWh/d (spike ok)"),
+        _ => format!(" · Budget {allow} kWh/d"),
+    }
 }
 
 // =============================================================================
@@ -148,18 +198,8 @@ fn render_device_group(gid: &str, members: &[&Value], printer: ConsolePrinter) {
 /// Builds `Pre-Heat` / `Guard active` badge suffix for a Room Group header.
 fn format_group_badges(members: &[&Value], fallback_target: f64) -> String {
     let mut badges = Vec::new();
-    if let Some(pre) = members
-        .iter()
-        .copied()
-        .find(|m| m.get("preheat_active").and_then(Value::as_bool) == Some(true))
-    {
-        badges.push(format_preheat_badge(pre, fallback_target));
-    } else if let Some(reason) = members
-        .iter()
-        .find_map(|m| m.get("preheat_paused_reason").and_then(Value::as_str))
-        .filter(|s| !s.is_empty())
-    {
-        badges.push(format!("Pre-Heat paused: {reason}"));
+    if let Some(b) = resolve_group_preheat_badge(members, fallback_target) {
+        badges.push(b);
     }
     if members
         .iter()
@@ -167,11 +207,34 @@ fn format_group_badges(members: &[&Value], fallback_target: f64) -> String {
     {
         badges.push(format!("{SYM_ERR} Guard active"));
     }
+    if members.iter().any(|m| {
+        m.get("energy_guard_status").and_then(Value::as_str)
+            == Some(ENERGY_GUARD_STATUS_CUTOFF_ACTIVE)
+    }) {
+        badges.push(format!("{SYM_ERR} Energy cutoff [CUTOFF]"));
+    }
     if badges.is_empty() {
         String::new()
     } else {
         format!(" · {}", badges.join(" · "))
     }
+}
+
+// =============================================================================
+/// Resolves an active or paused `Pre-Heat` badge across group `members`.
+fn resolve_group_preheat_badge(members: &[&Value], fallback_target: f64) -> Option<String> {
+    if let Some(pre) = members
+        .iter()
+        .copied()
+        .find(|m| m.get("preheat_active").and_then(Value::as_bool) == Some(true))
+    {
+        return Some(format_preheat_badge(pre, fallback_target));
+    }
+    members
+        .iter()
+        .find_map(|m| m.get("preheat_paused_reason").and_then(Value::as_str))
+        .filter(|s| !s.is_empty())
+        .map(|r| format!("Pre-Heat paused: {r}"))
 }
 
 // =============================================================================
@@ -259,13 +322,18 @@ fn append_thermostat_mode_badges(
     {
         parts.push(format!("Pre-Heat paused: {r}"));
     }
+    if dev.get("present").and_then(Value::as_bool) != Some(false)
+        && dev.get("window_open").and_then(Value::as_bool) == Some(true)
+    {
+        parts.push(printer.colorize(&format!("{SYM_ERR} Window open [WARN]"), ANSI_YELLOW));
+    }
     if dev.get("humidity_guard_active").and_then(Value::as_bool) == Some(true) {
         parts.push(printer.colorize(&format!("{SYM_ERR} Guard active"), ANSI_YELLOW));
     }
 }
 
 // =============================================================================
-/// Appends `Hum`, low-battery warning (`<= 20%` only), and valve fault badges onto `parts`.
+/// Appends `Hum`, low-battery warning (`<= 20%` only), frost-risk, & valve fault badges onto `parts`.
 fn append_climate_and_anomaly_badges(
     dev: &Value,
     parts: &mut Vec<String>,
@@ -276,6 +344,7 @@ fn append_climate_and_anomaly_badges(
     {
         parts.push(format!("{h}% RH"));
     }
+    append_frost_risk_if_needed(dev, parts, printer);
     append_low_battery_if_needed(dev, parts, printer);
     if dev.get("error_code").and_then(Value::as_i64).unwrap_or(0) > 0 {
         let desc = str_or_default(dev, "error_description", "Valve fault");
@@ -291,8 +360,42 @@ fn format_switch_metrics(dev: &Value, printer: ConsolePrinter) -> String {
     if pw != 0.0 || has_capability(dev, device_capabilities::POWER_METER) {
         parts.push(format!("{pw} W"));
     }
+    append_switch_guard_badge(dev, &mut parts, printer);
     append_low_battery_if_needed(dev, &mut parts, printer);
     parts.join(" · ")
+}
+
+// =============================================================================
+/// Appends symbol- and severity-paired `EnergyGuard` badges onto `switch` metrics (`NO_COLOR`-safe).
+fn append_switch_guard_badge(dev: &Value, parts: &mut Vec<String>, printer: ConsolePrinter) {
+    let Some(st) = dev.get("energy_guard_status").and_then(Value::as_str) else {
+        return;
+    };
+    let tk = f64_or_zero(dev, "today_kwh");
+    let mk = f64_or_zero(dev, "max_daily_kwh");
+    let (label, color) = match st {
+        ENERGY_GUARD_STATUS_CUTOFF_ACTIVE => (
+            format!("{SYM_ERR} Cutoff ({tk}/{mk} kWh) [CUTOFF]"),
+            ANSI_RED,
+        ),
+        ENERGY_GUARD_STATUS_MANUAL_BYPASS => (
+            format!("{SYM_ERR} Bypass ({tk}/{mk} kWh) [BYPASS]"),
+            ANSI_YELLOW,
+        ),
+        ENERGY_GUARD_STATUS_EXCEEDED => (
+            format!("{SYM_ERR} Limit {tk}/{mk} kWh [EXCEEDED]"),
+            ANSI_YELLOW,
+        ),
+        ENERGY_GUARD_STATUS_TREND_WARNING => {
+            (format!("{SYM_ERR} Trend rising [WARN]"), ANSI_YELLOW)
+        }
+        ENERGY_GUARD_STATUS_WARNING => (
+            format!("{SYM_ERR} Near limit ({tk}/{mk} kWh) [WARN]"),
+            ANSI_YELLOW,
+        ),
+        _ => return,
+    };
+    parts.push(printer.colorize(&label, color));
 }
 
 // =============================================================================
@@ -327,13 +430,36 @@ fn format_sensor_or_router_metrics(dev: &Value, printer: ConsolePrinter) -> Stri
     {
         parts.push(format!("{h}% RH"));
     }
+    append_frost_risk_if_needed(dev, &mut parts, printer);
     append_low_battery_if_needed(dev, &mut parts, printer);
     parts.join(" · ")
 }
 
 // =============================================================================
-/// Emits `✗ Low battery X%` only when `battery_low == true` or `battery_level <= 20%`.
+/// Emits `✗ Frost risk [ERR]` on online indoor thermostats/sensors when `0 < temp <= 10.0 °C`.
+fn append_frost_risk_if_needed(dev: &Value, parts: &mut Vec<String>, printer: ConsolePrinter) {
+    if dev.get("present").and_then(Value::as_bool) == Some(false) {
+        return;
+    }
+    let dtype = str_or_default(dev, "device_type", "");
+    if !matches!(dtype, device_types::THERMOSTAT | device_types::SENSOR) {
+        return;
+    }
+    if dev
+        .get("temperature_current")
+        .and_then(Value::as_f64)
+        .is_some_and(|t| t > 0.0 && t <= FROST_RISK_TRIGGER_TEMP_C)
+    {
+        parts.push(printer.colorize(&format!("{SYM_ERR} Frost risk [ERR]"), ANSI_RED));
+    }
+}
+
+// =============================================================================
+/// Emits `✗ Low battery X%` only on online devices when `battery_low == true` or `battery_level <= 20%`.
 fn append_low_battery_if_needed(dev: &Value, parts: &mut Vec<String>, printer: ConsolePrinter) {
+    if dev.get("present").and_then(Value::as_bool) == Some(false) {
+        return;
+    }
     let low_flag = dev.get("battery_low").and_then(Value::as_bool) == Some(true);
     let bat_opt = dev.get("battery_level").and_then(Value::as_i64);
     match (low_flag, bat_opt) {

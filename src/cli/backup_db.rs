@@ -15,12 +15,21 @@ use crate::core::config::{AppConfig, resolve_database_path};
 use crate::core::constants::app_meta::{SOFTWARE_NAME, VERSION};
 use crate::core::domain_constants::{
     analytics::energy_defaults::{
-        BACKUP_BASE_FEE_KEYS as BASE_FEE_KEYS, BACKUP_PRICE_KEYS as PRICE_KEYS,
-        DEFAULT_BASE_FEE_EUR_PER_MONTH, DEFAULT_PRICE_EUR_PER_KWH, SETTING_KEY_BASE_FEE,
-        SETTING_KEY_PRICE,
+        ANNUAL_BUDGET_KEYS, BACKUP_BASE_FEE_KEYS as BASE_FEE_KEYS, BACKUP_PRICE_KEYS as PRICE_KEYS,
+        BILLING_START_DATE_KEYS, BUDGET_TOLERANCE_KEYS, DEFAULT_ANNUAL_BUDGET_KWH,
+        DEFAULT_BASE_FEE_EUR_PER_MONTH, DEFAULT_BILLING_START_DATE, DEFAULT_BUDGET_TOLERANCE_PCT,
+        DEFAULT_PRICE_EUR_PER_KWH, SETTING_KEY_ANNUAL_BUDGET_KWH, SETTING_KEY_BASE_FEE,
+        SETTING_KEY_BILLING_START_DATE, SETTING_KEY_BUDGET_TOLERANCE_PCT, SETTING_KEY_PRICE,
     },
-    automation::automation_identifiers::{
-        HEATING_SCHEDULE, SCOPE_DEVICE, SCOPE_GLOBAL, SCOPE_GROUP,
+    automation::{
+        automation_identifiers::{
+            ENERGY_GUARD, HEATING_SCHEDULE, SCOPE_DEVICE, SCOPE_GLOBAL, SCOPE_GROUP,
+        },
+        psychrometrics::{
+            DIN_4108_FRSI, INSULATION_CLASS_KEYS, INSULATION_CLASS_STANDARD_DIN,
+            SETTING_KEY_BUILDING_INSULATION_CLASS, SETTING_KEY_THERMAL_BRIDGE_FRSI,
+            THERMAL_BRIDGE_FRSI_KEYS,
+        },
     },
 };
 use crate::core::error::{AppError, AppResult};
@@ -87,9 +96,16 @@ fn collect_db_backup_sections(db: &Database, exported_at: &str) -> AppResult<Val
     let dev_auto = serialize_sorted_value_map(db.get_all_device_scope_configs()?);
     let groups = db.get_all_software_groups()?;
     let names = serialize_sorted_str_map(db.get_all_custom_names()?);
+    let budget_cfg = db.get_energy_budget_config();
+    let ins_cfg = db.get_building_insulation_config();
     let settings = json!({
         SETTING_KEY_PRICE: db.get_electricity_price(),
         SETTING_KEY_BASE_FEE: db.get_electricity_base_fee(),
+        SETTING_KEY_ANNUAL_BUDGET_KWH: budget_cfg.annual_budget_kwh,
+        SETTING_KEY_BILLING_START_DATE: budget_cfg.billing_start_date,
+        SETTING_KEY_BUDGET_TOLERANCE_PCT: budget_cfg.budget_tolerance_percent,
+        SETTING_KEY_BUILDING_INSULATION_CLASS: ins_cfg.building_insulation_class,
+        SETTING_KEY_THERMAL_BRIDGE_FRSI: ins_cfg.thermal_bridge_frsi,
     });
     Ok(json!({
         "export_info": {
@@ -121,6 +137,11 @@ fn empty_backup_document(exported_at: &str) -> Value {
         "system_settings": {
             SETTING_KEY_PRICE: DEFAULT_PRICE_EUR_PER_KWH,
             SETTING_KEY_BASE_FEE: DEFAULT_BASE_FEE_EUR_PER_MONTH,
+            SETTING_KEY_ANNUAL_BUDGET_KWH: DEFAULT_ANNUAL_BUDGET_KWH,
+            SETTING_KEY_BILLING_START_DATE: DEFAULT_BILLING_START_DATE,
+            SETTING_KEY_BUDGET_TOLERANCE_PCT: DEFAULT_BUDGET_TOLERANCE_PCT,
+            SETTING_KEY_BUILDING_INSULATION_CLASS: INSULATION_CLASS_STANDARD_DIN,
+            SETTING_KEY_THERMAL_BRIDGE_FRSI: DIN_4108_FRSI,
         },
     })
 }
@@ -320,6 +341,9 @@ fn import_scope_automations(
     ordered.sort_by_key(|&(feat, _)| u8::from(feat == HEATING_SCHEDULE));
 
     for (feat, payload) in ordered {
+        if scope_type == SCOPE_GLOBAL && feat == ENERGY_GUARD {
+            continue;
+        }
         let Some(p_obj) = payload.as_object() else {
             continue;
         };
@@ -347,7 +371,7 @@ fn scope_feature_already_configured(existing: &Value, feat: &str) -> bool {
     };
     cfg_obj
         .iter()
-        .any(|(k, v)| k != "preheat_enabled" || v.as_bool() == Some(true))
+        .any(|(k, v)| !v.is_null() && (k != "preheat_enabled" || v.as_bool() == Some(true)))
 }
 
 // =============================================================================
@@ -391,6 +415,45 @@ fn import_system_settings(db: &Database, raw_settings: &Value, overwrite: bool) 
         && (overwrite || !setting_row_exists(db, SETTING_KEY_BASE_FEE)?)
     {
         db.set_electricity_base_fee(fee_val, None)?;
+    }
+    if let Some(val) = first_present_value(map, ANNUAL_BUDGET_KEYS)
+        && (overwrite || !setting_row_exists(db, SETTING_KEY_ANNUAL_BUDGET_KWH)?)
+    {
+        db.set_annual_budget_kwh(val, None)?;
+    }
+    if let Some(val) = first_present_value(map, BILLING_START_DATE_KEYS)
+        && (overwrite || !setting_row_exists(db, SETTING_KEY_BILLING_START_DATE)?)
+    {
+        db.set_billing_start_date(val, None)?;
+    }
+    if let Some(val) = first_present_value(map, BUDGET_TOLERANCE_KEYS)
+        && (overwrite || !setting_row_exists(db, SETTING_KEY_BUDGET_TOLERANCE_PCT)?)
+    {
+        db.set_budget_tolerance_percent(val, None)?;
+    }
+    import_building_insulation_settings(db, map, overwrite)?;
+    Ok(())
+}
+
+// =============================================================================
+/// Imports building insulation class and `DIN 4108-2` `f_Rsi` into `system_settings`.
+///
+/// # Errors
+/// Returns [`AppError`] on invalid insulation class, bounds, or SQLite failure.
+fn import_building_insulation_settings(
+    db: &Database,
+    map: &Map<String, Value>,
+    overwrite: bool,
+) -> AppResult<()> {
+    let cls_val = first_present_value(map, INSULATION_CLASS_KEYS);
+    let frsi_val = first_present_value(map, THERMAL_BRIDGE_FRSI_KEYS);
+    if cls_val.is_none() && frsi_val.is_none() {
+        return Ok(());
+    }
+    let exists = setting_row_exists(db, SETTING_KEY_THERMAL_BRIDGE_FRSI)?
+        || setting_row_exists(db, SETTING_KEY_BUILDING_INSULATION_CLASS)?;
+    if overwrite || !exists {
+        db.set_building_insulation(cls_val, frsi_val, None)?;
     }
     Ok(())
 }

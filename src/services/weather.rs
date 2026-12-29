@@ -17,9 +17,12 @@ use crate::core::config::WeatherConfig;
 use crate::core::constants::service_defaults::{
     DEFAULT_MAX_RETRIES, WORKER_MIN_SLEEP_SECS, WORKER_STARTUP_DELAY_SECS,
 };
-use crate::core::domain_constants::automation::weather_defaults::{
-    BASE_URL, CURRENT_VARS, DAILY_VARS, HOURLY_VARS, REQUEST_TIMEOUT_SECS, TIMEZONE, TIMEZONE_AUTO,
-    UPDATE_INTERVAL_SECS,
+use crate::core::domain_constants::{
+    automation::weather_defaults::{
+        BASE_URL, CURRENT_VARS, DAILY_VARS, HOURLY_VARS, REQUEST_TIMEOUT_SECS, TIMEZONE,
+        TIMEZONE_AUTO, UPDATE_INTERVAL_SECS, WEATHER_MAX_STALE_SECS,
+    },
+    hardware::special_devices::WEATHER_AIN,
 };
 use crate::core::error::{AppError, AppResult};
 use crate::core::logger::Logger;
@@ -63,7 +66,7 @@ impl WeatherService {
             .build()
             .map_err(|e| AppError::Service(format!("Failed building Weather HTTP client: {e}")))?;
         let init_tz = initial_timezone_name(&config.timezone, &logger);
-        let snap = WeatherSnapshot {
+        let mut snap = WeatherSnapshot {
             status: String::from("unknown"),
             timezone: init_tz,
             last_update: None,
@@ -71,6 +74,14 @@ impl WeatherService {
             hourly: Vec::new(),
             daily: Vec::new(),
         };
+        if let Some(ref database) = db {
+            rehydrate_fresh_weather_from_db(database, &mut snap, now_epoch_f64());
+        }
+        if snap.current.is_some()
+            && let Some(ref reg) = registry
+        {
+            reg.set_weather(Some(snap.clone()));
+        }
         Ok(Self {
             http,
             config: RwLock::new(config),
@@ -92,16 +103,30 @@ impl WeatherService {
         }
     }
 
-    /// Returns a cloned copy of the latest [`WeatherSnapshot`].
+    /// Returns a cloned copy of the latest [`WeatherSnapshot`], pruning stale (`> 3 h`) data.
     #[must_use]
     pub fn get_snapshot(&self) -> WeatherSnapshot {
-        self.snapshot.read().map(|g| g.clone()).unwrap_or_default()
+        let mut snap = self.snapshot.read().map(|g| g.clone()).unwrap_or_default();
+        if !snap.is_fresh(now_epoch_f64()) {
+            if snap.status == "online" {
+                snap.status = String::from("stale");
+            }
+            snap.current = None;
+            snap.hourly.clear();
+            snap.daily.clear();
+        }
+        snap
     }
 
-    /// Returns a cloned copy of the latest [`CurrentWeather`], if available.
+    /// Returns a cloned copy of the latest fresh [`CurrentWeather`] (`<= 3 h`), or `None` if stale.
     #[must_use]
     pub fn get_current_weather(&self) -> Option<CurrentWeather> {
-        self.snapshot.read().ok().and_then(|g| g.current.clone())
+        let now_ts = now_epoch_f64();
+        self.snapshot
+            .read()
+            .ok()
+            .filter(|g| g.is_fresh(now_ts))
+            .and_then(|g| g.current.clone())
     }
 
     /// Returns the operational status token (`"online"`, `"loading"`, `"error"`, `"unknown"`).
@@ -296,10 +321,16 @@ impl WeatherService {
         }
     }
 
-    /// Updates `snapshot.status` atomically.
+    /// Updates `snapshot.status` atomically and mirrors it onto `StateRegistry`.
     fn set_status(&self, status: &str) {
-        if let Ok(mut guard) = self.snapshot.write() {
+        let updated = if let Ok(mut guard) = self.snapshot.write() {
             guard.status = status.to_owned();
+            Some(guard.clone())
+        } else {
+            None
+        };
+        if let (Some(snap), Some(reg)) = (updated, &self.registry) {
+            reg.set_weather(Some(snap));
         }
     }
 
@@ -316,6 +347,31 @@ impl WeatherService {
             return cand.to_owned();
         }
         self.get_timezone_name()
+    }
+}
+
+// =============================================================================
+/// Rehydrates `WEATHER_01` from SQLite into `snap` only when younger than [`WEATHER_MAX_STALE_SECS`].
+fn rehydrate_fresh_weather_from_db(db: &Database, snap: &mut WeatherSnapshot, now_ts: f64) {
+    let Some((map, ts)) = db
+        .log_db_opt(
+            "rehydrate_weather_snapshot",
+            db.get_latest_state_snapshot(WEATHER_AIN),
+        )
+        .flatten()
+    else {
+        return;
+    };
+    if ts > now_ts + 300.0 || (now_ts - ts) > WEATHER_MAX_STALE_SECS {
+        return;
+    }
+    if let Ok(mut cur) = serde_json::from_value::<CurrentWeather>(serde_json::Value::Object(map))
+        && cur.temperature.is_some()
+    {
+        cur.enrich_psychrometrics();
+        snap.status = String::from("online");
+        snap.last_update = Some(ts);
+        snap.current = Some(cur);
     }
 }
 

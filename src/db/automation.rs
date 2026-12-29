@@ -11,16 +11,15 @@ use serde_json::{Map, Value, json};
 
 use super::Database;
 use super::automation_sql::{
-    UpsertParams, default_scope_feature_map, execute_feature_upsert_on, extract_active_flag,
-    extract_feature_ts, fetch_scope_feature_cfg_on, harmonize_scope_preheat, load_scope_configs_on,
-    order_batch_features, parse_automation_row,
+    UpsertParams, default_scope_feature_map, execute_feature_upsert_on, fetch_scope_feature_cfg_on,
+    harmonize_scope_preheat, load_scope_configs_on, parse_automation_row,
 };
 use crate::core::domain_constants::{
     automation::{
         automation_defaults::{SCHEDULE_DEFAULT_COMFORT_TEMP, SCHEDULE_DEFAULT_ECO_TEMP},
         automation_identifiers::{
-            HEATING_SCHEDULE, KEY_COMFORT_TEMP, KEY_ECO_TEMP, SCOPE_DEVICE, SCOPE_GLOBAL,
-            SCOPE_GROUP, VACATION_MODE, WEATHER_SMART_HEATING,
+            ENERGY_GUARD, HEATING_SCHEDULE, KEY_COMFORT_TEMP, KEY_ECO_TEMP, SCOPE_DEVICE,
+            SCOPE_GLOBAL, SCOPE_GROUP, VACATION_MODE, WEATHER_SMART_HEATING,
         },
     },
     hardware::special_devices::GROUP_ID_PREFIX,
@@ -29,6 +28,7 @@ use crate::core::error::{AppError, AppResult};
 use crate::core::heating_forecast::RuleSnapshot;
 use crate::core::time_util::{build_automation_lww_key, normalize_ain, now_epoch_f64};
 use crate::models::automation::{AutomationScope, normalize_feature_name};
+use crate::models::energy_guard::{extract_active_flag, extract_feature_ts, order_batch_features};
 use crate::models::group::{format_group_id, parse_group_id};
 
 /// Tolerance when comparing existing slot temperatures against the previous `comfort_temp`.
@@ -65,7 +65,7 @@ impl Database {
         Ok((parsed.scope_type, parsed.scope_id))
     }
 
-    /// Fetches all 7 automation feature configs (`feature -> {is_active, config}`) for a scope.
+    /// Fetches all 8 automation feature configs (`feature -> {is_active, config}`) for a scope.
     ///
     /// # Errors
     /// Returns [`AppError::Validation`], [`AppError::Conflict`], or [`AppError::Database`].
@@ -124,6 +124,7 @@ impl Database {
         if is_active.is_none() && config.is_none() {
             return Ok(true);
         }
+        validate_energy_guard_scope(canonical, &norm_type, is_active, config)?;
         let eff_ts = effective_ts.unwrap_or_else(now_epoch_f64);
         let lww_key = build_automation_lww_key(&norm_type, &norm_id, canonical);
         if self.is_lww_stale(std::slice::from_ref(&lww_key), eff_ts) {
@@ -158,55 +159,56 @@ impl Database {
         batch_ts: Option<f64>,
     ) -> AppResult<bool> {
         let (norm_type, norm_id) = self.resolve_automation_scope(scope_type, scope_id)?;
-        let mut normalized: Vec<(&'static str, &Map<String, Value>)> =
-            Vec::with_capacity(configs.len());
-        for (raw_name, val) in configs {
-            let canon = normalize_feature_name(raw_name).ok_or_else(|| {
-                AppError::Validation(format!("Unknown automation feature: {raw_name}"))
-            })?;
-            let obj = val.as_object().ok_or_else(|| {
-                AppError::Validation(format!("Configuration for '{raw_name}' must be an object"))
-            })?;
-            normalized.push((canon, obj));
-        }
+        let mut normalized = validate_batch_feature_entries(configs, &norm_type)?;
         let eff_batch_ts = batch_ts.unwrap_or_else(now_epoch_f64);
         let current = self.with_conn(|conn| load_scope_configs_on(conn, &norm_type, &norm_id))?;
         order_batch_features(&mut normalized, &current);
+        let (any_stale, applied) =
+            self.execute_batch_upserts(&normalized, &norm_type, &norm_id, eff_batch_ts)?;
+        for (key, ts) in applied {
+            self.record_lww_mutation(&[key], ts);
+        }
+        Ok(!any_stale)
+    }
 
+    /// Runs ordered batch feature upserts inside a single SQLite transaction.
+    fn execute_batch_upserts(
+        &self,
+        normalized: &[(&'static str, &Map<String, Value>)],
+        norm_type: &str,
+        norm_id: &str,
+        eff_batch_ts: f64,
+    ) -> AppResult<(bool, Vec<(String, f64)>)> {
         let mut any_stale = false;
-        let mut applied_mutations: Vec<(String, f64)> = Vec::new();
+        let mut applied: Vec<(String, f64)> = Vec::new();
         self.with_tx(|tx| {
-            for &(canon, data) in &normalized {
+            for &(canon, data) in normalized {
                 let feat_ts = extract_feature_ts(data, eff_batch_ts)?;
-                let is_active = extract_active_flag(data);
-                let cfg_opt = data.get("config");
+                let (is_active, cfg_opt) = (extract_active_flag(data), data.get("config"));
                 if is_active.is_none() && cfg_opt.is_none() {
                     continue;
                 }
-                let lww_key = build_automation_lww_key(&norm_type, &norm_id, canon);
+                let lww_key = build_automation_lww_key(norm_type, norm_id, canon);
                 if self.is_lww_stale(std::slice::from_ref(&lww_key), feat_ts) {
                     any_stale = true;
                     continue;
                 }
                 let p = UpsertParams {
                     feature: canon,
-                    scope_type: &norm_type,
-                    scope_id: &norm_id,
+                    scope_type: norm_type,
+                    scope_id: norm_id,
                     is_active,
                     config: cfg_opt,
                     eff_ts: feat_ts,
                 };
                 if let Some(mk) = execute_feature_upsert_on(tx, &p)? {
-                    applied_mutations.push((mk, feat_ts));
+                    applied.push((mk, feat_ts));
                 }
-                applied_mutations.push((lww_key, feat_ts));
+                applied.push((lww_key, feat_ts));
             }
             Ok(())
         })?;
-        for (key, ts) in applied_mutations {
-            self.record_lww_mutation(&[key], ts);
-        }
-        Ok(!any_stale)
+        Ok((any_stale, applied))
     }
 
     /// Loads all `device`-scoped automation rules mapped by space-normalized AIN.
@@ -441,4 +443,48 @@ fn global_affects_ain(config: &Value, norm_ain: &str) -> bool {
     arr.iter()
         .filter_map(Value::as_str)
         .any(|s| normalize_ain(s) == norm_ain)
+}
+
+// =============================================================================
+/// Rejects `EnergyGuard` activation or configuration on `scope = global`.
+fn validate_energy_guard_scope(
+    canonical: &str,
+    norm_type: &str,
+    is_active: Option<bool>,
+    config: Option<&Value>,
+) -> AppResult<()> {
+    if canonical == ENERGY_GUARD
+        && norm_type == SCOPE_GLOBAL
+        && (is_active == Some(true) || config.is_some())
+    {
+        return Err(AppError::Validation(
+            "EnergyGuard is only supported on 'device' or 'group' scopes (not 'global')".into(),
+        ));
+    }
+    Ok(())
+}
+
+// =============================================================================
+/// Validates feature names, object shapes, and `EnergyGuard` scope rules in a batch update.
+fn validate_batch_feature_entries<'a>(
+    configs: &'a Map<String, Value>,
+    norm_type: &str,
+) -> AppResult<Vec<(&'static str, &'a Map<String, Value>)>> {
+    let mut normalized = Vec::with_capacity(configs.len());
+    for (raw_name, val) in configs {
+        let canon = normalize_feature_name(raw_name).ok_or_else(|| {
+            AppError::Validation(format!("Unknown automation feature: {raw_name}"))
+        })?;
+        let obj = val.as_object().ok_or_else(|| {
+            AppError::Validation(format!("Configuration for '{raw_name}' must be an object"))
+        })?;
+        validate_energy_guard_scope(
+            canon,
+            norm_type,
+            extract_active_flag(obj),
+            obj.get("config"),
+        )?;
+        normalized.push((canon, obj));
+    }
+    Ok(normalized)
 }

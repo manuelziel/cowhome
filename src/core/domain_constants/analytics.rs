@@ -23,6 +23,9 @@ pub mod history_defaults {
 
     /// Maximum silence interval (`30` minutes) before a heartbeat snapshot is written.
     pub const HEARTBEAT_INTERVAL_SECS: f64 = 1800.0;
+    /// Maximum tolerated gap (`40` minutes = `30 min` heartbeat + `10 min` grace) across
+    /// consecutive `state_history` rows before assuming daemon downtime or telemetry loss.
+    pub const MAX_TELEMETRY_CONTINUITY_GAP_SECS: f64 = HEARTBEAT_INTERVAL_SECS + 600.0;
     /// Minimum suppressed gap (`120 s`) triggering a pre-edge step-before anchor point.
     pub const PRE_EDGE_MIN_GAP_SECS: f64 = 120.0;
     /// Floating-point epsilon preventing rounding jitter near deadband boundaries.
@@ -259,4 +262,55 @@ pub mod energy_defaults {
     pub const BACKUP_PRICE_KEYS: &[&str] = &[SETTING_KEY_PRICE, "tariff_eur_per_kwh"];
     /// Accepted monthly base-fee keys in imported SQLite `system_settings` backup objects.
     pub const BACKUP_BASE_FEE_KEYS: &[&str] = &[SETTING_KEY_BASE_FEE, "monthly_base_fee"];
+
+    /// `system_settings` key storing annual house electricity budget (`kWh/year`, `0.0` = disabled).
+    pub const SETTING_KEY_ANNUAL_BUDGET_KWH: &str = "annual_budget_kwh";
+    /// Default annual house electricity budget (`0.0 kWh/year` = disabled).
+    pub const DEFAULT_ANNUAL_BUDGET_KWH: f64 = 0.0;
+    /// Minimum allowed annual house electricity budget (`0.0 kWh/year`).
+    pub const MIN_ANNUAL_BUDGET_KWH: f64 = 0.0;
+    /// Maximum allowed annual house electricity budget (`100_000.0 kWh/year`).
+    pub const MAX_ANNUAL_BUDGET_KWH: f64 = 100_000.0;
+    /// `system_settings` key storing billing-year start date (`MM-DD`).
+    pub const SETTING_KEY_BILLING_START_DATE: &str = "billing_start_date";
+    /// Default billing-year start date (`01-01`).
+    pub const DEFAULT_BILLING_START_DATE: &str = "01-01";
+    /// `system_settings` key storing budget tolerance percentage (`%`).
+    pub const SETTING_KEY_BUDGET_TOLERANCE_PCT: &str = "budget_tolerance_percent";
+    /// Default budget tolerance percentage (`20.0 %`).
+    pub const DEFAULT_BUDGET_TOLERANCE_PCT: f64 = 20.0;
+    /// Minimum allowed budget tolerance percentage (`1.0 %`).
+    pub const MIN_BUDGET_TOLERANCE_PCT: f64 = 1.0;
+    /// Maximum allowed budget tolerance percentage (`200.0 %`).
+    pub const MAX_BUDGET_TOLERANCE_PCT: f64 = 200.0;
+
+    /// Accepted JSON request & backup keys for annual electricity budget (`kWh/year`).
+    pub const ANNUAL_BUDGET_KEYS: &[&str] = &[
+        SETTING_KEY_ANNUAL_BUDGET_KWH,
+        "yearly_budget_kwh",
+        "max_annual_kwh",
+    ];
+    /// Accepted JSON request & backup keys for billing-year start date (`MM-DD`).
+    pub const BILLING_START_DATE_KEYS: &[&str] = &[
+        SETTING_KEY_BILLING_START_DATE,
+        "budget_start_date",
+        "billing_period_start",
+    ];
+    /// Accepted JSON request & backup keys for budget tolerance percentage (`%`).
+    pub const BUDGET_TOLERANCE_KEYS: &[&str] = &[
+        SETTING_KEY_BUDGET_TOLERANCE_PCT,
+        "tolerance_percent",
+        "trend_tolerance_percent",
+    ];
+
+    /// House annual energy budget is disabled (`annual_budget_kwh <= 0.0`).
+    pub const BUDGET_STATUS_DISABLED: &str = "disabled";
+    /// House energy consumption and 7-day trend are within dynamic allowance.
+    pub const BUDGET_STATUS_OK: &str = "ok";
+    /// Single-day spike exceeds dynamic allowance but stays within cushion/trend tolerance.
+    pub const BUDGET_STATUS_SPIKE_TOLERATED: &str = "spike_tolerated";
+    /// Consumption or 7-day rate exceeds dynamic allowance without crossing hard threshold.
+    pub const BUDGET_STATUS_WARNING: &str = "warning";
+    /// Sustainable 7-day trend, unbuffered spike, or remaining annual budget is exceeded.
+    pub const BUDGET_STATUS_EXCEEDED: &str = "exceeded";
 }

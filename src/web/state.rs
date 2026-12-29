@@ -98,13 +98,16 @@ impl AppState {
         TIMEZONE.to_owned()
     }
 
-    /// Extracts `(5_day_daily_forecast, live_outdoor_temp_c)` from `WeatherService`.
+    /// Extracts `(5_day_daily_forecast, live_outdoor_temp_c)` from fresh `WeatherService` state.
     #[must_use]
     pub fn forecast_and_outdoor(&self) -> (Vec<ForecastDayInput>, Option<f64>) {
         let Some(ref ws) = self.weather_service else {
             return (Vec::new(), None);
         };
         let snap = ws.get_snapshot();
+        if !snap.is_fresh(crate::core::time_util::now_epoch_f64()) {
+            return (Vec::new(), None);
+        }
         let out_t = snap.current.as_ref().and_then(|c| c.temperature);
         (snap.to_forecast_inputs(), out_t)
     }

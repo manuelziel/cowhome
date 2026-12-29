@@ -8,15 +8,14 @@ use std::collections::{HashMap, HashSet};
 use serde_json::Value;
 
 use super::actuation::{RULE_TEMP_EPSILON, dispatch_thermostat_target, humidity_guard_states};
+use super::humidity_alerts::HumidityAlertTracker;
 use super::humidity_helpers::{
-    ScopeClimate, build_humidity_scope_trace, build_scope_key, enrich_scope_psychrometrics,
-    load_recent_sql_samples, outdoor_climate, resolve_scope_base_temp, resolve_scope_climate,
+    ScopeClimate, build_humidity_scope_trace, build_scope_key, collect_scope_gradients,
+    enrich_scope_psychrometrics, outdoor_climate, resolve_scope_base_temp, resolve_scope_climate,
 };
-use crate::core::domain_constants::automation::automation_defaults::{
-    HUMIDITY_SAMPLE_RETENTION_SECS as SAMPLE_RETENTION_SECS, HUMIDITY_SUSTAIN_MINUTES,
-};
+use crate::core::domain_constants::automation::psychrometrics::DIN_4108_FRSI;
 use crate::core::logger::Logger;
-use crate::core::psychrometrics::{ClimateGradients, ClimateSample, compute_climate_gradients};
+use crate::core::psychrometrics::{ClimateGradients, ClimateSample};
 use crate::core::time_util::{normalize_ain, now_epoch_f64};
 use crate::db::Database;
 use crate::models::automation::HumidityControlConfig;
@@ -29,6 +28,8 @@ use crate::services::weather::WeatherService;
 pub struct HumidityEvalParams<'a> {
     /// Active `HeatingSchedule` slot base temperature, if scheduled.
     pub scheduled_base_temp: Option<f64>,
+    /// Active `HeatingSchedule` slot identifier (`mon_10_eco`), if scheduled.
+    pub active_slot_id: Option<String>,
     /// False when `VacationMode` or `Summer Pause` blocks heating boosts.
     pub heating_allowed: bool,
     /// Normalized AINs holding an active manual user schedule override.
@@ -55,8 +56,14 @@ pub struct HumidityControlRule {
     pub(super) scope_states: HashMap<String, &'static str>,
     /// Rolling 30-minute indoor climate samples per normalized sensor/actor key.
     recent_samples: HashMap<String, Vec<ClimateSample>>,
+    /// Schedule-independent manual targets `(target_c, slot_id_at_override)` per normalized AIN.
+    pub(super) manual_targets: HashMap<String, (f64, Option<String>)>,
     /// Active manual override AINs for the current scope evaluation.
     pub cycle_override_ains: HashSet<String>,
+    /// Debounced `DIN 4108-2` mold-risk & high-humidity alert tracker.
+    alerts: HumidityAlertTracker,
+    /// House-wide `DIN 4108-2` thermal-bridge factor (`f_Rsi`) refreshed per cycle.
+    house_frsi: f64,
     /// Timestamp of most recent `evaluate` call.
     last_eval_ts: Option<f64>,
     /// Application logger.
@@ -76,10 +83,38 @@ impl HumidityControlRule {
             transient_latched: HashMap::new(),
             scope_states: HashMap::new(),
             recent_samples: HashMap::new(),
+            manual_targets: HashMap::new(),
             cycle_override_ains: HashSet::new(),
+            alerts: HumidityAlertTracker::default(),
+            house_frsi: DIN_4108_FRSI,
             last_eval_ts: None,
             logger,
         }
+    }
+
+    /// Refreshes `house_frsi` and resets per-cycle active climate alert tracking.
+    pub fn begin_cycle(&mut self, house_frsi: f64) {
+        self.house_frsi = if house_frsi > 0.0 {
+            house_frsi
+        } else {
+            DIN_4108_FRSI
+        };
+        self.alerts.begin_cycle();
+    }
+
+    /// Returns the active house-wide `DIN 4108-2` `f_Rsi` fallback for scopes without an override.
+    #[must_use]
+    pub(super) fn effective_house_frsi(&self) -> f64 {
+        if self.house_frsi > 0.0 {
+            self.house_frsi
+        } else {
+            DIN_4108_FRSI
+        }
+    }
+
+    /// Retains only active climate alerts from the just-completed `RulesEngine` cycle.
+    pub fn finish_cycle(&self, registry: &StateRegistry) {
+        self.alerts.finish_cycle(registry);
     }
 
     /// Returns normalized AINs currently holding an active thermal-shielding boost.
@@ -93,21 +128,30 @@ impl HumidityControlRule {
             .collect()
     }
 
-    /// Updates the saved restore setpoint when a user sets a manual override mid-guard.
-    pub fn update_manual_override_target(&mut self, ain: &str, target_c: f64) {
+    /// Returns normalized AINs holding a schedule-independent manual target override.
+    #[must_use]
+    pub fn manual_override_ains(&self) -> HashSet<String> {
+        self.manual_targets.keys().cloned().collect()
+    }
+
+    /// Records a manual thermostat setpoint or preset override (even without `HeatingSchedule`).
+    pub fn record_manual_override(&mut self, ain: &str, target_c: f64, slot: Option<(&str, f64)>) {
         if target_c <= 0.0 {
             return;
         }
         let norm = normalize_ain(ain);
+        self.last_guard_targets.remove(&norm);
+        if let Some((_, sched_t)) = slot
+            && (target_c - sched_t).abs() < RULE_TEMP_EPSILON
+        {
+            self.manual_targets.remove(&norm);
+        } else {
+            let slot_id = slot.map(|(s, _)| s.to_owned());
+            self.manual_targets
+                .insert(norm.clone(), (target_c, slot_id));
+        }
         if self.shielding_since.contains_key(&norm) || self.boost_until.contains_key(&norm) {
-            self.previous_targets.insert(norm.clone(), target_c);
-            if self
-                .last_guard_targets
-                .get(&norm)
-                .is_some_and(|&lg| target_c > lg)
-            {
-                self.last_guard_targets.insert(norm, target_c);
-            }
+            self.previous_targets.insert(norm, target_c);
         }
     }
 
@@ -216,30 +260,6 @@ impl HumidityControlRule {
         }
     }
 
-    /// Computes the post-release target setpoint honoring manual overrides and `Pre-Heat`.
-    fn resolve_released_target(
-        &self,
-        actor: &crate::models::device::DeviceState,
-        saved_base: Option<f64>,
-        scheduled_base_temp: Option<f64>,
-    ) -> Option<f64> {
-        let is_manual = self
-            .cycle_override_ains
-            .contains(&normalize_ain(&actor.ain));
-        if is_manual {
-            return saved_base.filter(|&t| t > 0.0);
-        }
-        let preheat_t = actor
-            .as_thermostat()
-            .filter(|t| t.preheat_active)
-            .and_then(|t| t.preheat_target_temp)
-            .unwrap_or(0.0);
-        let base_restore = scheduled_base_temp.filter(|&t| t > 0.0).or(saved_base);
-        (base_restore.is_some() || preheat_t > 0.0)
-            .then(|| base_restore.unwrap_or(0.0).max(preheat_t))
-            .filter(|&t| t > 0.0)
-    }
-
     /// Passively enriches `DIN 4108-2` telemetry when `HumidityControl` is disabled.
     pub fn enrich_passive_scope(
         &mut self,
@@ -252,12 +272,14 @@ impl HumidityControlRule {
         self.scope_states.remove(&skey);
         self.high_humidity_since.remove(&skey);
         self.transient_latched.remove(&skey);
+        self.alerts.clear_scope(&skey, config, registry);
         let (_, temp_in, rh_in) = resolve_scope_climate(config, registry);
         let (temp_out, abs_out) = outdoor_climate(weather_service);
         let base_t = resolve_scope_base_temp(
             config,
             registry,
             &self.previous_targets,
+            &self.manual_targets,
             scheduled_base_temp,
         );
         let climate = (
@@ -266,7 +288,11 @@ impl HumidityControlRule {
             temp_out,
             abs_out,
         );
-        enrich_scope_psychrometrics(config, registry, climate, base_t, false, rh_in, false);
+        let empty = HashSet::new();
+        let eff_frsi = self.effective_house_frsi();
+        enrich_scope_psychrometrics(
+            config, registry, climate, base_t, &empty, rh_in, false, eff_frsi,
+        );
     }
 
     /// Evaluates the 4-state `HumidityControl` v2 FSM for a room/group/global scope.
@@ -279,10 +305,9 @@ impl HumidityControlRule {
         db: &Database,
         params: HumidityEvalParams<'_>,
     ) {
-        self.cycle_override_ains = params.manual_override_ains.clone();
-        let now_ts = now_epoch_f64();
-        self.last_eval_ts = Some(now_ts);
-        drop(self.check_expired_boosts(registry, aha, Some(now_ts)).await);
+        let now_ts = self
+            .prepare_eval_cycle(config, registry, aha, &params)
+            .await;
         if config.actor_ain.is_empty() && config.sensor_ain.trim().is_empty() {
             return;
         }
@@ -295,19 +320,36 @@ impl HumidityControlRule {
             .await;
         let (temp_out, abs_out) = outdoor_climate(weather_service);
         let climate: ScopeClimate = (temp_in, rh_in, temp_out, abs_out);
-        let gradients = self
-            .compute_gradients(&src_ain, config, temp_in, rh_in, now_ts, db)
-            .await;
-        let base_t = resolve_scope_base_temp(
-            config,
-            registry,
-            &self.previous_targets,
-            params.scheduled_base_temp,
-        );
+        let samples = &mut self.recent_samples;
+        let grad =
+            collect_scope_gradients(samples, &src_ain, config, temp_in, rh_in, now_ts, db).await;
+        let (prev, manual) = (&self.previous_targets, &self.manual_targets);
+        let base_t =
+            resolve_scope_base_temp(config, registry, prev, manual, params.scheduled_base_temp);
         self.dispatch_fsm_branch(
-            config, registry, aha, climate, base_t, gradients, now_ts, &params,
+            &src_ain, config, registry, aha, db, climate, base_t, grad, now_ts, &params,
         )
         .await;
+    }
+
+    /// Refreshes cycle override state, expires slot overrides, and checks legacy boost timers.
+    async fn prepare_eval_cycle(
+        &mut self,
+        config: &HumidityControlConfig,
+        registry: &StateRegistry,
+        aha: &FritzAhaClient,
+        params: &HumidityEvalParams<'_>,
+    ) -> f64 {
+        self.cycle_override_ains = params.manual_override_ains.clone();
+        self.expire_slot_manual_overrides(
+            &config.actor_ain,
+            registry,
+            params.active_slot_id.as_deref(),
+        );
+        let now_ts = now_epoch_f64();
+        self.last_eval_ts = Some(now_ts);
+        drop(self.check_expired_boosts(registry, aha, Some(now_ts)).await);
+        now_ts
     }
 
     /// Releases active boosts when `heating_allowed` is false or `max_temp_boost_c <= 0.0`.
@@ -341,6 +383,7 @@ impl HumidityControlRule {
         let skey = build_scope_key(config);
         self.high_humidity_since.remove(&skey);
         self.transient_latched.remove(&skey);
+        self.alerts.clear_scope(&skey, config, registry);
         self.scope_states.insert(skey, humidity_guard_states::IDLE);
         self.release_scope_devices(
             &config.actor_ain,
@@ -369,13 +412,15 @@ impl HumidityControlRule {
             })
     }
 
-    /// Routes evaluation to `handle_active_shielding` or `handle_unshielded`.
+    /// Routes evaluation to `handle_active_shielding` or `handle_unshielded`, then updates climate alerts.
     #[allow(clippy::too_many_arguments)]
     async fn dispatch_fsm_branch(
         &mut self,
+        src_ain: &str,
         config: &HumidityControlConfig,
         registry: &StateRegistry,
         aha: &FritzAhaClient,
+        db: &Database,
         climate: ScopeClimate,
         base_t: f64,
         gradients: ClimateGradients,
@@ -383,33 +428,27 @@ impl HumidityControlRule {
         params: &HumidityEvalParams<'_>,
     ) {
         let skey = build_scope_key(config);
+        let sched_ctx = (params.scheduled_base_temp, params.active_slot_id.as_deref());
         if self.is_scope_shielding(config, registry, params.heating_allowed) {
+            let d_t = gradients.min_delta_t_10m;
             self.handle_active_shielding(
-                &skey,
-                config,
-                registry,
-                aha,
-                climate,
-                base_t,
-                gradients.min_delta_t_10m,
-                params.scheduled_base_temp,
-                now_ts,
+                &skey, config, registry, aha, climate, base_t, d_t, sched_ctx, now_ts,
             )
             .await;
         } else {
+            let allow = params.heating_allowed;
             self.handle_unshielded(
-                &skey,
-                config,
-                registry,
-                aha,
-                climate,
-                base_t,
-                gradients,
-                now_ts,
-                params.heating_allowed,
+                &skey, config, registry, aha, climate, base_t, gradients, sched_ctx, now_ts, allow,
             )
             .await;
         }
+        let eff_frsi = config.effective_frsi(self.effective_house_frsi());
+        self.alerts.record_scope_frsi_overrides(config);
+        self.alerts
+            .evaluate_scope(
+                &skey, src_ain, config, registry, db, climate, &gradients, now_ts, eff_frsi,
+            )
+            .await;
     }
 
     /// Builds the `HumidityControl` per-scope diagnostic decision trace JSON object.
@@ -424,6 +463,7 @@ impl HumidityControlRule {
         scheduled_base_temp: Option<f64>,
     ) -> Value {
         let boost_set = self.active_boost_ains();
+        let eff_frsi = config.effective_frsi(self.effective_house_frsi());
         build_humidity_scope_trace(
             config,
             is_active,
@@ -433,40 +473,9 @@ impl HumidityControlRule {
             scheduled_base_temp,
             &self.scope_states,
             &self.previous_targets,
+            &self.manual_targets,
             &boost_set,
+            eff_frsi,
         )
-    }
-
-    /// Records live sample, merges recent SQLite rows, and computes 15m/10m gradients.
-    async fn compute_gradients(
-        &mut self,
-        source_ain: &str,
-        config: &HumidityControlConfig,
-        temp_in: f64,
-        rh_in: f64,
-        now_ts: f64,
-        db: &Database,
-    ) -> ClimateGradients {
-        let key_src = if !source_ain.is_empty() {
-            source_ain
-        } else {
-            config.actor_ain.first().map_or("", String::as_str)
-        };
-        let norm_key = normalize_ain(key_src);
-        let retention = SAMPLE_RETENTION_SECS.max(((HUMIDITY_SUSTAIN_MINUTES + 1) as f64) * 60.0);
-        let cutoff = now_ts - retention;
-
-        let buf = self.recent_samples.entry(norm_key).or_default();
-        buf.retain(|s| s.timestamp >= cutoff);
-        buf.push(ClimateSample {
-            timestamp: now_ts,
-            temp_c: temp_in,
-            rh_pct: rh_in,
-        });
-        let mem_copy = buf.clone();
-
-        let mut combined = load_recent_sql_samples(source_ain, cutoff, now_ts, db).await;
-        combined.extend(mem_copy);
-        compute_climate_gradients(&combined, temp_in, rh_in, config.humidity_threshold, now_ts)
     }
 }

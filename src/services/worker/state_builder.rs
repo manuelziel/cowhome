@@ -224,6 +224,7 @@ fn create_switch_state(raw: &RawAhaDevice, name: String, capabilities: &[String]
             temperature_current: raw.temperature.unwrap_or(0.0),
             battery_level: raw.battery_level,
             battery_low: raw.battery_low,
+            ..SwitchFields::default()
         },
     )
 }

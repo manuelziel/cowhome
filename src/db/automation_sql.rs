@@ -6,13 +6,21 @@
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Map, Value, json};
 
-use crate::core::domain_constants::automation::automation_identifiers::{
-    ADAPTIVE_START, ALL_FEATURES, HEATING_SCHEDULE, HUMIDITY_CONTROL, HUMIDITY_LEGACY_KEYS,
-    POWER_SCHEDULE_ALIAS, PREHEAT_LEGACY_ENABLED_KEYS, PREHEAT_LEGACY_STRIP_KEYS, SCOPE_DEVICE,
+use crate::core::building_physics::merge_and_validate_humidity_control_map;
+use crate::core::domain_constants::automation::{
+    automation_identifiers::{
+        ADAPTIVE_START, ALL_FEATURES, ENERGY_GUARD, HEATING_SCHEDULE, HUMIDITY_CONTROL,
+        HUMIDITY_LEGACY_KEYS, POWER_SCHEDULE_ALIAS, PREHEAT_LEGACY_ENABLED_KEYS,
+        PREHEAT_LEGACY_STRIP_KEYS, SCOPE_DEVICE,
+    },
+    psychrometrics::THERMAL_BRIDGE_FRSI_KEYS,
 };
 use crate::core::error::{AppError, AppResult};
-use crate::core::time_util::{build_automation_lww_key, normalize_ain, normalize_client_timestamp};
+use crate::core::time_util::{build_automation_lww_key, normalize_ain};
 use crate::models::automation::{normalize_config_payload, normalize_feature_name};
+use crate::models::energy_guard::{
+    merge_and_validate_energy_guard_map, parse_loose_automation_bool,
+};
 
 // =============================================================================
 /// Parameters for a single automation feature upsert inside a SQLite transaction.
@@ -32,7 +40,7 @@ pub(super) struct UpsertParams<'a> {
 }
 
 // =============================================================================
-/// Loads and harmonizes all 7 feature rows for `(norm_type, norm_id)` on `conn`.
+/// Loads and harmonizes all 8 feature rows for `(norm_type, norm_id)` on `conn`.
 ///
 /// # Errors
 /// Returns [`AppError::Database`] if querying `automation_config` fails.
@@ -112,7 +120,7 @@ pub(super) fn harmonize_scope_preheat(scope_map: &mut Map<String, Value>) {
         promote_and_strip_preheat_keys(s_cfg);
         preheat_on = s_cfg
             .get("preheat_enabled")
-            .map_or(adap_active, parse_preheat_bool);
+            .map_or(adap_active, parse_loose_automation_bool);
         s_cfg.insert(String::from("preheat_enabled"), json!(preheat_on));
     }
     if let Some(adap) = scope_map
@@ -142,22 +150,8 @@ fn promote_and_strip_preheat_keys(cfg: &mut Map<String, Value>) {
     if let Some(val) = cfg.get("preheat_enabled").cloned() {
         cfg.insert(
             String::from("preheat_enabled"),
-            json!(parse_preheat_bool(&val)),
+            json!(parse_loose_automation_bool(&val)),
         );
-    }
-}
-
-// =============================================================================
-/// Parses a `preheat_enabled` JSON scalar (`bool`, `"true"`, `"1"`, `"on"`, or `1`).
-pub(super) fn parse_preheat_bool(val: &Value) -> bool {
-    match val {
-        Value::Bool(b) => *b,
-        Value::Number(n) => n.as_f64().is_some_and(|v| v != 0.0),
-        Value::String(s) => matches!(
-            s.trim().to_ascii_lowercase().as_str(),
-            "true" | "1" | "yes" | "on"
-        ),
-        _ => false,
     }
 }
 
@@ -222,42 +216,88 @@ fn prepare_config_for_upsert(
     raw_cfg: Option<&Value>,
 ) -> AppResult<PreparedUpsert> {
     let Some(val) = raw_cfg else {
+        if feature == ENERGY_GUARD && is_active == Some(true) {
+            let existing = fetch_scope_feature_cfg_on(conn, scope_type, scope_id, ENERGY_GUARD)?;
+            merge_and_validate_energy_guard_map(existing, Map::new())?;
+        }
         return Ok((is_active, None));
     };
-    let mut cfg = normalize_config_payload(feature, val)
+    let clear_frsi = feature == HUMIDITY_CONTROL
+        && val.as_object().is_some_and(|m| {
+            THERMAL_BRIDGE_FRSI_KEYS
+                .iter()
+                .any(|k| m.get(*k).is_some_and(Value::is_null))
+        });
+    let cfg = normalize_config_payload(feature, val)
         .as_object()
         .cloned()
         .unwrap_or_default();
-    let mut eff_active = is_active.or_else(|| cfg.get("enabled").and_then(Value::as_bool));
+    let eff_active = is_active.or_else(|| cfg.get("enabled").and_then(Value::as_bool));
+    merge_feature_config_map(
+        conn, feature, scope_type, scope_id, eff_active, cfg, clear_frsi,
+    )
+}
+
+// =============================================================================
+/// Merges feature-specific JSON maps (`HumidityControl`, `HeatingSchedule`, `AdaptiveStart`, `EnergyGuard`).
+fn merge_feature_config_map(
+    conn: &Connection,
+    feature: &str,
+    scope_type: &str,
+    scope_id: &str,
+    eff_active: Option<bool>,
+    mut cfg: Map<String, Value>,
+    clear_frsi: bool,
+) -> AppResult<PreparedUpsert> {
     if let Some(act) = eff_active
         && cfg.contains_key("enabled")
     {
         cfg.insert(String::from("enabled"), json!(act));
     }
-    if feature == HUMIDITY_CONTROL {
-        for &k in HUMIDITY_LEGACY_KEYS {
-            cfg.remove(k);
+    match feature {
+        HUMIDITY_CONTROL => {
+            let existing =
+                fetch_scope_feature_cfg_on(conn, scope_type, scope_id, HUMIDITY_CONTROL)?;
+            cfg = merge_and_validate_humidity_control_map(existing, cfg, clear_frsi)?;
         }
-    } else if feature == HEATING_SCHEDULE {
-        let mut merged = fetch_scope_feature_cfg_on(conn, scope_type, scope_id, HEATING_SCHEDULE)?;
-        merged.extend(cfg);
-        promote_and_strip_preheat_keys(&mut merged);
-        if let Some(act) = eff_active
-            && merged.contains_key("enabled")
-        {
-            merged.insert(String::from("enabled"), json!(act));
+        HEATING_SCHEDULE => {
+            cfg = merge_heating_schedule_map(conn, scope_type, scope_id, eff_active, cfg)?;
         }
-        cfg = merged;
-    } else if feature == ADAPTIVE_START {
-        let mut merged = fetch_scope_feature_cfg_on(conn, scope_type, scope_id, ADAPTIVE_START)?;
-        merged.extend(cfg);
-        for &k in PREHEAT_LEGACY_STRIP_KEYS {
-            merged.remove(k);
+        ADAPTIVE_START => {
+            let mut m = fetch_scope_feature_cfg_on(conn, scope_type, scope_id, ADAPTIVE_START)?;
+            m.extend(cfg);
+            for &k in PREHEAT_LEGACY_STRIP_KEYS {
+                m.remove(k);
+            }
+            cfg = m;
         }
-        cfg = merged;
-        eff_active = is_active.or(eff_active);
+        ENERGY_GUARD => {
+            let existing = fetch_scope_feature_cfg_on(conn, scope_type, scope_id, ENERGY_GUARD)?;
+            cfg = merge_and_validate_energy_guard_map(existing, cfg)?;
+        }
+        _ => {}
     }
     Ok((eff_active, Some(cfg)))
+}
+
+// =============================================================================
+/// Merges incoming `HeatingSchedule` fields onto persisted config and normalizes `Pre-Heat`.
+fn merge_heating_schedule_map(
+    conn: &Connection,
+    scope_type: &str,
+    scope_id: &str,
+    eff_active: Option<bool>,
+    cfg: Map<String, Value>,
+) -> AppResult<Map<String, Value>> {
+    let mut merged = fetch_scope_feature_cfg_on(conn, scope_type, scope_id, HEATING_SCHEDULE)?;
+    merged.extend(cfg);
+    promote_and_strip_preheat_keys(&mut merged);
+    if let Some(act) = eff_active
+        && merged.contains_key("enabled")
+    {
+        merged.insert(String::from("enabled"), json!(act));
+    }
+    Ok(merged)
 }
 
 // =============================================================================
@@ -274,44 +314,27 @@ fn run_upsert_statement(
     cfg: Option<&Map<String, Value>>,
     eff_ts: f64,
 ) -> AppResult<()> {
-    match (is_active, cfg) {
-        (Some(act), Some(c)) => {
-            let s = serde_json::to_string(c)
-                .map_err(|e| AppError::Database(format!("Config serialize failed: {e}")))?;
-            conn.execute(
-                "INSERT INTO automation_config (feature_name, scope_type, scope_id, is_active, config_json, updated_at)
-                 VALUES (?, ?, ?, ?, ?, datetime(?, 'unixepoch', 'subsec'))
-                 ON CONFLICT(feature_name, scope_type, scope_id) DO UPDATE
-                 SET is_active = excluded.is_active, config_json = excluded.config_json, updated_at = excluded.updated_at",
-                params![feature, scope_type, scope_id, i64::from(act), s, eff_ts],
-            )?;
-        }
-        (Some(act), None) => {
-            conn.execute(
-                "INSERT INTO automation_config (feature_name, scope_type, scope_id, is_active, updated_at)
-                 VALUES (?, ?, ?, ?, datetime(?, 'unixepoch', 'subsec'))
-                 ON CONFLICT(feature_name, scope_type, scope_id) DO UPDATE
-                 SET is_active = excluded.is_active,
-                     config_json = CASE WHEN json_valid(config_json) AND json_type(config_json, '$.enabled') IS NOT NULL
-                                        THEN json_set(config_json, '$.enabled', excluded.is_active)
-                                        ELSE config_json END,
-                     updated_at = excluded.updated_at",
-                params![feature, scope_type, scope_id, i64::from(act), eff_ts],
-            )?;
-        }
-        (None, Some(c)) => {
-            let s = serde_json::to_string(c)
-                .map_err(|e| AppError::Database(format!("Config serialize failed: {e}")))?;
-            conn.execute(
-                "INSERT INTO automation_config (feature_name, scope_type, scope_id, config_json, updated_at)
-                 VALUES (?, ?, ?, ?, datetime(?, 'unixepoch', 'subsec'))
-                 ON CONFLICT(feature_name, scope_type, scope_id) DO UPDATE
-                 SET config_json = excluded.config_json, updated_at = excluded.updated_at",
-                params![feature, scope_type, scope_id, s, eff_ts],
-            )?;
-        }
-        (None, None) => {}
+    if is_active.is_none() && cfg.is_none() {
+        return Ok(());
     }
+    let act_i64 = is_active.map(i64::from);
+    let cfg_str = cfg
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|e| AppError::Database(format!("Config serialize failed: {e}")))?;
+    conn.execute(
+        "INSERT INTO automation_config (feature_name, scope_type, scope_id, is_active, config_json, updated_at)
+         VALUES (?1, ?2, ?3, COALESCE(?4, 0), COALESCE(?5, '{}'), datetime(?6, 'unixepoch', 'subsec'))
+         ON CONFLICT(feature_name, scope_type, scope_id) DO UPDATE
+         SET is_active = COALESCE(?4, automation_config.is_active),
+             config_json = COALESCE(?5, CASE
+                 WHEN ?4 IS NOT NULL AND json_valid(automation_config.config_json)
+                      AND json_type(automation_config.config_json, '$.enabled') IS NOT NULL
+                 THEN json_set(automation_config.config_json, '$.enabled', ?4)
+                 ELSE automation_config.config_json END),
+             updated_at = excluded.updated_at",
+        params![feature, scope_type, scope_id, act_i64, cfg_str, eff_ts],
+    )?;
     Ok(())
 }
 
@@ -352,7 +375,9 @@ fn mirror_schedule_to_adaptive(
         return Ok(None);
     }
     let sched = fetch_scope_feature_cfg_on(conn, p.scope_type, p.scope_id, HEATING_SCHEDULE)?;
-    let preheat_on = sched.get("preheat_enabled").is_some_and(parse_preheat_bool);
+    let preheat_on = sched
+        .get("preheat_enabled")
+        .is_some_and(parse_loose_automation_bool);
     let mut a_cfg = fetch_scope_feature_cfg_on(conn, p.scope_type, p.scope_id, ADAPTIVE_START)?;
     for &k in PREHEAT_LEGACY_STRIP_KEYS {
         a_cfg.remove(k);
@@ -426,63 +451,4 @@ pub(super) fn fetch_scope_feature_cfg_on(
         .and_then(|s| serde_json::from_str::<Value>(&s).ok())
         .and_then(|v| v.as_object().cloned())
         .unwrap_or_default())
-}
-
-// =============================================================================
-/// Orders batch updates so whichever `Pre-Heat` toggle actually changed runs last.
-pub(super) fn order_batch_features(
-    items: &mut [(&'static str, &Map<String, Value>)],
-    current: &Value,
-) {
-    let cur_on = current
-        .get(ADAPTIVE_START)
-        .and_then(|v| v.get("is_active"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let s_preheat = items
-        .iter()
-        .find(|&&(f, _)| f == HEATING_SCHEDULE)
-        .and_then(|(_, d)| d.get("config")?.get("preheat_enabled"))
-        .map(parse_preheat_bool);
-    let a_act = items
-        .iter()
-        .find(|&&(f, _)| f == ADAPTIVE_START)
-        .and_then(|(_, d)| extract_active_flag(d));
-    let last_feat = if let (Some(sp), Some(aa)) = (s_preheat, a_act) {
-        if sp == cur_on && aa != cur_on {
-            ADAPTIVE_START
-        } else {
-            HEATING_SCHEDULE
-        }
-    } else {
-        HEATING_SCHEDULE
-    };
-    items.sort_by_key(|&(feat, _)| u8::from(feat == last_feat));
-}
-
-// =============================================================================
-/// Extracts `is_active` / `enabled` / `active` from a batch feature object.
-pub(super) fn extract_active_flag(data: &Map<String, Value>) -> Option<bool> {
-    for key in ["is_active", "enabled", "active"] {
-        if let Some(val) = data.get(key).filter(|v| !v.is_null()) {
-            return Some(parse_preheat_bool(val));
-        }
-    }
-    None
-}
-
-// =============================================================================
-/// Resolves per-feature `client_timestamp` / `timestamp` inside a batch entry.
-///
-/// # Errors
-/// Returns [`AppError::Validation`] if an explicit timestamp field is malformed.
-pub(super) fn extract_feature_ts(data: &Map<String, Value>, fallback: f64) -> AppResult<f64> {
-    if let Some(raw) = data
-        .get("client_timestamp")
-        .or_else(|| data.get("timestamp"))
-        .filter(|v| !v.is_null())
-    {
-        return normalize_client_timestamp(Some(raw), None, None).map(|(ts, _)| ts);
-    }
-    Ok(fallback)
 }

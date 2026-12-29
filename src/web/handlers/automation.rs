@@ -13,8 +13,9 @@ use axum::http::HeaderMap;
 use axum::response::Response;
 use serde_json::{Map, Value, json};
 
+use super::automation_guard::validate_energy_guard_update;
 use crate::core::domain_constants::automation::automation_identifiers::{
-    ADAPTIVE_START, HEATING_SCHEDULE, KEY_COMFORT_TEMP, KEY_ECO_TEMP, SCOPE_GLOBAL,
+    ADAPTIVE_START, ENERGY_GUARD, HEATING_SCHEDULE, KEY_COMFORT_TEMP, KEY_ECO_TEMP, SCOPE_GLOBAL,
 };
 use crate::core::error::AppError;
 use crate::models::automation::{AutomationScope, normalize_feature_name};
@@ -35,8 +36,8 @@ const BATCH_META_KEYS: &[&str] = &[
 /// Accepted boolean activation field aliases in feature payloads.
 const ACTIVE_KEYS: &[&str] = &["is_active", "enabled", "active"];
 
-/// Top-level `HeatingSchedule` shorthand keys accepted without an outer `"config"` wrapper.
-const SCHEDULE_SHORTHAND_KEYS: &[&str] = &[
+/// Top-level `HeatingSchedule`, `EnergyGuard`, & `HumidityControl` shorthand keys.
+const FEATURE_SHORTHAND_KEYS: &[&str] = &[
     "days",
     "schedule",
     "preheat_enabled",
@@ -45,10 +46,26 @@ const SCHEDULE_SHORTHAND_KEYS: &[&str] = &[
     "adaptive_start_enabled",
     KEY_COMFORT_TEMP,
     KEY_ECO_TEMP,
+    "max_daily_kwh",
+    "daily_limit_kwh",
+    "tolerance_percent",
+    "action_on_limit",
+    "action",
+    "turn_off_on_limit",
+    "sensor_ain",
+    "reference_sensor_ain",
+    "actor_ain",
+    "humidity_threshold",
+    "max_humidity_threshold",
+    "max_temp_boost_c",
+    "max_boost_c",
+    "thermal_bridge_frsi",
+    "frsi",
+    "f_rsi",
 ];
 
 // =============================================================================
-/// `GET /api/v1/automation` — fetches all 7 automation rules for `(scope, scope_id)`.
+/// `GET /api/v1/automation` — fetches all 8 automation rules for `(scope, scope_id)`.
 ///
 /// # Errors
 /// Returns [`ApiError`] (`400` / `409` / `503`) on invalid scope or grouped device lock.
@@ -87,11 +104,25 @@ pub async fn put_automation_batch(
     let (raw_stype, raw_sid) = extract_scope(&query, Some(&payload));
     let scope = AutomationScope::parse(Some(&raw_stype), Some(&raw_sid))?;
     let features = extract_batch_features(&payload)?;
+    if let Some(eg_val) = features.get(ENERGY_GUARD) {
+        validate_energy_guard_update(&state, &scope, eg_val.get("config")).await?;
+    }
     let has_sched =
         features.contains_key(HEATING_SCHEDULE) || features.contains_key(ADAPTIVE_START);
+    let applied = persist_batch_features(&state, &scope, features, eff_ts, has_sched).await?;
+    Ok(build_automation_mutation_response(None, &scope, applied))
+}
 
-    let st_clone = scope.scope_type.clone();
-    let sid_clone = scope.scope_id.clone();
+// =============================================================================
+/// Persists validated batch automation updates and triggers `RulesEngine` evaluation.
+async fn persist_batch_features(
+    state: &AppState,
+    scope: &AutomationScope,
+    features: Map<String, Value>,
+    eff_ts: f64,
+    has_sched: bool,
+) -> ApiResult<bool> {
+    let (st_clone, sid_clone) = (scope.scope_type.clone(), scope.scope_id.clone());
     let applied = state
         .db
         .run_blocking(move |db| {
@@ -99,25 +130,10 @@ pub async fn put_automation_batch(
         })
         .await
         .map_err(|e| ApiError::logged(e, &state.logger))?;
-
     if applied {
-        trigger_rules_evaluation(&state, &scope.scope_type, &scope.scope_id, has_sched).await;
+        trigger_rules_evaluation(state, &scope.scope_type, &scope.scope_id, has_sched).await;
     }
-    let msg = if applied {
-        "Automation configurations updated"
-    } else {
-        "Stale automation update ignored"
-    };
-    Ok(api_success(
-        json!({
-            "status": "success",
-            "scope": scope.scope_type,
-            "scope_type": scope.scope_type,
-            "scope_id": scope.scope_id,
-            "ignored_stale": !applied,
-        }),
-        msg,
-    ))
+    Ok(applied)
 }
 
 // =============================================================================
@@ -165,9 +181,29 @@ pub async fn put_automation_feature(
     let (is_active, config_opt) = parse_single_feature_update(&payload)?;
     let (raw_stype, raw_sid) = extract_scope(&query, Some(&payload));
     let scope = AutomationScope::parse(Some(&raw_stype), Some(&raw_sid))?;
+    if canonical == ENERGY_GUARD {
+        validate_energy_guard_update(&state, &scope, config_opt.as_ref()).await?;
+    }
+    let applied =
+        persist_single_feature(&state, canonical, &scope, is_active, config_opt, eff_ts).await?;
+    Ok(build_automation_mutation_response(
+        Some(canonical),
+        &scope,
+        applied,
+    ))
+}
 
-    let st_clone = scope.scope_type.clone();
-    let sid_clone = scope.scope_id.clone();
+// =============================================================================
+/// Persists a single automation feature update and triggers `RulesEngine` evaluation.
+async fn persist_single_feature(
+    state: &AppState,
+    canonical: &'static str,
+    scope: &AutomationScope,
+    is_active: Option<bool>,
+    config_opt: Option<Value>,
+    eff_ts: f64,
+) -> ApiResult<bool> {
+    let (st_clone, sid_clone) = (scope.scope_type.clone(), scope.scope_id.clone());
     let applied = state
         .db
         .run_blocking(move |db| {
@@ -182,27 +218,39 @@ pub async fn put_automation_feature(
         })
         .await
         .map_err(|e| ApiError::logged(e, &state.logger))?;
-
     if applied {
         let is_sched = matches!(canonical, HEATING_SCHEDULE | ADAPTIVE_START);
-        trigger_rules_evaluation(&state, &scope.scope_type, &scope.scope_id, is_sched).await;
+        trigger_rules_evaluation(state, &scope.scope_type, &scope.scope_id, is_sched).await;
     }
-    let msg = if applied {
-        "Feature updated"
+    Ok(applied)
+}
+
+// =============================================================================
+/// Formats the standardized JSON response for batch or single-feature automation `PUT`s.
+fn build_automation_mutation_response(
+    feature: Option<&str>,
+    scope: &AutomationScope,
+    applied: bool,
+) -> Response {
+    let (msg_ok, msg_stale) = if feature.is_some() {
+        ("Feature updated", "Stale feature update ignored")
     } else {
-        "Stale feature update ignored"
+        (
+            "Automation configurations updated",
+            "Stale automation update ignored",
+        )
     };
-    Ok(api_success(
-        json!({
-            "status": "success",
-            "feature": canonical,
-            "scope": scope.scope_type,
-            "scope_type": scope.scope_type,
-            "scope_id": scope.scope_id,
-            "ignored_stale": !applied,
-        }),
-        msg,
-    ))
+    let mut obj = json!({
+        "status": "success",
+        "scope": scope.scope_type,
+        "scope_type": scope.scope_type,
+        "scope_id": scope.scope_id,
+        "ignored_stale": !applied,
+    });
+    if let (Some(feat), Some(map)) = (feature, obj.as_object_mut()) {
+        map.insert(String::from("feature"), json!(feat));
+    }
+    api_success(obj, if applied { msg_ok } else { msg_stale })
 }
 
 // =============================================================================
@@ -253,13 +301,10 @@ fn extract_batch_features(payload: &Map<String, Value>) -> ApiResult<Map<String,
         let canon = normalize_feature_name(raw_name).ok_or_else(|| {
             AppError::Validation(format!("Unknown automation feature '{raw_name}'"))
         })?;
-        if !val.is_object() {
-            return Err(AppError::Validation(format!(
-                "Configuration for '{raw_name}' must be an object"
-            ))
-            .into());
-        }
-        features.insert(canon.to_owned(), val.clone());
+        let obj = val.as_object().ok_or_else(|| {
+            AppError::Validation(format!("Configuration for '{raw_name}' must be an object"))
+        })?;
+        features.insert(canon.to_owned(), normalize_batch_entry_object(obj));
     }
     if features.is_empty() {
         return Err(AppError::Validation(
@@ -271,44 +316,49 @@ fn extract_batch_features(payload: &Map<String, Value>) -> ApiResult<Map<String,
 }
 
 // =============================================================================
-/// Extracts `(is_active, config)` from a single-feature `PUT` body (including schedule shorthands).
+/// Wraps top-level shorthand keys (`days`, `max_daily_kwh`, etc.) into `"config"` in batch entries.
+fn normalize_batch_entry_object(entry: &Map<String, Value>) -> Value {
+    if entry.contains_key("config")
+        || !FEATURE_SHORTHAND_KEYS
+            .iter()
+            .any(|k| entry.contains_key(*k))
+    {
+        return Value::Object(entry.clone());
+    }
+    let mut out = Map::new();
+    if let Some(act) = extract_active_bool_from_map(entry) {
+        out.insert(String::from("is_active"), json!(act));
+    }
+    for ts_key in ["timestamp", "client_timestamp"] {
+        if let Some(ts_val) = entry.get(ts_key) {
+            out.insert(ts_key.to_owned(), ts_val.clone());
+        }
+    }
+    out.insert(String::from("config"), extract_shorthand_config_map(entry));
+    Value::Object(out)
+}
+
+// =============================================================================
+/// Extracts `(is_active, config)` from a single-feature `PUT` body (including shorthands).
 ///
 /// # Errors
 /// Returns [`ApiError`] (`400 Bad Request`) if neither `is_active` nor `config` is supplied.
 fn parse_single_feature_update(
     payload: &Map<String, Value>,
 ) -> ApiResult<(Option<bool>, Option<Value>)> {
-    let extract_bool = |m: &Map<String, Value>| {
-        ACTIVE_KEYS
-            .iter()
-            .find_map(|k| m.get(*k).filter(|v| !v.is_null()))
-            .map(|v| {
-                v.as_bool()
-                    .unwrap_or_else(|| v.as_i64().is_some_and(|n| n != 0))
-            })
-    };
-
-    let mut is_active = extract_bool(payload);
+    let mut is_active = extract_active_bool_from_map(payload);
     let mut config_opt = payload.get("config").cloned();
-
     if config_opt.is_none()
-        && SCHEDULE_SHORTHAND_KEYS
+        && FEATURE_SHORTHAND_KEYS
             .iter()
             .any(|k| payload.contains_key(*k))
     {
-        let sub: Map<String, Value> = payload
-            .iter()
-            .filter(|(k, _)| {
-                !ACTIVE_KEYS.contains(&k.as_str()) && !BATCH_META_KEYS.contains(&k.as_str())
-            })
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        config_opt = Some(Value::Object(sub));
+        config_opt = Some(extract_shorthand_config_map(payload));
     }
     if is_active.is_none()
         && let Some(cfg_obj) = config_opt.as_ref().and_then(Value::as_object)
     {
-        is_active = extract_bool(cfg_obj);
+        is_active = extract_active_bool_from_map(cfg_obj);
     }
     if is_active.is_none() && config_opt.is_none() {
         return Err(AppError::Validation(
@@ -317,6 +367,31 @@ fn parse_single_feature_update(
         .into());
     }
     Ok((is_active, config_opt))
+}
+
+// =============================================================================
+/// Extracts `is_active` / `enabled` / `active` boolean from a JSON object.
+fn extract_active_bool_from_map(map: &Map<String, Value>) -> Option<bool> {
+    ACTIVE_KEYS
+        .iter()
+        .find_map(|k| map.get(*k).filter(|v| !v.is_null()))
+        .map(|v| {
+            v.as_bool()
+                .unwrap_or_else(|| v.as_i64().is_some_and(|n| n != 0))
+        })
+}
+
+// =============================================================================
+/// Collects non-metadata, non-activation keys into a `"config"` JSON object.
+fn extract_shorthand_config_map(map: &Map<String, Value>) -> Value {
+    let sub: Map<String, Value> = map
+        .iter()
+        .filter(|(k, _)| {
+            !ACTIVE_KEYS.contains(&k.as_str()) && !BATCH_META_KEYS.contains(&k.as_str())
+        })
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    Value::Object(sub)
 }
 
 // =============================================================================

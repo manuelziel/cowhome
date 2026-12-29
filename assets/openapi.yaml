@@ -2,7 +2,7 @@ openapi: 3.0.3
 info:
   title: CowHome API
   description: REST API for the CowHome Smart Home Hub. Acts as a digital twin for FritzBox connected devices.
-  version: 0.0.5
+  version: 0.0.6
   contact:
     name: Manuel Ziel
     email: ManuelZiel@gmail.com
@@ -279,6 +279,27 @@ components:
           type: number
           example: 230.4
           description: Switch current line voltage in Volts
+        today_kwh:
+          type: number
+          nullable: true
+          example: 1.425
+          description: Energy consumed today since 00:00 local home time in kWh (populated when EnergyGuard is active)
+        max_daily_kwh:
+          type: number
+          nullable: true
+          example: 2.0
+          description: Configured EnergyGuard daily consumption cap in kWh (present when EnergyGuard is active with a positive daily cap)
+        energy_guard_status:
+          type: string
+          nullable: true
+          enum: [ok, warning, trend_warning, exceeded, cutoff_active, manual_bypass]
+          example: ok
+          description: Active EnergyGuard evaluation status for smart switches and power meters
+        manual_bypass_active:
+          type: boolean
+          nullable: true
+          example: false
+          description: True when the user deliberately re-enabled a switch after a same-day EnergyGuard auto-cutoff
 
     CurrentWeather:
       type: object
@@ -390,7 +411,7 @@ components:
       properties:
         status:
           type: string
-          enum: [online, loading, error, unknown]
+          enum: [online, loading, stale, error, unknown]
           example: "online"
           description: Weather service operational status (online, loading, error, unknown)
         last_update:
@@ -440,7 +461,7 @@ components:
           type: object
           additionalProperties:
             $ref: '#/components/schemas/AutomationFeatureConfig'
-          description: Complete automation configuration for all 7 features in this group scope
+          description: Complete automation configuration for all 8 features in this group scope
         ignored_stale:
           type: boolean
           example: false
@@ -501,6 +522,14 @@ components:
           default: 2.0
           example: 2.0
           description: Maximum temperature boost (°C) above normal baseline/schedule target temperature T_base (0.0 to 4.0 °C; 0.0 °C = Alert only mode without heating boost)
+        thermal_bridge_frsi:
+          type: number
+          nullable: true
+          minimum: 0.40
+          maximum: 0.95
+          default: null
+          example: 0.55
+          description: Optional per-room/group DIN 4108-2 thermal-bridge temperature factor override (0.40 to 0.95; null inherits the house-wide thermal_bridge_frsi setting; aliases 'frsi', 'f_rsi')
 
     VacationModeConfig:
       type: object
@@ -707,6 +736,37 @@ components:
           example: true
           description: If true, records presence probabilities without applying temperature setbacks
 
+    EnergyGuardConfig:
+      type: object
+      description: Configuration for EnergyGuard (per-switch or switch-group daily kWh cap, 7-day trend alert, and optional edge-triggered auto-cutoff with same-day manual bypass; supported strictly on 'device' [smart switch / power meter] and 'group' scopes — HTTP 400 on 'global' or non-switch devices).
+      properties:
+        affected_devices:
+          type: array
+          items:
+            type: string
+          default: []
+          description: Target smart switch AINs controlled by EnergyGuard in this scope (auto-bound on device and group scopes)
+        max_daily_kwh:
+          type: number
+          minimum: 0.0
+          maximum: 10000.0
+          default: 2.0
+          example: 2.5
+          description: Maximum daily energy consumption since 00:00 local home time in kWh (0.0 = trend-only monitoring; > 0.0 required when action_on_limit='turn_off'; alias 'daily_limit_kwh')
+        tolerance_percent:
+          type: number
+          minimum: 1.0
+          maximum: 200.0
+          default: 20.0
+          example: 20.0
+          description: Pre-warning margin and 7-day rising trend threshold in percent (1.0 to 200.0)
+        action_on_limit:
+          type: string
+          enum: [notify_only, turn_off]
+          default: notify_only
+          example: notify_only
+          description: Action when today_kwh >= max_daily_kwh ('notify_only' default; 'turn_off' rejected with HTTP 400 on read-only power meters without 'switch' capability; alias 'action')
+
     AutomationFeatureConfig:
       type: object
       required:
@@ -727,6 +787,7 @@ components:
             - $ref: '#/components/schemas/HeatingScheduleConfig'
             - $ref: '#/components/schemas/AdaptiveStartConfig'
             - $ref: '#/components/schemas/PresenceProfilingConfig'
+            - $ref: '#/components/schemas/EnergyGuardConfig'
           example:
             outdoor_temp_threshold: 16.0
             affected_devices: ["15282 0905546"]
@@ -902,6 +963,80 @@ components:
           example: 0.0
           description: Clamped percentage change (-100.0% to +200.0%) of 7d daily consumption rate vs 30d baseline
 
+    EnergyBudgetSummary:
+      type: object
+      description: Dynamic house-wide annual electricity budget with observed-day proration protection and single-day spike (washer/dryer) tolerance.
+      properties:
+        annual_budget_kwh:
+          type: number
+          example: 3500.0
+          description: Configured annual electricity budget in kWh/year (0.0 = disabled)
+        billing_start_date:
+          type: string
+          example: "01-01"
+          description: Annual billing-period start date formatted as MM-DD
+        budget_tolerance_percent:
+          type: number
+          example: 20.0
+          description: Configurable 7-day trend and single-day spike tolerance in percent (1.0 to 200.0)
+        billing_period_start:
+          type: string
+          example: "2026-01-01"
+          description: Inclusive ISO date (YYYY-MM-DD) starting the active billing year
+        billing_period_end:
+          type: string
+          example: "2027-01-01"
+          description: Exclusive ISO date (YYYY-MM-DD) ending the active billing year
+        period_total_days:
+          type: integer
+          example: 365
+          description: Calendar days in the active billing year (365 or 366)
+        elapsed_period_days:
+          type: number
+          example: 120.5
+          description: Elapsed calendar days inside the active billing year
+        observed_period_days:
+          type: number
+          example: 42.3
+          description: Actually observed SQLite metering days inside the billing year (proration guard)
+        remaining_period_days:
+          type: number
+          example: 244.5
+          description: Remaining calendar days in the active billing year (>= 1.0)
+        period_consumed_kwh:
+          type: number
+          example: 382.45
+          description: Total energy consumed in the active billing year so far (kWh)
+        nominal_daily_budget_kwh:
+          type: number
+          example: 9.589
+          description: Static nominal daily budget (annual_budget_kwh / period_total_days)
+        nominal_monthly_budget_kwh:
+          type: number
+          example: 287.67
+          description: Static nominal 30-day budget (nominal_daily_budget_kwh * 30)
+        budget_balance_kwh:
+          type: number
+          example: 23.165
+          description: Observed cumulative savings (> 0) or deficit (< 0) in kWh
+        remaining_budget_kwh:
+          type: number
+          example: 2367.676
+          description: Remaining budget for the rest of the active billing year (>= 0.0 kWh)
+        dynamic_daily_allowance_kwh:
+          type: number
+          example: 9.684
+          description: Dynamically rebalanced daily allowance (remaining_budget_kwh / remaining_period_days)
+        dynamic_monthly_allowance_kwh:
+          type: number
+          example: 290.51
+          description: Dynamically rebalanced 30-day allowance (dynamic_daily_allowance_kwh * 30)
+        budget_status:
+          type: string
+          enum: [disabled, ok, spike_tolerated, warning, exceeded]
+          example: ok
+          description: Budget trajectory status ('spike_tolerated' absorbs isolated high-load days while savings/7d-trend stay inside tolerance)
+
     EnergySummary:
       type: object
       description: Historical energy consumption (today since 00:00 local time, 7d, 30d, 365d) and cost projections for smart switches with power_meter capability (e.g. FRITZ!DECT 200/210, FRITZ!Smart Energy 250). For house-wide summaries ('device' = 'house'), dedicated non-switchable main electricity meters (e.g. FRITZ!Smart Energy 250) take authoritative priority so downstream smart plugs are not double-counted, and the monthly base fee (electricity_base_fee_eur_per_month) is prorated into today (+base_fee/30), week (+base_fee*7/30), month/projected_month (+base_fee), and year/projected_year (+base_fee*12) costs.
@@ -999,6 +1134,9 @@ components:
           example: 0.0
         forecast:
           $ref: '#/components/schemas/EnergyForecast'
+        budget:
+          $ref: '#/components/schemas/EnergyBudgetSummary'
+          description: Dynamic annual electricity budget status (present on house-wide 'device' = 'house' summaries)
 
     DiagnosticsAlert:
       type: object
@@ -1013,6 +1151,7 @@ components:
           type: string
           enum: [warning, error]
           example: error
+          description: "Alert severity level ('error' for critical hardware/safety/subsystem faults: valve_error_1..6, frost_risk_warning, and fail-state database_unhealthy / storage_space_low / systemd_service_degraded; 'warning' for actionable warnings and early notices)"
         category:
           type: string
           enum: [device, system, adapter]
@@ -1020,7 +1159,7 @@ components:
         code:
           type: string
           example: valve_error_3
-          description: "Machine-readable alert identifier (e.g. 'device_offline', 'battery_low', 'valve_error_1'..'valve_error_6', 'fritz_offset_active', 'database_unhealthy', 'storage_space_low', 'systemd_service_degraded', 'weather_service_degraded')"
+          description: "Machine-readable alert identifier (e.g. 'device_offline', 'battery_low', 'valve_error_1'..'valve_error_6', 'fritz_offset_active', 'mold_risk_warning', 'high_humidity_warning', 'window_open_long', 'frost_risk_warning', 'house_energy_budget_exceeded', 'device_daily_kwh_exceeded', 'device_energy_cutoff', 'database_unhealthy', 'storage_space_low', 'systemd_service_degraded', 'weather_service_degraded')"
         device:
           type: string
           nullable: true
@@ -1044,13 +1183,55 @@ components:
         battery_level:
           type: integer
           nullable: true
-          example: 10
-          description: Battery percentage (present for battery_low alerts)
+          example: 15
+          description: Battery percentage (present for battery_low alerts when battery_low=true or battery_level <= 20%)
         fritz_temperature_offset:
           type: number
           nullable: true
           example: -1.5
           description: Active internal FRITZ!Box hardware offset in °C (present for fritz_offset_active alerts)
+        energy_guard_status:
+          type: string
+          nullable: true
+          enum: [cutoff_active, exceeded, manual_bypass, trend_warning]
+          example: cutoff_active
+          description: Active EnergyGuard status on the switch (present for device_energy_cutoff and device_daily_kwh_exceeded alerts)
+        humidity:
+          type: number
+          nullable: true
+          example: 71.0
+          description: Indoor relative humidity in % (present for mold_risk_warning and high_humidity_warning alerts)
+        wall_surface_humidity_pct:
+          type: number
+          nullable: true
+          example: 83.4
+          description: Critical DIN 4108-2 thermal-bridge surface relative humidity in % at f_Rsi = 0.70 (present for mold_risk_warning and high_humidity_warning alerts)
+        dew_point_c:
+          type: number
+          nullable: true
+          example: 15.6
+          description: Indoor dew point temperature in °C (present for mold_risk_warning and high_humidity_warning alerts)
+        ventilation_advice:
+          type: string
+          nullable: true
+          enum: [none, ventilate_now, ventilate_marginal, do_not_ventilate]
+          example: ventilate_now
+          description: Outdoor-aware ventilation recommendation (present for mold_risk_warning and high_humidity_warning alerts)
+        humidity_delta_outdoor_gm3:
+          type: number
+          nullable: true
+          example: 3.4
+          description: Indoor-minus-outdoor absolute humidity difference in g/m³ (present for mold_risk_warning and high_humidity_warning alerts)
+        window_open_minutes:
+          type: number
+          nullable: true
+          example: 35.0
+          description: Continuous open-window duration in minutes (present for window_open_long alerts)
+        temperature_current:
+          type: number
+          nullable: true
+          example: 9.2
+          description: Measured indoor temperature in °C (present for frost_risk_warning alerts when <= 10.0 °C, hysteresis reset >= 11.0 °C)
         message:
           type: string
           example: "Thermostat 'Living Room Thermostat' (15282 0905546) valve error 3: No valve movement possible (Valve pin stuck?)"
@@ -1087,7 +1268,7 @@ components:
               example: CowHome
             version:
               type: string
-              example: "0.0.5"
+              example: "0.0.6"
             syslog_identifier:
               type: string
               example: cowhome
@@ -1275,6 +1456,10 @@ components:
                             type: boolean
                             example: false
                             description: True during active dynamic room-sensor offset control cycles (present on thermostats when source is live_registry).
+                          window_open_minutes:
+                            type: number
+                            example: 12.5
+                            description: Continuous open-window duration in minutes (present on thermostats while window_open is true).
                 software_groups:
                   type: array
                   items:
@@ -1291,6 +1476,18 @@ components:
                   nullable: true
                   allOf:
                     - $ref: '#/components/schemas/EnergySummary'
+                building_climate:
+                  type: object
+                  nullable: true
+                  description: House-wide DIN 4108-2 building insulation preset and thermal-bridge factor f_Rsi
+                  properties:
+                    building_insulation_class:
+                      type: string
+                      enum: [uninsulated_old, partially_insulated, standard_din, modern_insulated, custom]
+                    thermal_bridge_frsi:
+                      type: number
+                      minimum: 0.40
+                      maximum: 0.95
             decision_trace:
               type: object
               description: Live RulesEngine evaluation trace (why each room/device currently has its target temperature) and persisted automation configurations.
@@ -1356,11 +1553,21 @@ components:
                           - window_open
                           - manual_override
                       description: Map of normalized device/group AINs whose Pre-Heat is currently suppressed to their authoritative rule-arbitration pause reason.
+                    energy_guard_cutoff_ains:
+                      type: array
+                      items:
+                        type: string
+                      description: Normalized switch AINs currently turned off and blocked from PowerSchedule re-ON by EnergyGuard.
+                    energy_guard_manual_bypass_ains:
+                      type: array
+                      items:
+                        type: string
+                      description: Normalized switch AINs currently running under a same-day manual user bypass after an EnergyGuard cutoff.
                     manual_override_ains:
                       type: array
                       items:
                         type: string
-                      description: Normalized device AINs currently in a user-initiated manual override until the next HeatingSchedule slot boundary.
+                      description: Normalized device AINs currently in a user-initiated manual override (HeatingSchedule or HumidityControl).
                     active_schedule_slots:
                       type: object
                       description: Map of normalized device AINs to their last applied HeatingSchedule slot identifier (e.g. 'tue:06:00-22:00:22.0' or 'tue:eco:0:18.0').
@@ -1402,14 +1609,14 @@ components:
                                 type: number
                           rules:
                             type: object
-                            description: "Per-rule decision trace details for all 7 automation features (HeatingSchedule [including preheat_enabled], AdaptiveStart [including preheat_enabled, status, heating_rate_min_per_c, effective_heating_rate_min_per_c, heating_rate_c_per_hour, outdoor_temp_c, outdoor_inertia_factor, preheat_minutes, preheating_ains, paused_reasons], WeatherSmartHeating, ApparentTemperature, HumidityControl, VacationMode, PresenceProfiling) in this scope."
+                            description: "Per-rule decision trace details for all 8 automation features (HeatingSchedule [including preheat_enabled], AdaptiveStart [including preheat_enabled, status, heating_rate_min_per_c, effective_heating_rate_min_per_c, heating_rate_c_per_hour, outdoor_temp_c, outdoor_inertia_factor, preheat_minutes, preheating_ains, paused_reasons], WeatherSmartHeating, ApparentTemperature, HumidityControl [including thermal_bridge_frsi, thermal_bridge_frsi_override], VacationMode, PresenceProfiling, EnergyGuard) in this scope."
                 configured_global_rules:
                   type: object
                 configured_device_rules:
                   type: object
             time_series_analysis:
               type: object
-              description: Map of analyzed entity IDs (thermostat AINs or 'group-<id>') to their semantic curve summary, 4-factor efficiency score, and heating ramp diagnostics.
+              description: Map of analyzed entity IDs (thermostat/switch AINs or 'group-<id>') to their semantic curve summary, 4-factor efficiency score, energy summary, and heating ramp diagnostics.
               additionalProperties:
                 type: object
                 properties:
@@ -1425,7 +1632,7 @@ components:
                     description: Diagnostic error message if SQLite or entity history lookup failed for this identifier.
                   curve_summary:
                     type: object
-                    description: Compact statistical summary (start, end, min, max, avg, delta) and discrete state transitions (temperature_target, hardware_target_temperature, window_open, state, humidity_guard_active, preheat_active).
+                    description: Compact statistical summary (start, end, min, max, avg, delta) and discrete state transitions (temperature_target, hardware_target_temperature, window_open, state, humidity_guard_active, preheat_active, energy_guard_status, manual_bypass_active).
                     properties:
                       sample_count:
                         type: integer
@@ -1620,6 +1827,19 @@ paths:
                         description: House-wide Smart Energy consumption (today, 7d, 30d, 365d) and cost projection across all power_meter switches
                         allOf:
                           - $ref: '#/components/schemas/EnergySummary'
+                      building_climate:
+                        type: object
+                        description: House-wide DIN 4108-2 building insulation preset and thermal-bridge factor f_Rsi
+                        properties:
+                          building_insulation_class:
+                            type: string
+                            enum: [uninsulated_old, partially_insulated, standard_din, modern_insulated, custom]
+                            example: partially_insulated
+                          thermal_bridge_frsi:
+                            type: number
+                            minimum: 0.40
+                            maximum: 0.95
+                            example: 0.60
         '401':
           description: Unauthorized - missing or invalid API key
           content:
@@ -2417,8 +2637,8 @@ paths:
     get:
       tags:
         - System
-      summary: Get electricity tariff, monthly base fee, and house-wide smart energy summary
-      description: Returns the configured electricity price in EUR/kWh (default 0.35 EUR/kWh), the monthly base fee in EUR/month (default 0.00 EUR/month), and the aggregated house-wide smart energy summary across all power_meter switches.
+      summary: Get electricity tariff, annual budget, building insulation (f_Rsi), and house energy summary
+      description: Returns the configured electricity tariff (EUR/kWh), monthly base fee (EUR/month), annual budget parameters, DIN 4108-2 building insulation preset & f_Rsi, and aggregated house-wide smart energy summary.
       operationId: getSystemEnergy
       responses:
         '200':
@@ -2443,6 +2663,29 @@ paths:
                       electricity_base_fee_eur_per_month:
                         type: number
                         example: 12.50
+                      annual_budget_kwh:
+                        type: number
+                        example: 3500.0
+                        description: Configured annual house electricity budget in kWh/year (0.0 = disabled)
+                      billing_start_date:
+                        type: string
+                        example: "01-01"
+                        description: Annual billing-period start date (MM-DD)
+                      budget_tolerance_percent:
+                        type: number
+                        example: 20.0
+                        description: Trend & single-day spike tolerance percentage (1.0..=200.0)
+                      building_insulation_class:
+                        type: string
+                        enum: [uninsulated_old, partially_insulated, standard_din, modern_insulated, custom]
+                        example: standard_din
+                        description: House-wide building insulation preset (uninsulated_old=0.55, partially_insulated=0.60, standard_din=0.70, modern_insulated=0.80, custom)
+                      thermal_bridge_frsi:
+                        type: number
+                        minimum: 0.40
+                        maximum: 0.95
+                        example: 0.70
+                        description: House-wide DIN 4108-2 thermal-bridge temperature factor f_Rsi (0.40..=0.95, default 0.70)
                       currency:
                         type: string
                         example: EUR
@@ -2471,8 +2714,8 @@ paths:
     put:
       tags:
         - System
-      summary: Update electricity tariff (EUR/kWh) and/or monthly base fee (EUR/month)
-      description: Persists the electricity price per kilowatt-hour (0.00 to 5.00 EUR/kWh) and/or the monthly base fee (0.00 to 500.00 EUR/month) in system_settings with Last-Write-Wins (LWW) offline-sync protection and refreshes cached energy cost projections.
+      summary: Update electricity tariff, annual budget, and/or DIN 4108-2 building insulation (f_Rsi)
+      description: Persists electricity tariff, monthly base fee, annual budget parameters, and/or DIN 4108-2 building insulation class & f_Rsi in system_settings with Last-Write-Wins (LWW) protection and refreshes cached summaries and Digital Twin psychrometrics.
       operationId: updateSystemEnergy
       parameters:
         - in: header
@@ -2501,6 +2744,33 @@ paths:
                   maximum: 500.0
                   example: 12.50
                   description: Monthly electricity base fee in EUR/month (0.00 to 500.00; also accepted via aliases 'base_fee_eur_per_month', 'electricity_base_fee', or 'monthly_base_fee')
+                annual_budget_kwh:
+                  type: number
+                  minimum: 0.0
+                  maximum: 100000.0
+                  example: 3500.0
+                  description: Optional annual house electricity budget in kWh/year (0.0 = disabled; aliases 'yearly_budget_kwh', 'max_annual_kwh')
+                billing_start_date:
+                  type: string
+                  example: "01-01"
+                  description: Optional billing-year start date formatted as MM-DD (aliases 'budget_start_date', 'billing_period_start')
+                budget_tolerance_percent:
+                  type: number
+                  minimum: 1.0
+                  maximum: 200.0
+                  example: 20.0
+                  description: Optional trend & spike tolerance percentage (1.0 to 200.0; aliases 'tolerance_percent', 'trend_tolerance_percent')
+                building_insulation_class:
+                  type: string
+                  enum: [uninsulated_old, partially_insulated, standard_din, modern_insulated, custom]
+                  example: partially_insulated
+                  description: Optional house-wide building insulation preset (uninsulated_old=0.55, partially_insulated=0.60, standard_din=0.70, modern_insulated=0.80, custom; alias 'insulation_class')
+                thermal_bridge_frsi:
+                  type: number
+                  minimum: 0.40
+                  maximum: 0.95
+                  example: 0.60
+                  description: Optional house-wide DIN 4108-2 thermal-bridge temperature factor f_Rsi (0.40 to 0.95; aliases 'frsi', 'f_rsi')
                 client_timestamp:
                   type: number
                   example: 1729685400123
@@ -2522,7 +2792,7 @@ paths:
                     example: success
                   message:
                     type: string
-                    example: "Energy settings updated"
+                    example: "System settings updated"
                   data:
                     type: object
                     properties:
@@ -2532,6 +2802,29 @@ paths:
                       electricity_base_fee_eur_per_month:
                         type: number
                         example: 12.50
+                      annual_budget_kwh:
+                        type: number
+                        example: 3500.0
+                        description: Configured annual house electricity budget in kWh/year (0.0 = disabled)
+                      billing_start_date:
+                        type: string
+                        example: "01-01"
+                        description: Annual billing-period start date (MM-DD)
+                      budget_tolerance_percent:
+                        type: number
+                        example: 20.0
+                        description: Trend & single-day spike tolerance percentage (1.0..=200.0)
+                      building_insulation_class:
+                        type: string
+                        enum: [uninsulated_old, partially_insulated, standard_din, modern_insulated, custom]
+                        example: standard_din
+                        description: House-wide building insulation preset (uninsulated_old=0.55, partially_insulated=0.60, standard_din=0.70, modern_insulated=0.80, custom)
+                      thermal_bridge_frsi:
+                        type: number
+                        minimum: 0.40
+                        maximum: 0.95
+                        example: 0.70
+                        description: House-wide DIN 4108-2 thermal-bridge temperature factor f_Rsi (0.40..=0.95, default 0.70)
                       currency:
                         type: string
                         example: EUR
@@ -2571,8 +2864,8 @@ paths:
     get:
       tags:
         - System
-      summary: Get system energy settings (alias)
-      description: Alias endpoint for `GET /api/v1/system/energy` returning the configured electricity tariff (EUR/kWh), monthly base fee (EUR/month), and house-wide energy summary.
+      summary: Get system energy & building climate settings (alias)
+      description: Alias endpoint for `GET /api/v1/system/energy` returning electricity tariff, monthly base fee, annual budget parameters, DIN 4108-2 building insulation class & f_Rsi, and house-wide energy summary.
       operationId: getSystemSettings
       responses:
         '200':
@@ -2597,6 +2890,29 @@ paths:
                       electricity_base_fee_eur_per_month:
                         type: number
                         example: 12.50
+                      annual_budget_kwh:
+                        type: number
+                        example: 3500.0
+                        description: Configured annual house electricity budget in kWh/year (0.0 = disabled)
+                      billing_start_date:
+                        type: string
+                        example: "01-01"
+                        description: Annual billing-period start date (MM-DD)
+                      budget_tolerance_percent:
+                        type: number
+                        example: 20.0
+                        description: Trend & single-day spike tolerance percentage (1.0..=200.0)
+                      building_insulation_class:
+                        type: string
+                        enum: [uninsulated_old, partially_insulated, standard_din, modern_insulated, custom]
+                        example: standard_din
+                        description: House-wide building insulation preset (uninsulated_old=0.55, partially_insulated=0.60, standard_din=0.70, modern_insulated=0.80, custom)
+                      thermal_bridge_frsi:
+                        type: number
+                        minimum: 0.40
+                        maximum: 0.95
+                        example: 0.70
+                        description: House-wide DIN 4108-2 thermal-bridge temperature factor f_Rsi (0.40..=0.95, default 0.70)
                       currency:
                         type: string
                         example: EUR
@@ -2625,8 +2941,8 @@ paths:
     put:
       tags:
         - System
-      summary: Update system energy settings (alias)
-      description: Alias endpoint for `PUT /api/v1/system/energy` updating the electricity tariff (EUR/kWh) and/or monthly base fee (EUR/month) with Last-Write-Wins (LWW) protection.
+      summary: Update system energy & building climate settings (alias)
+      description: Alias endpoint for `PUT /api/v1/system/energy` updating electricity tariff, monthly base fee, annual budget, and/or DIN 4108-2 building insulation class & f_Rsi with Last-Write-Wins (LWW) protection.
       operationId: updateSystemSettings
       parameters:
         - in: header
@@ -2655,6 +2971,33 @@ paths:
                   maximum: 500.0
                   example: 12.50
                   description: Monthly electricity base fee in EUR/month (0.00 to 500.00; also accepted via aliases 'base_fee_eur_per_month', 'electricity_base_fee', or 'monthly_base_fee')
+                annual_budget_kwh:
+                  type: number
+                  minimum: 0.0
+                  maximum: 100000.0
+                  example: 3500.0
+                  description: Optional annual house electricity budget in kWh/year (0.0 = disabled; aliases 'yearly_budget_kwh', 'max_annual_kwh')
+                billing_start_date:
+                  type: string
+                  example: "01-01"
+                  description: Optional billing-year start date formatted as MM-DD (aliases 'budget_start_date', 'billing_period_start')
+                budget_tolerance_percent:
+                  type: number
+                  minimum: 1.0
+                  maximum: 200.0
+                  example: 20.0
+                  description: Optional trend & spike tolerance percentage (1.0 to 200.0; aliases 'tolerance_percent', 'trend_tolerance_percent')
+                building_insulation_class:
+                  type: string
+                  enum: [uninsulated_old, partially_insulated, standard_din, modern_insulated, custom]
+                  example: partially_insulated
+                  description: Optional house-wide building insulation preset (uninsulated_old=0.55, partially_insulated=0.60, standard_din=0.70, modern_insulated=0.80, custom; alias 'insulation_class')
+                thermal_bridge_frsi:
+                  type: number
+                  minimum: 0.40
+                  maximum: 0.95
+                  example: 0.60
+                  description: Optional house-wide DIN 4108-2 thermal-bridge temperature factor f_Rsi (0.40 to 0.95; aliases 'frsi', 'f_rsi')
                 client_timestamp:
                   type: number
                   example: 1729685400123
@@ -2676,7 +3019,7 @@ paths:
                     example: success
                   message:
                     type: string
-                    example: "Energy settings updated"
+                    example: "System settings updated"
                   data:
                     type: object
                     properties:
@@ -2686,6 +3029,29 @@ paths:
                       electricity_base_fee_eur_per_month:
                         type: number
                         example: 12.50
+                      annual_budget_kwh:
+                        type: number
+                        example: 3500.0
+                        description: Configured annual house electricity budget in kWh/year (0.0 = disabled)
+                      billing_start_date:
+                        type: string
+                        example: "01-01"
+                        description: Annual billing-period start date (MM-DD)
+                      budget_tolerance_percent:
+                        type: number
+                        example: 20.0
+                        description: Trend & single-day spike tolerance percentage (1.0..=200.0)
+                      building_insulation_class:
+                        type: string
+                        enum: [uninsulated_old, partially_insulated, standard_din, modern_insulated, custom]
+                        example: standard_din
+                        description: House-wide building insulation preset (uninsulated_old=0.55, partially_insulated=0.60, standard_din=0.70, modern_insulated=0.80, custom)
+                      thermal_bridge_frsi:
+                        type: number
+                        minimum: 0.40
+                        maximum: 0.95
+                        example: 0.70
+                        description: House-wide DIN 4108-2 thermal-bridge temperature factor f_Rsi (0.40..=0.95, default 0.70)
                       currency:
                         type: string
                         example: EUR
@@ -3423,6 +3789,7 @@ paths:
               - PowerSchedule
               - AdaptiveStart
               - PresenceProfiling
+              - EnergyGuard
           description: Automation feature identifier ('PowerSchedule' is accepted as an alias for 'HeatingSchedule').
         - in: query
           name: scope
@@ -3520,6 +3887,7 @@ paths:
               - PowerSchedule
               - AdaptiveStart
               - PresenceProfiling
+              - EnergyGuard
           description: Automation feature identifier ('PowerSchedule' is accepted as an alias for 'HeatingSchedule').
         - in: query
           name: scope
@@ -3572,7 +3940,7 @@ paths:
                   type: object
                   example:
                     outdoor_temp_threshold: 16.0
-                  description: Feature configuration dictionary (for HeatingSchedule / PowerSchedule, top-level shorthand keys 'days', 'schedule', 'preheat_enabled', 'comfort_temp', and 'eco_temp' are also accepted without an outer 'config' wrapper).
+                  description: Feature configuration dictionary (for HeatingSchedule / PowerSchedule and EnergyGuard, top-level shorthand keys such as 'days', 'schedule', 'preheat_enabled', 'comfort_temp', 'eco_temp', 'max_daily_kwh', 'tolerance_percent', and 'action_on_limit' are also accepted without an outer 'config' wrapper).
                 scope:
                   type: string
                   enum: [global, group, device]

@@ -2,7 +2,7 @@
 //!
 //! Enforces intra-cycle precedence (`VacationMode` > `WeatherSmartHeating` >
 //! `PresenceProfiling` > $\max(T_{\text{guard}}, T_{\text{preheat}})$ >
-//! `HeatingSchedule` > `ApparentTemperature`).
+//! `EnergyGuard` > `HeatingSchedule` > `ApparentTemperature`).
 
 use std::collections::{HashMap, HashSet};
 
@@ -10,6 +10,7 @@ use chrono::DateTime;
 use chrono_tz::Tz;
 use serde_json::Value;
 
+use super::chain_climate::resolve_active_schedule_slot_id;
 use super::runner::RulesEngine;
 use super::scopes::{
     ScopeConfigMap, bind_configs_to_targets, ensure_group_sensor_binding, merge_global_fallbacks,
@@ -149,19 +150,52 @@ impl RulesEngine {
             .filter(|t| !vacation_locked.contains(&normalize_ain(t)))
             .cloned()
             .collect();
+        let (present, sched) = self
+            .run_climate_and_guard_tiers(rules, &configs, targets, &unlocked, is_global, now_dt)
+            .await;
+        self.run_schedule_step(
+            rules, &configs, targets, &present, &sched, is_global, now_dt,
+        )
+        .await;
+        let scope_ref = (scope_type, scope_id);
+        self.finalize_scope_chain(
+            rules,
+            &configs,
+            targets,
+            &unlocked,
+            &sched,
+            vacation_locked,
+            is_global,
+            scope_ref,
+            now_dt,
+            scope_traces,
+        )
+        .await;
+    }
+
+    /// Runs `WeatherSmartHeating`, `PresenceProfiling`, `AdaptiveStart`, `HumidityControl`, & `EnergyGuard`.
+    async fn run_climate_and_guard_tiers(
+        &self,
+        rules: &mut RuleSet,
+        configs: &ScopeConfigMap,
+        targets: &[String],
+        unlocked: &[String],
+        is_global: bool,
+        now_dt: DateTime<Tz>,
+    ) -> (Vec<String>, Vec<String>) {
         let non_summer = self
-            .run_weather_step(rules, &configs, &unlocked, is_global, now_dt)
+            .run_weather_step(rules, configs, unlocked, is_global, now_dt)
             .await;
         let present = self
-            .run_presence_step(rules, &configs, &non_summer, now_dt)
+            .run_presence_step(rules, configs, &non_summer, now_dt)
             .await;
         let post_preheat = self
-            .run_adaptive_start_step(rules, &configs, targets, &present, is_global, now_dt)
+            .run_adaptive_start_step(rules, configs, targets, &present, is_global, now_dt)
             .await;
-        let sched_targets = self
+        let post_humidity = self
             .run_humidity_step(
                 rules,
-                &configs,
+                configs,
                 &non_summer,
                 &post_preheat,
                 is_global,
@@ -169,29 +203,14 @@ impl RulesEngine {
                 now_dt,
             )
             .await;
-        self.run_schedule_step(
-            rules,
-            &configs,
-            targets,
-            &present,
-            &sched_targets,
-            is_global,
-            now_dt,
-        )
-        .await;
-        self.finalize_scope_chain(
-            rules,
-            &configs,
-            targets,
-            &unlocked,
-            &sched_targets,
-            vacation_locked,
-            is_global,
-            (scope_type, scope_id),
-            now_dt,
-            scope_traces,
-        )
-        .await;
+        let blocked = self
+            .run_energy_guard_step(rules, configs, targets, is_global, now_dt)
+            .await;
+        let sched_targets = post_humidity
+            .into_iter()
+            .filter(|t| !blocked.contains(&normalize_ain(t)))
+            .collect();
+        (present, sched_targets)
     }
 
     /// Pre-enriches room-sensor temperatures and synchronizes `comfort`/`eco` thermostat presets.
@@ -318,18 +337,17 @@ impl RulesEngine {
         }
         prs_cfg.affected_devices = filter_target_list(&prs_cfg.affected_devices, active_targets);
         let eff_active = prs_on && !prs_cfg.affected_devices.is_empty();
+        let active_slot = resolve_active_schedule_slot_id(configs, now_dt);
+        rules.presence.expire_slot_bypasses(
+            &prs_cfg.affected_devices,
+            &self.registry,
+            active_slot.as_deref(),
+        );
         let sched_base = resolve_scheduled_base_temp(configs, now_dt);
+        let (reg, db, aha, tr) = (&self.registry, &self.db, &self.aha, &self.tr064);
         rules
             .presence
-            .evaluate(
-                &prs_cfg,
-                eff_active,
-                &self.registry,
-                &self.db,
-                &self.aha,
-                &self.tr064,
-                sched_base,
-            )
+            .evaluate(&prs_cfg, eff_active, reg, db, aha, tr, sched_base)
             .await;
         active_targets
             .iter()

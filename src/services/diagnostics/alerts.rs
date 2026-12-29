@@ -9,28 +9,27 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
+use super::device_alerts::{DeviceAlertContext, build_device_alerts};
 use crate::core::config::{AppConfig, resolve_database_path};
 use crate::core::constants::{
     app_meta::SYSLOG_IDENTIFIER,
     diagnostics_defaults::{
-        ALERT_BATTERY_LOW, ALERT_DB_UNHEALTHY, ALERT_DEVICE_OFFLINE, ALERT_FRITZ_OFFSET_ACTIVE,
-        ALERT_SERVICE_DEGRADED, ALERT_STORAGE_LOW, ALERT_VALVE_ERROR_PREFIX,
-        ALERT_WEATHER_DEGRADED, BYTES_PER_GIB, BYTES_PER_MIB, DISK_FAIL_PERCENT, DISK_WARN_PERCENT,
+        ALERT_DB_UNHEALTHY, ALERT_ENERGY_BUDGET_EXCEEDED, ALERT_SERVICE_DEGRADED,
+        ALERT_STORAGE_LOW, ALERT_WEATHER_DEGRADED, BYTES_PER_GIB, BYTES_PER_MIB, DISK_FAIL_PERCENT,
+        DISK_WARN_PERCENT,
     },
     service_defaults::CREATE_SERVICE,
 };
 use crate::core::diagnostics::{query_disk_space, resolve_storage_probe_dir};
-use crate::core::domain_constants::hardware::{
-    device_types,
-    fritz_api::thermostat_error_description,
-    special_devices::{WEATHER_AIN, WEATHER_NAME},
+use crate::core::domain_constants::{
+    analytics::energy_defaults::BUDGET_STATUS_EXCEEDED,
+    hardware::special_devices::{WEATHER_AIN, WEATHER_NAME},
 };
 use crate::core::process::run_command_captured;
 use crate::core::psychrometrics::round_decimals;
 use crate::core::security::{PathPresence, probe_path_presence};
 use crate::db::Database;
 use crate::db::storage::format_bytes_human;
-use crate::services::automation::actuation::RULE_TEMP_EPSILON;
 use crate::services::rate_limiter::RateLimiter;
 use crate::services::weather::WeatherService;
 
@@ -61,30 +60,50 @@ pub fn build_full_health_checks(
 #[must_use]
 pub fn collect_active_alerts(health: &Value, domain: &Value, has_weather: bool) -> Vec<Value> {
     let mut alerts = collect_system_health_alerts(health);
-    if has_weather && let Some(ws_chk) = health.pointer("/adapters/weather_service") {
-        let st = ws_chk
-            .get("status")
-            .and_then(Value::as_str)
-            .unwrap_or("pass");
-        if matches!(st, "warn" | "fail") {
-            let pstate = ws_chk
-                .get("provider_state")
-                .and_then(Value::as_str)
-                .unwrap_or("unknown");
-            alerts.push(json!({
-                "severity": "warning", "category": "adapter", "code": ALERT_WEATHER_DEGRADED,
-                "device": WEATHER_AIN, "name": WEATHER_NAME,
-                "message": format!("Weather service state is '{pstate}'"),
-            }));
-        }
+    append_weather_adapter_alert(health, has_weather, &mut alerts);
+    if let Some(budget) = domain.pointer("/digital_twin/house_energy_summary/budget")
+        && budget.get("budget_status").and_then(Value::as_str) == Some(BUDGET_STATUS_EXCEEDED)
+    {
+        alerts.push(json!({
+            "severity": "warning", "category": "system", "code": ALERT_ENERGY_BUDGET_EXCEEDED,
+            "device": "house", "name": "House Energy Budget",
+            "message": "House electricity consumption exceeds the dynamic annual budget trajectory",
+        }));
     }
     if let Some(devs) = domain
         .pointer("/digital_twin/devices")
         .and_then(Value::as_array)
     {
-        alerts.extend(build_device_alerts(devs));
+        let ctx = DeviceAlertContext::from_domain(domain);
+        alerts.extend(build_device_alerts(devs, &ctx));
     }
     alerts
+}
+
+// =============================================================================
+/// Appends `weather_service_degraded` when the weather adapter health check is `warn` or `fail`.
+fn append_weather_adapter_alert(health: &Value, has_weather: bool, alerts: &mut Vec<Value>) {
+    if !has_weather {
+        return;
+    }
+    let Some(ws_chk) = health.pointer("/adapters/weather_service") else {
+        return;
+    };
+    let st = ws_chk
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("pass");
+    if matches!(st, "warn" | "fail") {
+        let pstate = ws_chk
+            .get("provider_state")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        alerts.push(json!({
+            "severity": "warning", "category": "adapter", "code": ALERT_WEATHER_DEGRADED,
+            "device": WEATHER_AIN, "name": WEATHER_NAME,
+            "message": format!("Weather service state is '{pstate}'"),
+        }));
+    }
 }
 
 // =============================================================================
@@ -186,22 +205,14 @@ fn build_offline_db_check(db_path: &Path, force_restricted: bool, open_err: Opti
     }
     if force_restricted || probe_path_presence(db_path) == PathPresence::Restricted {
         return json!({
-            "status": "pass",
-            "attached": false,
-            "restricted": true,
+            "status": "pass", "attached": false, "restricted": true,
             "note": "Protected (0750/0640 — run with sudo for SQLite metrics)",
         });
     }
     json!({
-        "status": "pass",
-        "attached": false,
-        "restricted": false,
-        "db_size_bytes": 0,
-        "wal_size_bytes": 0,
-        "db_size_mb": 0.0,
-        "wal_size_mb": 0.0,
-        "total_size_human": "0.00 B",
-        "row_counts": {},
+        "status": "pass", "attached": false, "restricted": false,
+        "db_size_bytes": 0, "wal_size_bytes": 0, "db_size_mb": 0.0, "wal_size_mb": 0.0,
+        "total_size_human": "0.00 B", "row_counts": {},
     })
 }
 
@@ -220,12 +231,9 @@ fn build_fallback_storage_check(probe_dir: &Path) -> Value {
     };
     let free_human = format_bytes_human(disk.free_bytes);
     json!({
-        "status": status,
-        "free_gb": round_decimals(disk.free_bytes as f64 / BYTES_PER_GIB, 2),
-        "used_percent": disk.used_percent,
-        "disk_free_bytes": disk.free_bytes,
-        "disk_free_human": free_human,
-        "disk_used_percent": disk.used_percent,
+        "status": status, "free_gb": round_decimals(disk.free_bytes as f64 / BYTES_PER_GIB, 2),
+        "used_percent": disk.used_percent, "disk_free_bytes": disk.free_bytes,
+        "disk_free_human": free_human, "disk_used_percent": disk.used_percent,
     })
 }
 
@@ -283,12 +291,9 @@ fn build_storage_check(disk_info: &Value) -> Value {
         .unwrap_or("0 B");
 
     json!({
-        "status": status,
-        "free_gb": round_decimals(free_bytes as f64 / BYTES_PER_GIB, 2),
-        "used_percent": used_pct,
-        "disk_free_bytes": free_bytes,
-        "disk_free_human": free_human,
-        "disk_used_percent": used_pct,
+        "status": status, "free_gb": round_decimals(free_bytes as f64 / BYTES_PER_GIB, 2),
+        "used_percent": used_pct, "disk_free_bytes": free_bytes,
+        "disk_free_human": free_human, "disk_used_percent": used_pct,
     })
 }
 
@@ -350,12 +355,13 @@ fn collect_adapter_checks(
     rate_limiter: Option<&RateLimiter>,
 ) -> Value {
     let mut ws_state = weather.map_or_else(|| String::from("unknown"), WeatherService::get_status);
-    if ws_state == "unknown"
-        && weather
-            .and_then(WeatherService::get_current_weather)
-            .is_some()
-    {
+    let has_fresh = weather
+        .and_then(WeatherService::get_current_weather)
+        .is_some();
+    if ws_state == "unknown" && has_fresh {
         ws_state = String::from("online");
+    } else if ws_state == "online" && !has_fresh {
+        ws_state = String::from("stale");
     }
     let ws_status = if ws_state == "online" { "pass" } else { "warn" };
     let tracked = rate_limiter.map_or(0, RateLimiter::tracked_keys_count);
@@ -369,98 +375,5 @@ fn collect_adapter_checks(
             "enabled": config.rate_limit.enabled,
             "tracked_keys_count": tracked,
         },
-    })
-}
-
-// =============================================================================
-/// Derives active hardware alerts (`offline`, `battery_low`, `valve_error`, `fritz_offset`).
-fn build_device_alerts(devices: &[Value]) -> Vec<Value> {
-    let mut alerts = Vec::new();
-    for dev in devices {
-        let ain = dev.get("ain").and_then(Value::as_str).unwrap_or("");
-        if ain.is_empty() || ain == WEATHER_AIN {
-            continue;
-        }
-        let name = dev
-            .get("name")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(ain);
-        append_reachability_and_battery_alerts(dev, ain, name, &mut alerts);
-        append_thermostat_hardware_alerts(dev, ain, name, &mut alerts);
-    }
-    alerts
-}
-
-// =============================================================================
-/// Appends `device_offline` and `battery_low` alerts for `dev` onto `alerts`.
-fn append_reachability_and_battery_alerts(
-    dev: &Value,
-    ain: &str,
-    name: &str,
-    alerts: &mut Vec<Value>,
-) {
-    if dev.get("present").and_then(Value::as_bool) == Some(false) {
-        alerts.push(json!({
-            "severity": "warning", "category": "device", "code": ALERT_DEVICE_OFFLINE,
-            "device": ain, "name": name,
-            "message": format!("Device '{name}' ({ain}) is offline (not reachable via FRITZ!Box)"),
-        }));
-    }
-    if dev.get("battery_low").and_then(Value::as_bool) == Some(true) {
-        let bat = dev.get("battery_level").and_then(Value::as_i64);
-        let sfx = bat.map_or_else(String::new, |b| format!(" ({b}%)"));
-        alerts.push(json!({
-            "severity": "warning", "category": "device", "code": ALERT_BATTERY_LOW,
-            "device": ain, "name": name, "battery_level": bat,
-            "message": format!("Device '{name}' ({ain}) reports low battery{sfx}"),
-        }));
-    }
-}
-
-// =============================================================================
-/// Appends `valve_error_1..6` and `fritz_offset_active` alerts for thermostats onto `alerts`.
-fn append_thermostat_hardware_alerts(dev: &Value, ain: &str, name: &str, alerts: &mut Vec<Value>) {
-    let err_code = dev.get("error_code").and_then(Value::as_u64).unwrap_or(0);
-    if err_code > 0 {
-        alerts.push(build_valve_error_alert(dev, ain, name, err_code));
-    }
-    let dtype = dev.get("device_type").and_then(Value::as_str).unwrap_or("");
-    let f_off = dev
-        .get("fritz_temperature_offset")
-        .and_then(Value::as_f64)
-        .unwrap_or(0.0);
-    if matches!(
-        dtype,
-        device_types::THERMOSTAT | device_types::THERMOSTAT_GROUP
-    ) && f_off.abs() >= RULE_TEMP_EPSILON
-    {
-        let msg = format!(
-            "Thermostat '{name}' ({ain}) has an active FRITZ!Box hardware offset \
-             ({f_off:+.1} °C); set FRITZ!Box offset to 0.0 °C to enable CowHome calibration"
-        );
-        alerts.push(json!({
-            "severity": "warning", "category": "device", "code": ALERT_FRITZ_OFFSET_ACTIVE,
-            "device": ain, "name": name, "fritz_temperature_offset": f_off, "message": msg,
-        }));
-    }
-}
-
-// =============================================================================
-/// Builds a structured `valve_error_<code>` alert entry for `dev`.
-fn build_valve_error_alert(dev: &Value, ain: &str, name: &str, err_code: u64) -> Value {
-    #[allow(clippy::cast_possible_truncation)]
-    let desc = dev
-        .get("error_description")
-        .and_then(Value::as_str)
-        .map_or_else(
-            || thermostat_error_description(err_code as u8).to_owned(),
-            str::to_owned,
-        );
-    json!({
-        "severity": "error", "category": "device",
-        "code": format!("{ALERT_VALVE_ERROR_PREFIX}{err_code}"),
-        "device": ain, "name": name, "error_code": err_code, "error_description": desc,
-        "message": format!("Thermostat '{name}' ({ain}) valve error {err_code}: {desc}"),
     })
 }

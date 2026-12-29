@@ -5,6 +5,7 @@
 //! Modules are ordered strictly bottom-up with zero upward dependencies to `services`,
 //! `setup`, or `cli`.
 
+pub mod building_physics;
 pub mod config;
 pub mod config_io;
 pub mod config_schema;
@@ -14,6 +15,7 @@ pub mod constants;
 pub mod diagnostics;
 pub mod domain_constants;
 pub mod energy_analytics;
+pub mod energy_budget;
 pub mod error;
 pub mod fs_security;
 pub mod heating_forecast;

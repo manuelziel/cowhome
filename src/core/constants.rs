@@ -11,7 +11,7 @@ pub mod app_meta {
     /// Semantic version (`SemVer 2.0.0`) synchronized with `CHANGELOG.md`.
     pub const VERSION: &str = env!("CARGO_PKG_VERSION");
     /// Release date (`YYYY-MM-DD`) synchronized with `CHANGELOG.md`.
-    pub const LAST_MODIFIED: &str = "2026-12-27";
+    pub const LAST_MODIFIED: &str = "2026-12-29";
     /// Package author(s) from `Cargo.toml`.
     pub const AUTHORS: &str = env!("CARGO_PKG_AUTHORS");
     /// Short package summary displayed in CLI banners.
@@ -380,6 +380,20 @@ pub mod diagnostics_defaults {
     pub const ALERT_STORAGE_LOW: &str = "storage_space_low";
     /// Canonical alert code when `systemd` unit is not `active`.
     pub const ALERT_SERVICE_DEGRADED: &str = "systemd_service_degraded";
+    /// Canonical alert code when the house annual electricity budget is exceeded.
+    pub const ALERT_ENERGY_BUDGET_EXCEEDED: &str = "house_energy_budget_exceeded";
+    /// Canonical alert code when a switch/meter exceeds its daily kWh or trend limit.
+    pub const ALERT_DEVICE_ENERGY_EXCEEDED: &str = "device_daily_kwh_exceeded";
+    /// Canonical alert code when `EnergyGuard` turned off a switch after reaching its daily limit.
+    pub const ALERT_DEVICE_ENERGY_CUTOFF: &str = "device_energy_cutoff";
+    /// Canonical alert code when `DIN 4108-2` thermal-bridge humidity stays `>= 80 %` after debounce.
+    pub const ALERT_MOLD_RISK_WARNING: &str = "mold_risk_warning";
+    /// Canonical alert code when indoor relative humidity stays above threshold after debounce.
+    pub const ALERT_HIGH_HUMIDITY_WARNING: &str = "high_humidity_warning";
+    /// Canonical alert code when a window remains open `>= 30 min` during cold/heating conditions.
+    pub const ALERT_WINDOW_OPEN_LONG: &str = "window_open_long";
+    /// Canonical alert code when an indoor thermostat/sensor drops to `<= 10.0 °C` (`>= 11.0 °C` reset).
+    pub const ALERT_FROST_RISK_WARNING: &str = "frost_risk_warning";
     /// Substring tokens identifying secret keys during recursive JSON redaction.
     pub const SENSITIVE_KEY_TOKENS: &[&str] = &[
         "api_key",

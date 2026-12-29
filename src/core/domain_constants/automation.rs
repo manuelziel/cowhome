@@ -16,6 +16,9 @@ pub mod weather_defaults {
     pub const TIMEZONE_AUTO: &str = "auto";
     /// Default weather polling interval in seconds (`1` hour).
     pub const UPDATE_INTERVAL_SECS: u64 = 3600;
+    /// Maximum tolerated outdoor weather age in seconds (`3` hours) before turning off
+    /// outdoor-dependent thermal-bridge & ventilation calculations without dummy fallbacks.
+    pub const WEATHER_MAX_STALE_SECS: f64 = 10_800.0;
     /// Default forecast horizon in days.
     pub const FORECAST_DAYS: u8 = 5;
     /// Maximum forecast horizon accepted by Open-Meteo (`16` days).
@@ -96,8 +99,10 @@ pub mod automation_identifiers {
     pub const ADAPTIVE_START: &str = "AdaptiveStart";
     /// TR-064 Wi-Fi presence auto-away setback.
     pub const PRESENCE_PROFILING: &str = "PresenceProfiling";
+    /// Smart-plug & switch-group daily kWh & trend energy guard (`EnergyGuard`).
+    pub const ENERGY_GUARD: &str = "EnergyGuard";
 
-    /// Canonical list of all 7 backend automation features.
+    /// Canonical list of all 8 backend automation features.
     pub const ALL_FEATURES: &[&str] = &[
         WEATHER_SMART_HEATING,
         HUMIDITY_CONTROL,
@@ -106,6 +111,7 @@ pub mod automation_identifiers {
         HEATING_SCHEDULE,
         ADAPTIVE_START,
         PRESENCE_PROFILING,
+        ENERGY_GUARD,
     ];
 
     /// Global house-wide scope identifier.
@@ -170,7 +176,7 @@ pub mod automation_identifiers {
 }
 
 // =============================================================================
-/// Default parameters and physical thresholds for all 7 automation rules.
+/// Default parameters and physical thresholds for all 8 automation rules.
 pub mod automation_defaults {
     /// Default `RulesEngine` evaluation interval in seconds.
     pub const ENGINE_INTERVAL_SECS: u64 = 60;
@@ -266,6 +272,43 @@ pub mod automation_defaults {
     pub const HUMIDITY_TRANSIENT_ABS_JUMP_GM3: f64 = 1.5;
     /// 10-minute indoor cooling drop (`-1.0 °C`) suppressing shielding during window ventilation.
     pub const HUMIDITY_WINDOW_DROP_DELTA_C: f64 = -1.0;
+
+    /// Default daily energy limit (`2.0 kWh/day`) for `EnergyGuard`.
+    pub const ENERGY_GUARD_DEFAULT_MAX_DAILY_KWH: f64 = 2.0;
+    /// Minimum daily energy limit (`0.0 kWh/day` = trend-only monitoring without hard daily cap).
+    pub const ENERGY_GUARD_MIN_MAX_DAILY_KWH: f64 = 0.0;
+    /// Maximum daily energy limit (`10_000.0 kWh/day`) for `EnergyGuard`.
+    pub const ENERGY_GUARD_MAX_DAILY_KWH: f64 = 10_000.0;
+    /// Default warning/trend tolerance percentage (`20.0 %`) for `EnergyGuard`.
+    pub const ENERGY_GUARD_DEFAULT_TOLERANCE_PCT: f64 = 20.0;
+    /// Minimum warning/trend tolerance percentage (`1.0 %`) for `EnergyGuard`.
+    pub const ENERGY_GUARD_MIN_TOLERANCE_PCT: f64 = 1.0;
+    /// Maximum warning/trend tolerance percentage (`200.0 %`) for `EnergyGuard`.
+    pub const ENERGY_GUARD_MAX_TOLERANCE_PCT: f64 = 200.0;
+    /// Non-invasive `EnergyGuard` action emitting alerts without switching power off.
+    pub const ENERGY_ACTION_NOTIFY_ONLY: &str = "notify_only";
+    /// Active `EnergyGuard` action turning off a switch once the daily limit is reached.
+    pub const ENERGY_ACTION_TURN_OFF: &str = "turn_off";
+    /// `EnergyGuard` switch status: within daily limit and trend bounds.
+    pub const ENERGY_GUARD_STATUS_OK: &str = "ok";
+    /// `EnergyGuard` switch status: approaching daily kWh limit inside pre-warning margin.
+    pub const ENERGY_GUARD_STATUS_WARNING: &str = "warning";
+    /// `EnergyGuard` switch status: 7-day trend rising above configured tolerance percentage.
+    pub const ENERGY_GUARD_STATUS_TREND_WARNING: &str = "trend_warning";
+    /// `EnergyGuard` switch status: daily kWh limit exceeded under `notify_only` mode.
+    pub const ENERGY_GUARD_STATUS_EXCEEDED: &str = "exceeded";
+    /// `EnergyGuard` switch status: switch automatically turned off and locked for today.
+    pub const ENERGY_GUARD_STATUS_CUTOFF_ACTIVE: &str = "cutoff_active";
+    /// `EnergyGuard` switch status: user manually re-enabled switch after same-day cutoff.
+    pub const ENERGY_GUARD_STATUS_MANUAL_BYPASS: &str = "manual_bypass";
+    /// Continuous open-window duration in minutes (`30 min`) triggering `window_open_long`.
+    pub const WINDOW_OPEN_ALERT_MINUTES: u64 = 30;
+    /// Outdoor temperature ceiling (`15.0 °C`) below which `window_open_long` alerts fire.
+    pub const WINDOW_OPEN_ALERT_MAX_OUTDOOR_C: f64 = 15.0;
+    /// Indoor temperature threshold (`10.0 °C`) triggering critical `frost_risk_warning`.
+    pub const FROST_RISK_TRIGGER_TEMP_C: f64 = 10.0;
+    /// Indoor recovery temperature (`11.0 °C`, `+1.0 K` hysteresis) clearing `frost_risk_warning`.
+    pub const FROST_RISK_RECOVERY_TEMP_C: f64 = 11.0;
 }
 
 // =============================================================================
@@ -281,8 +324,40 @@ pub mod psychrometrics {
     pub const ABS_HUMIDITY_FACTOR: f64 = 216.7;
     /// Zero Celsius in Kelvin (`K`).
     pub const KELVIN_OFFSET: f64 = 273.15;
-    /// `DIN 4108-2` critical thermal-bridge temperature factor (`f_Rsi`).
+    /// `DIN 4108-2` default critical thermal-bridge temperature factor (`f_Rsi`).
     pub const DIN_4108_FRSI: f64 = 0.70;
+    /// Minimum configurable `DIN 4108-2` thermal-bridge temperature factor (`0.40`).
+    pub const MIN_THERMAL_BRIDGE_FRSI: f64 = 0.40;
+    /// Maximum configurable `DIN 4108-2` thermal-bridge temperature factor (`0.95`).
+    pub const MAX_THERMAL_BRIDGE_FRSI: f64 = 0.95;
+    /// Reference `f_Rsi` for uninsulated older masonry buildings (`0.55`).
+    pub const FRSI_UNINSULATED_OLD: f64 = 0.55;
+    /// Reference `f_Rsi` for partially insulated older masonry / interior-backed walls (`0.60`).
+    pub const FRSI_PARTIALLY_INSULATED: f64 = 0.60;
+    /// Reference `f_Rsi` for `DIN 4108-2` minimum-insulation standard buildings (`0.70`).
+    pub const FRSI_STANDARD_DIN: f64 = DIN_4108_FRSI;
+    /// Reference `f_Rsi` for modern well-insulated (`GEG`/`KfW`) buildings (`0.80`).
+    pub const FRSI_MODERN_INSULATED: f64 = 0.80;
+    /// Insulation preset identifier: uninsulated older masonry (`f_Rsi = 0.55`).
+    pub const INSULATION_CLASS_UNINSULATED_OLD: &str = "uninsulated_old";
+    /// Insulation preset identifier: partially insulated older masonry (`f_Rsi = 0.60`).
+    pub const INSULATION_CLASS_PARTIALLY_INSULATED: &str = "partially_insulated";
+    /// Insulation preset identifier: standard `DIN 4108-2` insulated stock (`f_Rsi = 0.70`).
+    pub const INSULATION_CLASS_STANDARD_DIN: &str = "standard_din";
+    /// Insulation preset identifier: modern well-insulated new build (`f_Rsi = 0.80`).
+    pub const INSULATION_CLASS_MODERN_INSULATED: &str = "modern_insulated";
+    /// Insulation preset identifier: user-defined custom `f_Rsi` (`0.40..=0.95`).
+    pub const INSULATION_CLASS_CUSTOM: &str = "custom";
+    /// `system_settings` key storing the house-wide building insulation preset class.
+    pub const SETTING_KEY_BUILDING_INSULATION_CLASS: &str = "building_insulation_class";
+    /// `system_settings` key storing the house-wide `DIN 4108-2` thermal-bridge factor `f_Rsi`.
+    pub const SETTING_KEY_THERMAL_BRIDGE_FRSI: &str = "thermal_bridge_frsi";
+    /// Accepted JSON request & backup keys for the building insulation preset class.
+    pub const INSULATION_CLASS_KEYS: &[&str] =
+        &[SETTING_KEY_BUILDING_INSULATION_CLASS, "insulation_class"];
+    /// Accepted JSON request & backup keys for the `DIN 4108-2` thermal-bridge factor `f_Rsi`.
+    pub const THERMAL_BRIDGE_FRSI_KEYS: &[&str] =
+        &[SETTING_KEY_THERMAL_BRIDGE_FRSI, "frsi", "f_rsi"];
     /// Target safe thermal-bridge surface relative humidity (`%`).
     pub const WALL_RH_TARGET_MAX_PCT: f64 = 75.0;
     /// `DIN 4108-2` mold germination limit on thermal bridges (`80 %` RH).

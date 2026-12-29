@@ -13,6 +13,7 @@ use super::actuation::preheat_paused_reasons;
 use super::adaptive_start::AdaptiveStartRule;
 use super::apparent_temp::ApparentTemperatureRule;
 use super::climate::{VacationModeRule, WeatherSmartHeatingRule};
+use super::energy_guard::EnergyGuardRule;
 use super::humidity::HumidityControlRule;
 use super::presence::PresenceProfilingRule;
 use super::schedule::HeatingScheduleRule;
@@ -23,7 +24,7 @@ use super::scopes::{
 };
 use crate::core::domain_constants::{
     automation::automation_identifiers::{
-        ADAPTIVE_START, APPARENT_TEMPERATURE, HEATING_SCHEDULE, HUMIDITY_CONTROL,
+        ADAPTIVE_START, APPARENT_TEMPERATURE, ENERGY_GUARD, HEATING_SCHEDULE, HUMIDITY_CONTROL,
         PRESENCE_PROFILING, VACATION_MODE, WEATHER_SMART_HEATING,
     },
     hardware::{device_types, special_devices::GROUP_ID_PREFIX},
@@ -33,14 +34,14 @@ use crate::core::psychrometrics::round_decimals;
 use crate::core::time_util::{normalize_ain, now_epoch_f64};
 use crate::db::Database;
 use crate::models::automation::{
-    AdaptiveStartConfig, ApparentTemperatureConfig, HeatingScheduleConfig, HumidityControlConfig,
-    PresenceProfilingConfig, VacationModeConfig, WeatherSmartHeatingConfig,
+    AdaptiveStartConfig, ApparentTemperatureConfig, EnergyGuardConfig, HeatingScheduleConfig,
+    HumidityControlConfig, PresenceProfilingConfig, VacationModeConfig, WeatherSmartHeatingConfig,
 };
 use crate::models::registry::StateRegistry;
 use crate::services::weather::WeatherService;
 
 // =============================================================================
-/// Container owning all 7 stateful automation rule evaluators inside [`super::RulesEngine`].
+/// Container owning all 8 stateful automation rule evaluators inside [`super::RulesEngine`].
 #[derive(Debug)]
 pub(super) struct RuleSet {
     /// Seasonal `Summer Pause` rule (`WeatherSmartHeating`).
@@ -57,10 +58,12 @@ pub(super) struct RuleSet {
     pub adaptive_start: AdaptiveStartRule,
     /// TR-064 Wi-Fi presence auto-away rule (`PresenceProfiling`).
     pub presence: PresenceProfilingRule,
+    /// Smart-plug & switch-group daily kWh & trend guard (`EnergyGuard`).
+    pub energy_guard: EnergyGuardRule,
 }
 
 impl RuleSet {
-    /// Instantiates all 7 stateful automation rule instances.
+    /// Instantiates all 8 stateful automation rule instances.
     #[must_use]
     pub fn new(logger: &Logger) -> Self {
         Self {
@@ -71,6 +74,7 @@ impl RuleSet {
             schedule: HeatingScheduleRule::new(logger.clone()),
             adaptive_start: AdaptiveStartRule::new(logger.clone()),
             presence: PresenceProfilingRule::new(logger.clone()),
+            energy_guard: EnergyGuardRule::new(logger.clone()),
         }
     }
 }
@@ -276,6 +280,10 @@ pub(super) fn build_cycle_evaluation_trace(
         })
         .collect();
 
+    let mut all_overrides = rules.schedule.manual_override_ains();
+    all_overrides.extend(rules.humidity.manual_override_ains());
+    let bypass_ains = rules.energy_guard.active_manual_bypass_ains();
+
     json!({
         "evaluated_at_epoch": round_decimals(now_ts, 3),
         "evaluated_at_local_iso": now_dt.to_rfc3339(),
@@ -287,7 +295,9 @@ pub(super) fn build_cycle_evaluation_trace(
         "adaptive_preheating_ains": preheat_ains,
         "adaptive_preheat_targets": preheat_targets,
         "adaptive_preheat_paused_reasons": preheat_paused,
-        "manual_override_ains": sorted_vec(&rules.schedule.manual_override_ains()),
+        "energy_guard_cutoff_ains": sorted_vec(rules.energy_guard.active_cutoff_ains()),
+        "energy_guard_manual_bypass_ains": sorted_vec(&bypass_ains),
+        "manual_override_ains": sorted_vec(&all_overrides),
         "active_schedule_slots": rules.schedule.active_slots_snapshot(),
         "scopes": scope_traces,
     })
@@ -378,7 +388,7 @@ async fn build_scope_rules_map(
 }
 
 // =============================================================================
-/// Serializes the synchronous 7-feature trace entries alongside pre-computed `adp_trace`.
+/// Serializes the synchronous 8-feature trace entries alongside pre-computed `adp_trace`.
 #[allow(clippy::too_many_arguments)]
 fn assemble_scope_rules_json(
     rules: &RuleSet,
@@ -392,44 +402,77 @@ fn assemble_scope_rules_json(
     now_dt: DateTime<Tz>,
 ) -> Value {
     let norm_targets: HashSet<String> = targets.iter().map(|a| normalize_ain(a)).collect();
-    let intersect_sorted =
-        |s: &HashSet<String>| sorted_vec(&norm_targets.intersection(s).cloned().collect());
-    let (sch_on, sch_cfg) = parse_feature_cfg::<HeatingScheduleConfig>(configs, HEATING_SCHEDULE);
-    let (slot_id, slot_t) = HeatingScheduleRule::resolve_active_slot(&sch_cfg, now_dt);
-    let overrides = if sch_on {
-        intersect_sorted(&rules.schedule.manual_override_ains())
-    } else {
-        Vec::new()
-    };
+    let sch_json = build_schedule_trace_json(rules, configs, &norm_targets, preheat_on, now_dt);
     let (wea_on, wea_cfg) =
         parse_feature_cfg::<WeatherSmartHeatingConfig>(configs, WEATHER_SMART_HEATING);
     let (app_on, app_cfg) =
         parse_feature_cfg::<ApparentTemperatureConfig>(configs, APPARENT_TEMPERATURE);
     let (hum_on, hum_cfg) = parse_feature_cfg::<HumidityControlConfig>(configs, HUMIDITY_CONTROL);
-    let (vac_on, vac_cfg) = parse_feature_cfg::<VacationModeConfig>(configs, VACATION_MODE);
-    let (prs_on, prs_cfg) =
-        parse_feature_cfg::<PresenceProfilingConfig>(configs, PRESENCE_PROFILING);
+    let (eg_on, eg_cfg) = parse_feature_cfg::<EnergyGuardConfig>(configs, ENERGY_GUARD);
+    let (vac_json, prs_json) = build_guard_and_presence_trace_json(rules, configs, &norm_targets);
     json!({
-        HEATING_SCHEDULE: {
-            "is_active": sch_on, "active_slot": sch_on.then_some(slot_id),
-            "target_temp": sch_on.then_some(slot_t), "manual_override_ains": overrides,
-            "preheat_enabled": preheat_on,
-        },
+        HEATING_SCHEDULE: sch_json,
         ADAPTIVE_START: adp_trace,
         WEATHER_SMART_HEATING: rules.weather.describe_scope_trace(&wea_cfg, wea_on, weather_service, now_dt),
         APPARENT_TEMPERATURE: rules.apparent_temp.describe_scope_trace(&app_cfg, app_on, targets, registry),
-        HUMIDITY_CONTROL: rules.humidity.describe_scope_trace(
-            &hum_cfg.sanitized(), hum_on, targets, registry, weather_service, sched_base
-        ),
-        VACATION_MODE: {
-            "is_active": vac_on, "frost_protection_temp": vac_cfg.frost_protection_temp,
-            "end_date_timestamp": vac_cfg.end_date_timestamp, "locked_ains": intersect_sorted(&rules.vacation.locked_ains),
-        },
-        PRESENCE_PROFILING: {
-            "is_active": prs_on, "learning_mode_only": prs_cfg.learning_mode_only,
-            "away_temp_offset": prs_cfg.away_temp_offset, "away_ains": intersect_sorted(&rules.presence.last_setback_ains),
-        },
+        HUMIDITY_CONTROL: rules.humidity.describe_scope_trace(&hum_cfg.sanitized(), hum_on, targets, registry, weather_service, sched_base),
+        VACATION_MODE: vac_json,
+        PRESENCE_PROFILING: prs_json,
+        ENERGY_GUARD: rules.energy_guard.describe_scope_trace(&eg_cfg, eg_on, targets),
     })
+}
+
+// =============================================================================
+/// Builds the `HeatingSchedule` trace block for `norm_targets`.
+fn build_schedule_trace_json(
+    rules: &RuleSet,
+    configs: &ScopeConfigMap,
+    norm_targets: &HashSet<String>,
+    preheat_on: bool,
+    now_dt: DateTime<Tz>,
+) -> Value {
+    let (sch_on, sch_cfg) = parse_feature_cfg::<HeatingScheduleConfig>(configs, HEATING_SCHEDULE);
+    let (slot_id, slot_t) = HeatingScheduleRule::resolve_active_slot(&sch_cfg, now_dt);
+    let overrides = if sch_on {
+        sorted_vec(
+            &norm_targets
+                .intersection(&rules.schedule.manual_override_ains())
+                .cloned()
+                .collect(),
+        )
+    } else {
+        Vec::new()
+    };
+    json!({
+        "is_active": sch_on, "active_slot": sch_on.then_some(slot_id),
+        "target_temp": sch_on.then_some(slot_t), "manual_override_ains": overrides,
+        "preheat_enabled": preheat_on,
+    })
+}
+
+// =============================================================================
+/// Builds `(VacationMode, PresenceProfiling)` trace JSON blocks for `norm_targets`.
+fn build_guard_and_presence_trace_json(
+    rules: &RuleSet,
+    configs: &ScopeConfigMap,
+    norm_targets: &HashSet<String>,
+) -> (Value, Value) {
+    let intersect =
+        |s: &HashSet<String>| sorted_vec(&norm_targets.intersection(s).cloned().collect());
+    let (vac_on, vac_cfg) = parse_feature_cfg::<VacationModeConfig>(configs, VACATION_MODE);
+    let (prs_on, prs_cfg) =
+        parse_feature_cfg::<PresenceProfilingConfig>(configs, PRESENCE_PROFILING);
+    let vac = json!({
+        "is_active": vac_on, "frost_protection_temp": vac_cfg.frost_protection_temp,
+        "end_date_timestamp": vac_cfg.end_date_timestamp,
+        "locked_ains": intersect(&rules.vacation.locked_ains),
+    });
+    let prs = json!({
+        "is_active": prs_on, "learning_mode_only": prs_cfg.learning_mode_only,
+        "away_temp_offset": prs_cfg.away_temp_offset,
+        "away_ains": intersect(&rules.presence.last_setback_ains),
+    });
+    (vac, prs)
 }
 
 // =============================================================================

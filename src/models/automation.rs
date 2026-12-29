@@ -1,6 +1,6 @@
 //! Automation rule configuration models, scope resolution, and client alias mapping.
 //!
-//! Defines strongly typed structs for all 7 parameterized Smart Features stored in
+//! Defines strongly typed structs for all 8 parameterized Smart Features stored in
 //! `automation_config`, matching `02_linux/cowhome/src/models/automation.py` 1:1.
 
 use std::collections::HashMap;
@@ -19,15 +19,19 @@ use crate::core::domain_constants::{
             VACATION_PRE_HEAT_HOURS,
         },
         automation_identifiers::{
-            ADAPTIVE_START, ALL_FEATURES, APPARENT_TEMPERATURE, HEATING_SCHEDULE, HUMIDITY_CONTROL,
-            POWER_SCHEDULE_ALIAS, PRESENCE_PROFILING, SCOPE_DEVICE, SCOPE_GLOBAL, SCOPE_GROUP,
-            VACATION_MODE, WEATHER_SMART_HEATING,
+            ADAPTIVE_START, ALL_FEATURES, APPARENT_TEMPERATURE, ENERGY_GUARD, HEATING_SCHEDULE,
+            HUMIDITY_CONTROL, POWER_SCHEDULE_ALIAS, PRESENCE_PROFILING, SCOPE_DEVICE, SCOPE_GLOBAL,
+            SCOPE_GROUP, VACATION_MODE, WEATHER_SMART_HEATING,
         },
+        psychrometrics::{MAX_THERMAL_BRIDGE_FRSI, MIN_THERMAL_BRIDGE_FRSI},
     },
     hardware::fritz_api::HALF_DEGREE_FACTOR,
 };
 use crate::core::error::{AppError, AppResult};
 use crate::core::heating_forecast::canonical_weekday_key;
+use crate::core::psychrometrics::round_decimals;
+pub use crate::models::energy_guard::EnergyGuardConfig;
+use crate::models::energy_guard::normalize_energy_guard_map;
 use crate::models::group::parse_group_id;
 
 /// Legacy client field aliases `(feature_filter, alias_key, canonical_key)` mapped before deserializing.
@@ -44,6 +48,8 @@ const CONFIG_KEY_ALIASES: &[(&str, &str, &str)] = &[
     ),
     (HUMIDITY_CONTROL, "max_boost_c", "max_temp_boost_c"),
     (HUMIDITY_CONTROL, "reference_sensor_ain", "sensor_ain"),
+    (HUMIDITY_CONTROL, "frsi", "thermal_bridge_frsi"),
+    (HUMIDITY_CONTROL, "f_rsi", "thermal_bridge_frsi"),
     (VACATION_MODE, "target_temp", "frost_protection_temp"),
     (APPARENT_TEMPERATURE, "reference_sensor_ain", "sensor_ain"),
     (ADAPTIVE_START, "target_temperature", "target_temp"),
@@ -80,6 +86,7 @@ pub fn normalize_feature_name(raw: &str) -> Option<&'static str> {
         "apparent_temperature" => Some(APPARENT_TEMPERATURE),
         "adaptive_start" => Some(ADAPTIVE_START),
         "presence_profiling" => Some(PRESENCE_PROFILING),
+        "energy_guard" | "power_limit" | "energy_limit" => Some(ENERGY_GUARD),
         _ => None,
     }
 }
@@ -209,6 +216,9 @@ pub struct HumidityControlConfig {
     pub humidity_threshold: f64,
     /// Maximum guard boost above `T_base` (`0.0`..=`4.0 °C` in `0.5 °C` steps; `0.0` = alert only).
     pub max_temp_boost_c: f64,
+    /// Optional per-room `DIN 4108-2` thermal-bridge factor override (`0.40..=0.95`; `None` = house default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thermal_bridge_frsi: Option<f64>,
 }
 
 impl Default for HumidityControlConfig {
@@ -219,12 +229,13 @@ impl Default for HumidityControlConfig {
             actor_ain: Vec::new(),
             humidity_threshold: HUMIDITY_THRESHOLD,
             max_temp_boost_c: HUMIDITY_MAX_TEMP_BOOST_C,
+            thermal_bridge_frsi: None,
         }
     }
 }
 
 impl HumidityControlConfig {
-    /// Clamps thresholds and quantizes `max_temp_boost_c` to safe `0.5 °C` steps.
+    /// Clamps thresholds, optional `f_Rsi`, and quantizes `max_temp_boost_c` to `0.5 °C` steps.
     #[must_use]
     pub fn sanitized(mut self) -> Self {
         self.actor_ain = self
@@ -239,7 +250,19 @@ impl HumidityControlConfig {
         let q_boost = (self.max_temp_boost_c * HALF_DEGREE_FACTOR).round() / HALF_DEGREE_FACTOR;
         self.max_temp_boost_c =
             q_boost.clamp(HUMIDITY_MIN_TEMP_BOOST_C, HUMIDITY_MAX_TEMP_BOOST_LIMIT_C);
+        self.thermal_bridge_frsi = self
+            .thermal_bridge_frsi
+            .filter(|v| v.is_finite())
+            .map(|v| round_decimals(v.clamp(MIN_THERMAL_BRIDGE_FRSI, MAX_THERMAL_BRIDGE_FRSI), 2));
         self
+    }
+
+    /// Resolves effective `f_Rsi` for this scope (per-room override or clamped `house_frsi`).
+    #[must_use]
+    pub fn effective_frsi(&self, house_frsi: f64) -> f64 {
+        self.thermal_bridge_frsi
+            .unwrap_or(house_frsi)
+            .clamp(MIN_THERMAL_BRIDGE_FRSI, MAX_THERMAL_BRIDGE_FRSI)
     }
 }
 
@@ -429,23 +452,19 @@ pub fn normalize_config_payload(feature_name: &str, raw: &Value) -> Value {
     }
     for list_key in ["actor_ain", "affected_devices", "target_ains"] {
         if let Some(s) = map.get(list_key).and_then(Value::as_str).map(str::trim) {
-            let arr = if s.is_empty() {
-                Vec::new()
-            } else {
-                vec![Value::String(s.to_owned())]
-            };
-            map.insert(list_key.to_owned(), Value::Array(arr));
+            let arr = (!s.is_empty()).then(|| Value::String(s.to_owned()));
+            map.insert(list_key.to_owned(), Value::Array(arr.into_iter().collect()));
         }
     }
     if let Some(s) = map.get("preheat_enabled").and_then(Value::as_str) {
-        let b = matches!(
-            s.trim().to_ascii_lowercase().as_str(),
-            "true" | "1" | "yes" | "on"
-        );
+        let low = s.trim().to_ascii_lowercase();
+        let b = matches!(low.as_str(), "true" | "1" | "yes" | "on");
         map.insert(String::from("preheat_enabled"), Value::Bool(b));
     }
     if feature_name == HEATING_SCHEDULE {
         normalize_schedule_days_in_place(&mut map);
+    } else if feature_name == ENERGY_GUARD {
+        normalize_energy_guard_map(&mut map);
     }
     Value::Object(map)
 }
@@ -453,26 +472,25 @@ pub fn normalize_config_payload(feature_name: &str, raw: &Value) -> Value {
 // =============================================================================
 /// Normalizes `"days"` / `"schedule"` maps to canonical `"mon"`..`"sun"` keys.
 fn normalize_schedule_days_in_place(map: &mut Map<String, Value>) {
-    let raw_days = map
+    let source = map
         .get("days")
         .or_else(|| map.get("schedule"))
         .and_then(Value::as_object)
-        .cloned();
-    let source = raw_days.unwrap_or_else(|| {
-        map.iter()
-            .filter(|(k, v)| canonical_weekday_key(k).is_some() && v.is_array())
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect()
-    });
-    if !source.is_empty() {
-        let mut clean_days = Map::new();
-        for (k, v) in source {
-            if let Some(canon) = canonical_weekday_key(&k)
-                && v.is_array()
-            {
-                clean_days.insert(canon.to_owned(), v);
-            }
-        }
+        .cloned()
+        .unwrap_or_else(|| {
+            map.iter()
+                .filter(|(k, v)| canonical_weekday_key(k).is_some() && v.is_array())
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect()
+        });
+    let clean_days: Map<String, Value> = source
+        .into_iter()
+        .filter_map(|(k, v)| {
+            v.is_array()
+                .then(|| canonical_weekday_key(&k).map(|c| (c.to_owned(), v)))?
+        })
+        .collect();
+    if !clean_days.is_empty() {
         map.insert(String::from("days"), Value::Object(clean_days));
     }
 }

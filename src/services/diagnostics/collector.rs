@@ -31,7 +31,7 @@ use crate::core::diagnostics::{
 use crate::core::domain_constants::{
     automation::{
         automation_identifiers::SCOPE_GLOBAL,
-        weather_defaults::{TIMEZONE, TIMEZONE_AUTO},
+        weather_defaults::{TIMEZONE, TIMEZONE_AUTO, WEATHER_MAX_STALE_SECS},
     },
     hardware::special_devices::WEATHER_AIN,
 };
@@ -39,7 +39,9 @@ use crate::core::error::{AppError, AppResult};
 use crate::core::heating_forecast::ForecastDayInput;
 use crate::core::logger::Logger;
 use crate::core::psychrometrics::{calculate_absolute_humidity, calculate_dew_point};
-use crate::core::time_util::{current_os_timezone_abbr, now_utc_iso8601, resolve_home_tz};
+use crate::core::time_util::{
+    current_os_timezone_abbr, now_epoch_f64, now_utc_iso8601, resolve_home_tz,
+};
 use crate::db::Database;
 use crate::db::efficiency::AnalyticsContext;
 use crate::models::registry::StateRegistry;
@@ -133,27 +135,43 @@ impl DiagnosticsService {
             self.offline_db_restricted,
             self.offline_db_error.as_deref(),
         );
-        let health = build_full_health_checks(
-            &self.config,
-            offline_db,
-            self.db.as_ref(),
+        let (ws, rl) = (
             self.weather_service.as_deref(),
             self.rate_limiter.as_deref(),
         );
-        let domain =
-            self.collect_domain_diagnostics(query.device.as_deref(), eff_range, live_trace);
-        let alerts = collect_active_alerts(&health, &domain, self.weather_service.is_some());
+        let health = build_full_health_checks(&self.config, offline_db, self.db.as_ref(), ws, rl);
+        let dev_filter = query.device.as_deref();
+        let mut domain = self.collect_domain_diagnostics(dev_filter, eff_range, live_trace);
+        let alerts = collect_active_alerts(&health, &domain, ws.is_some());
+        strip_internal_twin_alert_keys(&mut domain);
+        Ok(
+            self.assemble_sanitized_report(
+                eff_range, dev_filter, log_limit, health, alerts, domain,
+            ),
+        )
+    }
+
+    /// Wraps collected diagnostics blocks into the redacted Universal Diagnostics Schema v1.0 root.
+    fn assemble_sanitized_report(
+        &self,
+        eff_range: &str,
+        device_filter: Option<&str>,
+        log_limit: usize,
+        health: Value,
+        alerts: Vec<Value>,
+        domain: Value,
+    ) -> Value {
         let cfg_json = serde_json::to_value(&self.config).unwrap_or_else(|_| json!({}));
         let raw = json!({
             "schema_version": SCHEMA_VERSION,
             "status": resolve_overall_health_status(&health, &alerts),
-            "meta": self.build_meta(eff_range, query.device.as_deref()),
+            "meta": self.build_meta(eff_range, device_filter),
             "config_sanitized": redact_sensitive_json(&cfg_json),
             "health_checks": health, "active_alerts": alerts, "domain_diagnostics": domain,
             "recent_errors": collect_recent_logs(&self.logger, log_limit, true),
             "recent_logs": collect_recent_logs(&self.logger, log_limit, false),
         });
-        Ok(redact_sensitive_json(&raw))
+        redact_sensitive_json(&raw)
     }
 
     /// Collects the 5-block diagnostics report on `tokio`'s blocking pool for `axum` handlers.
@@ -255,7 +273,7 @@ impl DiagnosticsService {
         let devices: Vec<Value> = reg
             .get_all_devices()
             .iter()
-            .map(serialize_live_device)
+            .map(|d| serialize_live_device(d, reg, self.db.as_ref()))
             .collect();
         let live_targets = reg.get_live_thermostat_targets();
         let eff = reg.get_heating_efficiency().or_else(|| {
@@ -268,19 +286,43 @@ impl DiagnosticsService {
             };
             self.db.as_ref()?.get_house_heating_efficiency(&ctx)
         });
-        let live_sw = reg.get_live_switch_states();
-        let energy = reg.get_energy_summary().or_else(|| {
-            self.db
-                .as_ref()
-                .and_then(|d| d.get_house_energy_summary(Some(tz_name), None, Some(&live_sw)))
-        });
+        let energy = self.resolve_live_twin_energy(reg, tz_name);
         let weather = self
             .weather_service
             .as_deref()
             .and_then(WeatherService::get_current_weather);
+        let climate = self
+            .db
+            .as_ref()
+            .map(Database::get_building_insulation_config);
         json!({
             "source": "live_registry", "devices": devices, "software_groups": groups,
-            "weather": weather, "house_heating_efficiency": eff, "house_energy_summary": energy,
+            "weather": weather, "house_heating_efficiency": eff,
+            "house_energy_summary": energy, "building_climate": climate,
+        })
+    }
+
+    /// Resolves settings-fresh house energy summary from `StateRegistry` or SQLite.
+    fn resolve_live_twin_energy(
+        &self,
+        reg: &StateRegistry,
+        tz_name: &str,
+    ) -> Option<crate::core::energy_analytics::EnergySummary> {
+        let live_sw = reg.get_live_switch_states();
+        let cached_en = reg.get_energy_summary().filter(|s| {
+            self.db
+                .as_ref()
+                .is_none_or(|d| d.is_cached_energy_summary_current(Some(s)))
+        });
+        cached_en.or_else(|| {
+            let fresh = self
+                .db
+                .as_ref()
+                .and_then(|d| d.get_house_energy_summary(Some(tz_name), None, Some(&live_sw)));
+            if let Some(ref s) = fresh {
+                reg.set_energy_summary(Some(s.clone()));
+            }
+            fresh
         })
     }
 
@@ -292,38 +334,28 @@ impl DiagnosticsService {
         live_out: Option<f64>,
         tz_name: &str,
     ) -> Value {
-        let devices = self
-            .db
-            .as_ref()
-            .map_or_else(Vec::new, load_offline_devices_from_db);
-        let eff = self.db.as_ref().and_then(|d| {
-            let ctx = AnalyticsContext {
-                since: None,
-                range_str: None,
-                daily_forecast: daily_fc,
-                live_targets: None,
-                live_outdoor_temp: live_out,
-            };
-            d.get_house_heating_efficiency(&ctx)
-        });
-        let energy = self
-            .db
-            .as_ref()
-            .and_then(|d| d.get_house_energy_summary(Some(tz_name), None, None));
-        let weather = self
-            .db
-            .as_ref()
-            .and_then(|d| {
-                d.log_db_opt(
-                    "get_latest_state_snapshot",
-                    d.get_latest_state_snapshot(WEATHER_AIN),
-                )
-                .flatten()
-            })
+        let db = self.db.as_ref();
+        let devices = db.map_or_else(Vec::new, load_offline_devices_from_db);
+        let ctx = AnalyticsContext {
+            since: None,
+            range_str: None,
+            daily_forecast: daily_fc,
+            live_targets: None,
+            live_outdoor_temp: live_out,
+        };
+        let eff = db.and_then(|d| d.get_house_heating_efficiency(&ctx));
+        let energy = db.and_then(|d| d.get_house_energy_summary(Some(tz_name), None, None));
+        let now_ts = now_epoch_f64();
+        let weather = db
+            .and_then(|d| d.log_db_opt("offline_weather", d.get_latest_state_snapshot(WEATHER_AIN)))
+            .flatten()
+            .filter(|(_, ts)| *ts <= now_ts + 300.0 && (now_ts - *ts) <= WEATHER_MAX_STALE_SECS)
             .map(|(snap, _)| enrich_offline_weather(Value::Object(snap)));
+        let climate = db.map(Database::get_building_insulation_config);
         json!({
             "source": "sqlite_fallback", "devices": devices, "software_groups": groups,
-            "weather": weather, "house_heating_efficiency": eff, "house_energy_summary": energy,
+            "weather": weather, "house_heating_efficiency": eff,
+            "house_energy_summary": energy, "building_climate": climate,
         })
     }
 
@@ -372,14 +404,34 @@ impl DiagnosticsService {
         TIMEZONE.to_owned()
     }
 
-    /// Extracts `(daily_forecast, live_outdoor_temp)` from `WeatherService`.
+    /// Extracts `(daily_forecast, live_outdoor_temp)` from fresh `WeatherService` state.
     fn extract_forecast_and_outdoor(&self) -> (Vec<ForecastDayInput>, Option<f64>) {
         let Some(ref ws) = self.weather_service else {
             return (Vec::new(), None);
         };
         let snap = ws.get_snapshot();
+        if !snap.is_fresh(crate::core::time_util::now_epoch_f64()) {
+            return (Vec::new(), None);
+        }
         let out_t = snap.current.as_ref().and_then(|c| c.temperature);
         (snap.to_forecast_inputs(), out_t)
+    }
+}
+
+// =============================================================================
+/// Strips transient `_*` internal alert-evaluation markers from `digital_twin.devices`.
+fn strip_internal_twin_alert_keys(domain: &mut Value) {
+    let Some(devs) = domain
+        .pointer_mut("/digital_twin/devices")
+        .and_then(Value::as_array_mut)
+    else {
+        return;
+    };
+    for dev in devs {
+        if let Some(obj) = dev.as_object_mut() {
+            obj.remove("_frost_risk_active");
+            obj.remove("_climate_alert_code");
+        }
     }
 }
 

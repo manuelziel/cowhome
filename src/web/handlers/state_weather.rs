@@ -11,6 +11,7 @@ use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
 use serde_json::{Value, json};
 
+use crate::core::building_physics::BuildingInsulationConfig;
 use crate::core::constants::embedded_assets::{OPENAPI_SPEC_YAML, SWAGGER_UI_HTML};
 use crate::core::domain_constants::{
     analytics::history_defaults::{DEFAULT_LIMIT, DEFAULT_RANGE, MAX_LIMIT},
@@ -32,28 +33,29 @@ use crate::web::state::AppState;
 pub async fn get_state(State(state): State<Arc<AppState>>) -> ApiResult<Response> {
     let weather = state
         .weather_service
-        .as_ref()
-        .and_then(|ws| ws.get_current_weather());
+        .as_deref()
+        .and_then(crate::services::weather::WeatherService::get_current_weather);
     let (temp_out, abs_out) = weather
         .as_ref()
         .map_or((None, None), |cw| cw.outdoor_psychrometrics());
-
-    enrich_missing_device_psychrometrics(&state, temp_out, abs_out);
+    let (eff, energy, building_climate) = resolve_house_summaries(&state).await?;
+    enrich_missing_device_psychrometrics(
+        &state,
+        temp_out,
+        abs_out,
+        building_climate.thermal_bridge_frsi,
+    );
     let devices = state.registry.get_all_devices();
-    let (efficiency, energy_summary) = resolve_house_summaries(&state).await?;
-    let forecast = efficiency
+    let forecast = eff
         .as_ref()
         .and_then(|e| e.get("heating_forecast"))
         .cloned()
         .unwrap_or(Value::Null);
-
     Ok(api_success(
         json!({
-            "devices": devices,
-            "weather": weather,
-            "heating_efficiency": efficiency,
-            "heating_forecast": forecast,
-            "energy_summary": energy_summary,
+            "devices": devices, "weather": weather, "heating_efficiency": eff,
+            "heating_forecast": forecast, "energy_summary": energy,
+            "building_climate": building_climate,
         }),
         "success",
     ))
@@ -65,15 +67,13 @@ fn enrich_missing_device_psychrometrics(
     state: &AppState,
     temp_out: Option<f64>,
     abs_out: Option<f64>,
+    house_frsi: f64,
 ) {
     for dev in state.registry.get_all_devices() {
         if dev.humidity.is_some() && dev.dew_point_c.is_none() {
-            let temp_in = dev
-                .as_thermostat()
-                .map(|t| t.temperature_current)
-                .or_else(|| dev.as_sensor().and_then(|s| s.temperature_current));
+            let eff_frsi = dev.active_thermal_bridge_frsi.unwrap_or(house_frsi);
             let psych = compute_device_psychrometrics(&DevicePsychrometricsInput {
-                temp_in_c: temp_in,
+                temp_in_c: extract_device_temp(&dev),
                 rel_humidity_in_pct: dev.humidity,
                 fallback_target_c: dev.as_thermostat().map(|t| t.temperature_target),
                 temp_base_c: None,
@@ -83,6 +83,7 @@ fn enrich_missing_device_psychrometrics(
                 hysteresis_percent: HUMIDITY_HYSTERESIS_PERCENT,
                 guard_active: dev.humidity_guard_active,
                 rule_active: false,
+                thermal_bridge_frsi: eff_frsi,
             });
             state
                 .registry
@@ -92,55 +93,125 @@ fn enrich_missing_device_psychrometrics(
 }
 
 // =============================================================================
-/// Reads cached house efficiency & energy summaries or populates them once from SQLite.
+/// Refreshes Digital Twin psychrometrics & triggers `RulesEngine` after a house `f_Rsi` change.
+pub(super) async fn sync_insulation_update(state: &AppState, house_frsi: f64) {
+    refresh_registry_psychrometrics_for_frsi(state, house_frsi);
+    if let Some(ref eng) = state.rules_engine {
+        eng.evaluate_now().await;
+    }
+}
+
+// =============================================================================
+/// Recomputes Digital Twin wall-humidity psychrometrics immediately after a house `f_Rsi` update.
+fn refresh_registry_psychrometrics_for_frsi(state: &AppState, house_frsi: f64) {
+    let (temp_out, abs_out) = state
+        .weather_service
+        .as_deref()
+        .and_then(crate::services::weather::WeatherService::get_current_weather)
+        .map_or((None, None), |cw| cw.outdoor_psychrometrics());
+    for dev in state.registry.get_all_devices() {
+        if dev.humidity.is_none() {
+            continue;
+        }
+        let eff_frsi = dev.active_thermal_bridge_frsi.unwrap_or(house_frsi);
+        let mut psych = compute_device_psychrometrics(&DevicePsychrometricsInput {
+            temp_in_c: extract_device_temp(&dev).filter(|&t| t > 0.0),
+            rel_humidity_in_pct: dev.humidity,
+            fallback_target_c: dev.as_thermostat().map(|t| t.temperature_target),
+            temp_base_c: None,
+            temp_out_c: temp_out,
+            abs_out_gm3: abs_out,
+            humidity_threshold: HUMIDITY_THRESHOLD,
+            hysteresis_percent: HUMIDITY_HYSTERESIS_PERCENT,
+            guard_active: dev.humidity_guard_active,
+            rule_active: false,
+            thermal_bridge_frsi: eff_frsi,
+        });
+        if temp_out.is_some() && dev.ventilation_advice.is_some() {
+            psych.ventilation_advice.clone_from(&dev.ventilation_advice);
+        }
+        state
+            .registry
+            .mutate_device(&dev.ain, |d| d.apply_psychrometrics(psych));
+    }
+}
+
+// =============================================================================
+/// Extracts measured indoor temperature (`°C`) from a thermostat or climate sensor.
+fn extract_device_temp(dev: &crate::models::device::DeviceState) -> Option<f64> {
+    dev.as_thermostat()
+        .map(|t| t.temperature_current)
+        .or_else(|| dev.as_sensor().and_then(|s| s.temperature_current))
+}
+
+// =============================================================================
+/// Reads cached house efficiency, energy summaries, & building climate settings from SQLite.
 ///
 /// # Errors
 /// Returns [`ApiError`] if the blocking SQLite task fails.
 async fn resolve_house_summaries(
     state: &AppState,
-) -> ApiResult<(Option<Value>, Option<EnergySummary>)> {
-    let mut efficiency = state.registry.get_heating_efficiency();
-    let mut energy_summary = state.registry.get_energy_summary();
-    if efficiency.is_some() && energy_summary.is_some() {
-        return Ok((efficiency, energy_summary));
-    }
+) -> ApiResult<(
+    Option<Value>,
+    Option<EnergySummary>,
+    BuildingInsulationConfig,
+)> {
+    let cached_eff = state.registry.get_heating_efficiency();
+    let cached_en = state.registry.get_energy_summary();
     let (daily_fc, live_out) = state.forecast_and_outdoor();
-    let tz_name = state.home_tz_name();
-    let live_targets = state.registry.get_live_thermostat_targets();
-    let live_switches = state.registry.get_live_switch_states();
-    let (need_eff, need_en) = (efficiency.is_none(), energy_summary.is_none());
-
-    let (db_eff, db_en) = state
+    let tz = state.home_tz_name();
+    let live_t = state.registry.get_live_thermostat_targets();
+    let live_sw = state.registry.get_live_switch_states();
+    let (need_eff, en_probe) = (cached_eff.is_none(), cached_en.clone());
+    let (db_eff, db_en, ins_cfg) = state
         .db
         .run_blocking(move |db| {
-            let eff = need_eff
-                .then(|| {
-                    let ctx = AnalyticsContext {
-                        since: None,
-                        range_str: None,
-                        daily_forecast: &daily_fc,
-                        live_targets: Some(&live_targets),
-                        live_outdoor_temp: live_out,
-                    };
-                    db.get_house_heating_efficiency(&ctx)
-                })
-                .flatten();
-            let en = need_en
-                .then(|| db.get_house_energy_summary(Some(&tz_name), None, Some(&live_switches)))
-                .flatten();
-            Ok((eff, en))
+            let h_in = (&daily_fc[..], &live_t, live_out);
+            let (eff, en) =
+                load_fresh_house_summaries(&db, need_eff, en_probe.as_ref(), h_in, (&tz, &live_sw));
+            Ok((eff, en, db.get_building_insulation_config()))
         })
         .await
         .map_err(|e| ApiError::logged(e, &state.logger))?;
-    if let Some(eff) = db_eff {
-        state.registry.set_heating_efficiency(Some(eff.clone()));
-        efficiency = Some(eff);
-    }
-    if let Some(en) = db_en {
-        state.registry.set_energy_summary(Some(en.clone()));
-        energy_summary = Some(en);
-    }
-    Ok((efficiency, energy_summary))
+    let eff = db_eff
+        .inspect(|e| state.registry.set_heating_efficiency(Some(e.clone())))
+        .or(cached_eff);
+    let en = db_en
+        .inspect(|s| state.registry.set_energy_summary(Some(s.clone())))
+        .or(cached_en);
+    Ok((eff, en, ins_cfg))
+}
+
+// =============================================================================
+/// Queries missing or settings-stale house efficiency & energy summaries on SQLite.
+fn load_fresh_house_summaries(
+    db: &crate::db::Database,
+    need_eff: bool,
+    en_probe: Option<&EnergySummary>,
+    (daily_fc, live_targets, live_out): (
+        &[crate::core::heating_forecast::ForecastDayInput],
+        &HashMap<String, f64>,
+        Option<f64>,
+    ),
+    (tz_name, live_sw): (
+        &str,
+        &HashMap<String, crate::models::registry::LiveSwitchTelemetry>,
+    ),
+) -> (Option<Value>, Option<EnergySummary>) {
+    let ctx = AnalyticsContext {
+        since: None,
+        range_str: None,
+        daily_forecast: daily_fc,
+        live_targets: Some(live_targets),
+        live_outdoor_temp: live_out,
+    };
+    let eff = need_eff
+        .then(|| db.get_house_heating_efficiency(&ctx))
+        .flatten();
+    let en = (!db.is_cached_energy_summary_current(en_probe))
+        .then(|| db.get_house_energy_summary(Some(tz_name), None, Some(live_sw)))
+        .flatten();
+    (eff, en)
 }
 
 // =============================================================================

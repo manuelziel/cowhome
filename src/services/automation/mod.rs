@@ -1,9 +1,9 @@
-//! Smart Automation Engine (`RulesEngine`) & all 7 stateful building-physics rules.
+//! Smart Automation Engine (`RulesEngine`) & all 8 stateful building-physics & energy rules.
 //!
 //! Modularizes CowHome's Single-Authority scope resolution, decision tracing, and
-//! reactive/predictive climate rules (`HeatingSchedule`, `AdaptiveStart`,
+//! reactive/predictive climate & energy rules (`HeatingSchedule`, `AdaptiveStart`,
 //! `HumidityControl` v2, `ApparentTemperature`, `VacationMode`, `WeatherSmartHeating`,
-//! and `PresenceProfiling`).
+//! `PresenceProfiling`, and `EnergyGuard`).
 
 pub mod actuation;
 mod adaptive_helpers;
@@ -12,7 +12,10 @@ pub mod apparent_temp;
 mod chain;
 mod chain_climate;
 pub mod climate;
+pub mod energy_guard;
+mod energy_guard_helpers;
 pub mod humidity;
+mod humidity_alerts;
 mod humidity_fsm;
 mod humidity_helpers;
 pub mod presence;

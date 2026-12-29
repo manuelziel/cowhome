@@ -288,9 +288,12 @@ impl WeatherSmartHeatingRule {
 }
 
 // =============================================================================
-/// Resolves peak outdoor temperature across `current` and upcoming 2h `hourly` forecast slots.
+/// Resolves peak outdoor temperature across fresh (`<= 3 h`) `current` and upcoming 2h `hourly` slots.
 fn peak_outdoor_temp(weather_service: Option<&WeatherService>) -> Option<f64> {
     let snap = weather_service?.get_snapshot();
+    if !snap.is_fresh(crate::core::time_util::now_epoch_f64()) {
+        return None;
+    }
     let cur = snap.current.as_ref()?;
     let mut peak = cur.apparent_temperature.or(cur.temperature)?;
     for slot in &snap.hourly {

@@ -30,7 +30,9 @@ use crate::core::domain_constants::{
 };
 use crate::core::energy_analytics::{
     EnergySample, EnergySummary, aggregate_energy_summaries, build_device_energy_summary,
+    reconstruct_rate_7d,
 };
+use crate::core::energy_budget::compute_house_budget_summary;
 use crate::core::error::AppResult;
 use crate::core::time_util::{normalize_ain, now_epoch_f64};
 use crate::models::group::format_group_id;
@@ -107,6 +109,24 @@ impl Database {
         )
     }
 
+    /// Returns `true` when `cached` reflects the persisted SQLite tariff and annual budget config.
+    #[must_use]
+    pub fn is_cached_energy_summary_current(&self, cached: Option<&EnergySummary>) -> bool {
+        let Some(sum) = cached else {
+            return false;
+        };
+        let Some(ref b) = sum.budget else {
+            return false;
+        };
+        let budget_cfg = self.get_energy_budget_config();
+        (sum.electricity_price_eur_per_kwh - self.get_electricity_price()).abs() < 1e-4
+            && (sum.electricity_base_fee_eur_per_month - self.get_electricity_base_fee()).abs()
+                < 1e-3
+            && (b.annual_budget_kwh - budget_cfg.annual_budget_kwh).abs() < 1e-2
+            && b.billing_start_date == budget_cfg.billing_start_date
+            && (b.budget_tolerance_percent - budget_cfg.budget_tolerance_percent).abs() < 1e-2
+    }
+
     /// Computes the [`EnergySummary`] (today, 7d, 30d, 365d + forecast) for a switch or group.
     #[must_use]
     pub fn get_energy_consumption_summary(
@@ -125,19 +145,8 @@ impl Database {
             return None;
         }
         let eff_now = now_ts.unwrap_or_else(now_epoch_f64);
-        let rows = self.log_db_opt(
-            "energy_history",
-            self.fetch_bounded_history_rows(
-                entity.entity_id,
-                eff_now - YEAR_DAYS * SECONDS_PER_DAY,
-                eff_now,
-            ),
-        )?;
-        let mut samples: Vec<EnergySample> = rows
-            .into_iter()
-            .map(|(ts, map)| map_to_energy_sample(ts, &map))
-            .collect();
-        append_live_switch_sample(&mut samples, &entity.ain, eff_now, live_switches);
+        let samples =
+            self.load_switch_energy_samples(entity.entity_id, &entity.ain, eff_now, live_switches)?;
         let eff_tz = self.resolve_home_tz_name(tz_name);
         Some(build_device_energy_summary(
             &entity.ain,
@@ -147,6 +156,30 @@ impl Database {
             Some(eff_now),
             Some(&eff_tz),
         ))
+    }
+
+    /// Loads leap-year-safe (`366 d`) [`EnergySample`] rows for a single switch entity.
+    fn load_switch_energy_samples(
+        &self,
+        entity_id: i64,
+        ain: &str,
+        eff_now: f64,
+        live_switches: Option<&HashMap<String, LiveSwitchTelemetry>>,
+    ) -> Option<Vec<EnergySample>> {
+        let rows = self.log_db_opt(
+            "energy_history",
+            self.fetch_bounded_history_rows(
+                entity_id,
+                eff_now - (YEAR_DAYS + 1.0) * SECONDS_PER_DAY,
+                eff_now,
+            ),
+        )?;
+        let mut samples: Vec<EnergySample> = rows
+            .into_iter()
+            .map(|(ts, map)| map_to_energy_sample(ts, &map))
+            .collect();
+        append_live_switch_sample(&mut samples, ain, eff_now, live_switches);
+        Some(samples)
     }
 
     /// Resolves members of `group_id` and aggregates their [`EnergySummary`] records.
@@ -207,23 +240,51 @@ impl Database {
         live_switches: Option<&HashMap<String, LiveSwitchTelemetry>>,
     ) -> Option<EnergySummary> {
         let filtered = self.query_deduped_switch_ains()?;
-        let grid_meters: Vec<String> = filtered
+        let grid: Vec<String> = filtered
             .iter()
             .filter(|a| self.is_grid_meter_device(a, live_switches))
             .cloned()
             .collect();
-        if !grid_meters.is_empty()
-            && let Some(grid_res) = self.aggregate_energy_for_ains(
-                &grid_meters,
-                IDENTIFIER_HOUSE,
-                tz_name,
-                now_ts,
-                live_switches,
-            )
-        {
-            return Some(grid_res);
-        }
-        self.aggregate_energy_for_ains(&filtered, IDENTIFIER_HOUSE, tz_name, now_ts, live_switches)
+        let active = if grid.is_empty() { filtered } else { grid };
+        let (eff_now, eff_tz) = (
+            now_ts.unwrap_or_else(now_epoch_f64),
+            self.resolve_home_tz_name(tz_name),
+        );
+        let mut summary = self.aggregate_energy_for_ains(
+            &active,
+            IDENTIFIER_HOUSE,
+            Some(&eff_tz),
+            Some(eff_now),
+            live_switches,
+        )?;
+        let samples = self.load_samples_for_ains(&active, eff_now, live_switches);
+        summary.budget = Some(compute_house_budget_summary(
+            &self.get_energy_budget_config(),
+            &samples,
+            summary.today_kwh,
+            reconstruct_rate_7d(&summary),
+            eff_now,
+            Some(&eff_tz),
+        ));
+        Some(summary)
+    }
+
+    /// Loads `366 d` [`EnergySample`] series for all switch `ains` contributing to house totals.
+    fn load_samples_for_ains(
+        &self,
+        ains: &[String],
+        eff_now: f64,
+        live_switches: Option<&HashMap<String, LiveSwitchTelemetry>>,
+    ) -> Vec<Vec<EnergySample>> {
+        ains.iter()
+            .filter_map(|ain| {
+                let ent = self.log_db_opt("budget_entity", self.resolve_entity(ain))?;
+                (ent.device_type == device_types::SWITCH).then_some(ent)
+            })
+            .filter_map(|ent| {
+                self.load_switch_energy_samples(ent.entity_id, &ent.ain, eff_now, live_switches)
+            })
+            .collect()
     }
 
     /// Queries all `switch` entities, deduplicating parent AINs that expose `-1` sub-units.

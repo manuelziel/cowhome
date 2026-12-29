@@ -87,35 +87,48 @@ impl FritzPollingWorker {
 
     /// Recomputes house-wide 24h `heating_efficiency` (+ 5-day forecast) and `energy_summary`.
     pub(super) async fn refresh_house_analytics(&self) {
-        let (daily_fc, live_out, tz_name) = match &self.weather_service {
-            Some(ws) => {
-                let snap = ws.get_snapshot();
-                let out_t = snap.current.as_ref().and_then(|c| c.temperature);
-                (snap.to_forecast_inputs(), out_t, snap.timezone)
-            }
-            None => (Vec::new(), None, self.db.default_timezone()),
-        };
-        let live_targets = self.registry.get_live_thermostat_targets();
-        let live_switches = self.registry.get_live_switch_states();
-        let res = self
+        let (daily_fc, live_out, tz_name) = self.analytics_weather_inputs();
+        let (live_t, live_sw) = (
+            self.registry.get_live_thermostat_targets(),
+            self.registry.get_live_switch_states(),
+        );
+        if let Ok((eff, energy)) = self
             .db
             .run_blocking(move |db| {
                 let ctx = AnalyticsContext {
                     since: None,
                     range_str: None,
                     daily_forecast: &daily_fc,
-                    live_targets: Some(&live_targets),
+                    live_targets: Some(&live_t),
                     live_outdoor_temp: live_out,
                 };
-                let eff = db.get_house_heating_efficiency(&ctx);
-                let energy =
-                    db.get_house_energy_summary(Some(&tz_name), None, Some(&live_switches));
-                Ok((eff, energy))
+                Ok((
+                    db.get_house_heating_efficiency(&ctx),
+                    db.get_house_energy_summary(Some(&tz_name), None, Some(&live_sw)),
+                ))
             })
-            .await;
-        if let Ok((eff, energy)) = res {
+            .await
+        {
             self.registry.set_heating_efficiency(eff);
             self.registry.set_energy_summary(energy);
+        }
+    }
+
+    /// Extracts `(daily_forecast, live_outdoor_temp, timezone)` from `WeatherService` or DB.
+    fn analytics_weather_inputs(
+        &self,
+    ) -> (
+        Vec<crate::core::heating_forecast::ForecastDayInput>,
+        Option<f64>,
+        String,
+    ) {
+        match &self.weather_service {
+            Some(ws) => {
+                let snap = ws.get_snapshot();
+                let out_t = snap.current.as_ref().and_then(|c| c.temperature);
+                (snap.to_forecast_inputs(), out_t, snap.timezone)
+            }
+            None => (Vec::new(), None, self.db.default_timezone()),
         }
     }
 

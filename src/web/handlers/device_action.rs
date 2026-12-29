@@ -469,6 +469,7 @@ async fn execute_switch_action(
     state.registry.mutate_device(ain, |d| {
         if let Some(sw) = d.as_switch_mut() {
             sw.state = next_on.unwrap_or(!sw.state);
+            sw.state_hold_until = None;
         }
     });
     if trigger_engine {

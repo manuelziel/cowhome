@@ -13,9 +13,9 @@ use serde_json::{Map, Value, json};
 use super::schedule::HeatingScheduleRule;
 use crate::core::domain_constants::{
     automation::automation_identifiers::{
-        ADAPTIVE_START, APPARENT_TEMPERATURE, HEATING_SCHEDULE, HUMIDITY_CONTROL, KEY_COMFORT_TEMP,
-        KEY_ECO_TEMP, PREHEAT_LEGACY_MERGE_KEYS as PREHEAT_LEGACY_KEYS, PRESENCE_PROFILING,
-        SCOPE_DEVICE, SCOPE_GLOBAL, WEATHER_SMART_HEATING,
+        ADAPTIVE_START, APPARENT_TEMPERATURE, ENERGY_GUARD, HEATING_SCHEDULE, HUMIDITY_CONTROL,
+        KEY_COMFORT_TEMP, KEY_ECO_TEMP, PREHEAT_LEGACY_MERGE_KEYS as PREHEAT_LEGACY_KEYS,
+        PRESENCE_PROFILING, SCOPE_DEVICE, SCOPE_GLOBAL, WEATHER_SMART_HEATING,
     },
     hardware::device_types,
 };
@@ -361,7 +361,7 @@ fn preserve_local_sensor(bound: &ScopeConfigMap, fb: &mut Value) {
 fn bind_single_feature(feat: &str, cfg: &mut Map<String, Value>, targets: &[String]) {
     if matches!(
         feat,
-        WEATHER_SMART_HEATING | PRESENCE_PROFILING | HEATING_SCHEDULE
+        WEATHER_SMART_HEATING | PRESENCE_PROFILING | HEATING_SCHEDULE | ENERGY_GUARD
     ) {
         cfg.insert(String::from("affected_devices"), json!(targets));
     } else if feat == HUMIDITY_CONTROL {

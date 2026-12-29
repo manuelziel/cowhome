@@ -69,11 +69,13 @@ pub fn resolve_effective_user_target(
 
 // =============================================================================
 /// Preserves `RulesEngine` flags, hold timers, reference sensor readings, & psychrometrics.
+#[allow(clippy::too_many_arguments)]
 pub fn preserve_enriched_twin_state(
     state: &mut DeviceState,
     registry: &StateRegistry,
     baseline_map: Option<&Map<String, Value>>,
     weather_service: Option<&WeatherService>,
+    house_frsi: f64,
     last_targets: &mut HashMap<String, f64>,
     now_ts: f64,
 ) {
@@ -101,7 +103,7 @@ pub fn preserve_enriched_twin_state(
             registry.record_raw_reported_target(&state.ain, t.temperature_target);
         }
     }
-    enrich_polled_psychrometrics(state, raw_prev.as_ref(), weather_service);
+    enrich_polled_psychrometrics(state, raw_prev.as_ref(), weather_service, house_frsi);
 }
 
 // =============================================================================
@@ -200,25 +202,21 @@ fn enrich_polled_psychrometrics(
     state: &mut DeviceState,
     prev_state: Option<&DeviceState>,
     weather_service: Option<&WeatherService>,
+    house_frsi: f64,
 ) {
     let Some(rh_in) = state.humidity else {
         return;
     };
-    let temp_in = state
-        .as_thermostat()
-        .map(|t| t.temperature_current)
-        .or_else(|| state.as_sensor().and_then(|s| s.temperature_current))
-        .or_else(|| state.as_switch().map(|sw| sw.temperature_current))
-        .filter(|&t| t > 0.0);
-    let fallback_target = state.as_thermostat().map(|t| t.temperature_target);
     let (temp_out, abs_out) = weather_service
         .and_then(WeatherService::get_current_weather)
         .map_or((None, None), |cw| cw.outdoor_psychrometrics());
-
+    let eff_frsi = prev_state
+        .and_then(|p| p.active_thermal_bridge_frsi)
+        .unwrap_or(house_frsi);
     let mut psych = compute_device_psychrometrics(&DevicePsychrometricsInput {
-        temp_in_c: temp_in,
+        temp_in_c: extract_polled_device_temp(state),
         rel_humidity_in_pct: Some(rh_in),
-        fallback_target_c: fallback_target,
+        fallback_target_c: state.as_thermostat().map(|t| t.temperature_target),
         temp_base_c: None,
         temp_out_c: temp_out,
         abs_out_gm3: abs_out,
@@ -226,24 +224,54 @@ fn enrich_polled_psychrometrics(
         hysteresis_percent: HUMIDITY_HYSTERESIS_PERCENT,
         guard_active: state.humidity_guard_active,
         rule_active: false,
+        thermal_bridge_frsi: eff_frsi,
     });
-    if let Some(prev) = prev_state
+    preserve_polled_advice(
+        &mut psych,
+        state.humidity_guard_active,
+        prev_state,
+        temp_out,
+    );
+    state.apply_psychrometrics(psych);
+}
+
+// =============================================================================
+/// Preserves active `RulesEngine` ventilation advice across polls while outdoor weather is fresh.
+fn preserve_polled_advice(
+    psych: &mut crate::core::psychrometrics::DevicePsychrometrics,
+    guard_active: bool,
+    prev_state: Option<&DeviceState>,
+    temp_out: Option<f64>,
+) {
+    if temp_out.is_some()
+        && let Some(prev) = prev_state
         && prev.ventilation_advice.is_some()
     {
         psych
             .ventilation_advice
             .clone_from(&prev.ventilation_advice);
-        if state.humidity_guard_active && prev.projected_base_humidity_pct.is_some() {
+        if guard_active && prev.projected_base_humidity_pct.is_some() {
             psych.projected_base_humidity_pct = prev.projected_base_humidity_pct;
         }
     }
-    state.apply_psychrometrics(psych);
 }
 
 // =============================================================================
-/// Copies `RulesEngine` guard and `Pre-Heat` flags from `source` onto `target`.
+/// Extracts valid positive indoor temperature (`°C`) from a polled thermostat, sensor, or switch.
+fn extract_polled_device_temp(state: &DeviceState) -> Option<f64> {
+    state
+        .as_thermostat()
+        .map(|t| t.temperature_current)
+        .or_else(|| state.as_sensor().and_then(|s| s.temperature_current))
+        .or_else(|| state.as_switch().map(|sw| sw.temperature_current))
+        .filter(|&t| t > 0.0)
+}
+
+// =============================================================================
+/// Copies `RulesEngine` guard, `Pre-Heat`, and `EnergyGuard` flags from `source` onto `target`.
 fn copy_twin_flags(source: &DeviceState, target: &mut DeviceState) {
     target.humidity_guard_active = source.humidity_guard_active;
+    target.active_thermal_bridge_frsi = source.active_thermal_bridge_frsi;
     if let (Some(src_t), Some(dst_t)) = (source.as_thermostat(), target.as_thermostat_mut()) {
         dst_t.preheat_active = src_t.preheat_active;
         dst_t.preheat_target_temp = src_t.preheat_target_temp;
@@ -254,6 +282,30 @@ fn copy_twin_flags(source: &DeviceState, target: &mut DeviceState) {
             .preheat_paused_reason
             .clone_from(&src_t.preheat_paused_reason);
         dst_t.offset_control_active = src_t.offset_control_active;
+    }
+    copy_switch_guard_flags(source, target);
+}
+
+// =============================================================================
+/// Copies `EnergyGuard` runtime telemetry and DECT-ULE cutoff hold flags across switch polls.
+fn copy_switch_guard_flags(source: &DeviceState, target: &mut DeviceState) {
+    if let (Some(src_s), Some(dst_s)) = (source.as_switch(), target.as_switch_mut()) {
+        dst_s.today_kwh = src_s.today_kwh;
+        dst_s.max_daily_kwh = src_s.max_daily_kwh;
+        dst_s
+            .energy_guard_status
+            .clone_from(&src_s.energy_guard_status);
+        dst_s.manual_bypass_active = src_s.manual_bypass_active;
+        if let Some(until) = src_s.state_hold_until
+            && std::time::Instant::now() < until
+        {
+            if dst_s.state == src_s.state {
+                dst_s.state_hold_until = None;
+            } else {
+                dst_s.state = src_s.state;
+                dst_s.state_hold_until = Some(until);
+            }
+        }
     }
 }
 

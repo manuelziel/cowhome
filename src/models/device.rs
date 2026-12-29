@@ -54,6 +54,9 @@ pub struct DeviceState {
     pub ventilation_advice: Option<String>,
     /// Indoor-minus-outdoor absolute humidity delta (`g/m³`).
     pub humidity_delta_outdoor_gm3: Option<f64>,
+    /// Transient room-specific `HumidityControl` `f_Rsi` override preserved across polls.
+    #[serde(skip)]
+    pub active_thermal_bridge_frsi: Option<f64>,
     /// `ISO 8601` timestamp of the most recent state update.
     pub last_updated: String,
     /// Device-class-specific telemetry flattened directly into the JSON object.
@@ -181,6 +184,21 @@ pub struct SwitchFields {
     pub battery_level: Option<u8>,
     /// Low-battery warning flag.
     pub battery_low: bool,
+    /// Energy consumed today since `00:00` local home time (`kWh`, set by `EnergyGuard`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub today_kwh: Option<f64>,
+    /// Configured daily `EnergyGuard` consumption limit (`kWh`, when active).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_daily_kwh: Option<f64>,
+    /// Active `EnergyGuard` status (`"ok"`, `"warning"`, `"trend_warning"`, `"exceeded"`, `"cutoff_active"`, `"manual_bypass"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub energy_guard_status: Option<String>,
+    /// True when the user intentionally re-enabled this switch after a same-day `EnergyGuard` cutoff.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manual_bypass_active: Option<bool>,
+    /// Transient monotonic hold deadline protecting switch state from DECT-ULE radio poll lag.
+    #[serde(skip)]
+    pub state_hold_until: Option<std::time::Instant>,
 }
 
 // =============================================================================
@@ -229,6 +247,7 @@ impl DeviceState {
             humidity_guard_active: false,
             ventilation_advice: None,
             humidity_delta_outdoor_gm3: None,
+            active_thermal_bridge_frsi: None,
             last_updated: now_local_iso8601(),
             kind,
         }

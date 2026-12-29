@@ -5,6 +5,7 @@
 
 pub mod automation;
 pub mod device;
+pub mod energy_guard;
 pub mod group;
 pub mod registry;
 pub mod weather;

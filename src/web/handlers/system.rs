@@ -12,14 +12,20 @@ use axum::http::HeaderMap;
 use axum::response::Response;
 use serde_json::{Map, Value, json};
 
+use crate::core::building_physics::BuildingInsulationConfig;
 use crate::core::constants::diagnostics_defaults::{
     DEFAULT_LOG_LIMIT, DEFAULT_RANGE, MAX_LOG_LIMIT,
 };
 use crate::core::diagnostics::{DiagnosticsQuery, validate_diagnostics_range};
 use crate::core::domain_constants::{
     analytics::energy_defaults::{
-        BASE_FEE_PAYLOAD_KEYS, CURRENCY, PRICE_PAYLOAD_KEYS, SETTING_KEY_BASE_FEE,
-        SETTING_KEY_PRICE,
+        ANNUAL_BUDGET_KEYS, BASE_FEE_PAYLOAD_KEYS, BILLING_START_DATE_KEYS, BUDGET_TOLERANCE_KEYS,
+        CURRENCY, PRICE_PAYLOAD_KEYS, SETTING_KEY_ANNUAL_BUDGET_KWH, SETTING_KEY_BASE_FEE,
+        SETTING_KEY_BILLING_START_DATE, SETTING_KEY_BUDGET_TOLERANCE_PCT, SETTING_KEY_PRICE,
+    },
+    automation::psychrometrics::{
+        INSULATION_CLASS_KEYS, SETTING_KEY_BUILDING_INSULATION_CLASS,
+        SETTING_KEY_THERMAL_BRIDGE_FRSI, THERMAL_BRIDGE_FRSI_KEYS,
     },
     hardware::tr064_defaults::DEFAULT_CALL_LIMIT,
 };
@@ -167,105 +173,94 @@ fn strip_rest_storage_paths(stats: &mut Value) {
 }
 
 // =============================================================================
-/// `GET /api/v1/system/energy` (`/settings`) — returns electricity tariff, base fee, & summary.
+/// `GET /api/v1/system/energy` (`/settings`) — returns tariff, base fee, annual budget & summary.
 ///
 /// # Errors
 /// Returns [`ApiError`] if SQLite fails.
 pub async fn get_system_energy(State(state): State<Arc<AppState>>) -> ApiResult<Response> {
-    let cached_summary = state.registry.get_energy_summary();
-    let need_summary = cached_summary.is_none();
-    let tz_name = state.home_tz_name();
-    let live_sw = state.registry.get_live_switch_states();
-
-    let (price, base_fee, fresh_summary) = state
+    let cached = state.registry.get_energy_summary();
+    let (tz, live_sw) = (
+        state.home_tz_name(),
+        state.registry.get_live_switch_states(),
+    );
+    let probe = cached.clone();
+    let mut snap = state
         .db
-        .run_blocking(move |db| {
-            let p = db.get_electricity_price();
-            let b = db.get_electricity_base_fee();
-            let s = need_summary
-                .then(|| db.get_house_energy_summary(Some(&tz_name), None, Some(&live_sw)))
-                .flatten();
-            Ok((p, b, s))
-        })
+        .run_blocking(move |db| load_current_system_settings(&db, probe.as_ref(), &tz, &live_sw))
         .await
         .map_err(|e| ApiError::logged(e, &state.logger))?;
-
-    let summary = match fresh_summary {
-        Some(s) => {
-            state.registry.set_energy_summary(Some(s.clone()));
-            Some(s)
-        }
-        None => cached_summary,
-    };
-
+    snap.summary = snap
+        .summary
+        .inspect(|s| state.registry.set_energy_summary(Some(s.clone())))
+        .or(cached);
     Ok(api_success(
-        json!({
-            SETTING_KEY_PRICE: price,
-            SETTING_KEY_BASE_FEE: base_fee,
-            "currency": CURRENCY,
-            "energy_summary": summary,
-        }),
+        build_energy_settings_payload(&snap, None),
         "Energy settings retrieved",
     ))
 }
 
 // =============================================================================
-/// `PUT /api/v1/system/energy` (`/settings`) — updates tariff (`EUR/kWh`) & base fee (`EUR/month`).
+/// `PUT /api/v1/system/energy` (`/settings`) — updates tariff, budget, & building insulation.
 ///
 /// # Errors
-/// Returns [`ApiError`] (`400 Bad Request`) if payload omits both fields or fails bounds checks.
+/// Returns [`ApiError`] (`400 Bad Request`) if payload omits all fields or fails bounds checks.
 pub async fn put_system_energy(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> ApiResult<Response> {
     let payload = parse_json_object(&body)?;
-    let (raw_price, raw_base) = extract_energy_values(&payload)?;
+    let updates = extract_energy_values(&payload)?;
     let (eff_ts, is_explicit) = extract_request_timestamp(Some(&payload), None, &headers)?;
-    let ts_opt = is_explicit.then_some(eff_ts);
-    let tz_name = state.home_tz_name();
-    let live_sw = state.registry.get_live_switch_states();
-
-    let (price, base_fee, any_applied, summary) = state
+    let (ts_opt, tz, live_sw) = (
+        is_explicit.then_some(eff_ts),
+        state.home_tz_name(),
+        state.registry.get_live_switch_states(),
+    );
+    let res = state
         .db
-        .run_blocking(move |db| {
-            let mut applied = Vec::new();
-            let mut p = db.get_electricity_price();
-            let mut b = db.get_electricity_base_fee();
-            if let Some(ref rp) = raw_price {
-                let (np, app) = db.set_electricity_price(rp, ts_opt)?;
-                p = np;
-                applied.push(app);
-            }
-            if let Some(ref rb) = raw_base {
-                let (nb, app) = db.set_electricity_base_fee(rb, ts_opt)?;
-                b = nb;
-                applied.push(app);
-            }
-            let sum = db.get_house_energy_summary(Some(&tz_name), None, Some(&live_sw));
-            Ok((p, b, applied.into_iter().any(|x| x), sum))
-        })
+        .run_blocking(move |db| apply_energy_setting_updates(&db, updates, ts_opt, &tz, &live_sw))
         .await
         .map_err(|e| ApiError::logged(e, &state.logger))?;
-
-    state.registry.set_energy_summary(summary.clone());
-    let ignored_stale = !any_applied;
-    let msg = if ignored_stale {
-        "Stale energy setting ignored"
+    state.registry.set_energy_summary(res.summary.clone());
+    if res.insulation_applied {
+        super::state_weather::sync_insulation_update(&state, res.ins_cfg.thermal_bridge_frsi).await;
+    }
+    let stale = !res.any_applied;
+    let msg = if stale {
+        "Stale system setting ignored"
     } else {
-        "Energy settings updated"
+        "System settings updated"
     };
-
     Ok(api_success(
-        json!({
-            SETTING_KEY_PRICE: price,
-            SETTING_KEY_BASE_FEE: base_fee,
-            "currency": CURRENCY,
-            "ignored_stale": ignored_stale,
-            "energy_summary": summary,
-        }),
+        build_energy_settings_payload(&res, Some(stale)),
         msg,
     ))
+}
+
+// =============================================================================
+/// Builds the JSON payload returned by `GET` and `PUT /api/v1/system/energy` (`/settings`).
+fn build_energy_settings_payload(
+    res: &AppliedSystemSettings,
+    ignored_stale: Option<bool>,
+) -> Value {
+    let mut obj = json!({
+        SETTING_KEY_PRICE: res.price,
+        SETTING_KEY_BASE_FEE: res.base_fee,
+        SETTING_KEY_ANNUAL_BUDGET_KWH: res.budget_cfg.annual_budget_kwh,
+        SETTING_KEY_BILLING_START_DATE: res.budget_cfg.billing_start_date,
+        SETTING_KEY_BUDGET_TOLERANCE_PCT: res.budget_cfg.budget_tolerance_percent,
+        SETTING_KEY_BUILDING_INSULATION_CLASS: res.ins_cfg.building_insulation_class,
+        SETTING_KEY_THERMAL_BRIDGE_FRSI: res.ins_cfg.thermal_bridge_frsi,
+        "currency": CURRENCY,
+        "energy_summary": res.summary,
+    });
+    if let Some(stale) = ignored_stale
+        && let Some(map) = obj.as_object_mut()
+    {
+        map.insert(String::from("ignored_stale"), json!(stale));
+    }
+    obj
 }
 
 // =============================================================================
@@ -334,24 +329,158 @@ fn parse_diagnostics_query(params: &HashMap<String, String>) -> ApiResult<Diagno
 }
 
 // =============================================================================
-/// Extracts optional `(price_val, base_fee_val)` from `PUT /api/v1/system/energy`.
+/// Parsed optional fields from `PUT /api/v1/system/energy` (`/settings`).
+struct EnergySettingPatch {
+    /// Optional working electricity tariff (`EUR/kWh`).
+    price: Option<Value>,
+    /// Optional monthly base fee (`EUR/month`).
+    base_fee: Option<Value>,
+    /// Optional annual house electricity budget (`kWh/year`).
+    annual_budget: Option<Value>,
+    /// Optional billing-year start date (`"MM-DD"`).
+    billing_start: Option<Value>,
+    /// Optional budget tolerance percentage (`%`).
+    tolerance_pct: Option<Value>,
+    /// Optional building insulation preset class (`"uninsulated_old"`..`"custom"`).
+    insulation_class: Option<Value>,
+    /// Optional `DIN 4108-2` thermal-bridge temperature factor (`0.40..=0.95`).
+    thermal_bridge_frsi: Option<Value>,
+}
+
+/// Result returned by [`apply_energy_setting_updates`].
+struct AppliedSystemSettings {
+    /// Active working electricity tariff (`EUR/kWh`).
+    price: f64,
+    /// Active monthly base fee (`EUR/month`).
+    base_fee: f64,
+    /// Active annual house electricity budget configuration.
+    budget_cfg: crate::core::energy_budget::EnergyBudgetConfig,
+    /// Active building insulation class & thermal-bridge `f_Rsi`.
+    ins_cfg: BuildingInsulationConfig,
+    /// True if at least one setting update passed LWW checks.
+    any_applied: bool,
+    /// True if building insulation / `f_Rsi` was updated in this request.
+    insulation_applied: bool,
+    /// Recomputed house-wide energy summary.
+    summary: Option<crate::core::energy_analytics::EnergySummary>,
+}
+
+// =============================================================================
+/// Extracts optional tariff, budget, & building-insulation fields from `PUT /system/energy`.
 ///
 /// # Errors
-/// Returns [`ApiError`] (`400 Bad Request`) if neither price nor base fee is provided.
-fn extract_energy_values(
-    payload: &Map<String, Value>,
-) -> ApiResult<(Option<Value>, Option<Value>)> {
-    let raw_price = PRICE_PAYLOAD_KEYS
-        .iter()
-        .find_map(|k| payload.get(*k).filter(|v| !v.is_null()).cloned());
-    let raw_base = BASE_FEE_PAYLOAD_KEYS
-        .iter()
-        .find_map(|k| payload.get(*k).filter(|v| !v.is_null()).cloned());
-    if raw_price.is_none() && raw_base.is_none() {
+/// Returns [`ApiError`] (`400 Bad Request`) if none of the supported setting fields are provided.
+fn extract_energy_values(payload: &Map<String, Value>) -> ApiResult<EnergySettingPatch> {
+    let find = |keys: &[&str]| keys.iter().find_map(|k| payload.get(*k).cloned());
+    let patch = EnergySettingPatch {
+        price: find(PRICE_PAYLOAD_KEYS),
+        base_fee: find(BASE_FEE_PAYLOAD_KEYS),
+        annual_budget: find(ANNUAL_BUDGET_KEYS),
+        billing_start: find(BILLING_START_DATE_KEYS),
+        tolerance_pct: find(BUDGET_TOLERANCE_KEYS),
+        insulation_class: find(INSULATION_CLASS_KEYS),
+        thermal_bridge_frsi: find(THERMAL_BRIDGE_FRSI_KEYS),
+    };
+    if patch.price.is_none()
+        && patch.base_fee.is_none()
+        && patch.annual_budget.is_none()
+        && patch.billing_start.is_none()
+        && patch.tolerance_pct.is_none()
+        && patch.insulation_class.is_none()
+        && patch.thermal_bridge_frsi.is_none()
+    {
         return Err(AppError::Validation(format!(
-            "Missing required field: '{SETTING_KEY_PRICE}' or '{SETTING_KEY_BASE_FEE}'"
+            "Missing system setting field: provide at least one of '{SETTING_KEY_PRICE}', '{SETTING_KEY_BASE_FEE}', '{SETTING_KEY_ANNUAL_BUDGET_KWH}', '{SETTING_KEY_BILLING_START_DATE}', '{SETTING_KEY_BUDGET_TOLERANCE_PCT}', '{SETTING_KEY_BUILDING_INSULATION_CLASS}', or '{SETTING_KEY_THERMAL_BRIDGE_FRSI}'"
         ))
         .into());
     }
-    Ok((raw_price, raw_base))
+    Ok(patch)
+}
+
+// =============================================================================
+/// Loads current tariff, budget, building insulation, & stale-refreshed energy summary.
+fn load_current_system_settings(
+    db: &crate::db::Database,
+    cached: Option<&crate::core::energy_analytics::EnergySummary>,
+    tz_name: &str,
+    live_sw: &HashMap<String, crate::models::registry::LiveSwitchTelemetry>,
+) -> crate::core::error::AppResult<AppliedSystemSettings> {
+    let stale = !db.is_cached_energy_summary_current(cached);
+    let summary = stale
+        .then(|| db.get_house_energy_summary(Some(tz_name), None, Some(live_sw)))
+        .flatten();
+    Ok(AppliedSystemSettings {
+        price: db.get_electricity_price(),
+        base_fee: db.get_electricity_base_fee(),
+        budget_cfg: db.get_energy_budget_config(),
+        ins_cfg: db.get_building_insulation_config(),
+        any_applied: false,
+        insulation_applied: false,
+        summary,
+    })
+}
+
+// =============================================================================
+/// Applies parsed system setting patches on SQLite and recomputes the house summary.
+///
+/// # Errors
+/// Returns [`AppError`] on validation bounds or SQLite errors.
+fn apply_energy_setting_updates(
+    db: &crate::db::Database,
+    patch: EnergySettingPatch,
+    ts_opt: Option<f64>,
+    tz_name: &str,
+    live_sw: &HashMap<String, crate::models::registry::LiveSwitchTelemetry>,
+) -> crate::core::error::AppResult<AppliedSystemSettings> {
+    let mut any_applied = apply_tariff_and_budget_patch(db, &patch, ts_opt)?;
+    let mut insulation_applied = false;
+    if patch.insulation_class.is_some() || patch.thermal_bridge_frsi.is_some() {
+        let applied = db
+            .set_building_insulation(
+                patch.insulation_class.as_ref(),
+                patch.thermal_bridge_frsi.as_ref(),
+                ts_opt,
+            )?
+            .1;
+        insulation_applied = applied;
+        any_applied |= applied;
+    }
+    Ok(AppliedSystemSettings {
+        price: db.get_electricity_price(),
+        base_fee: db.get_electricity_base_fee(),
+        budget_cfg: db.get_energy_budget_config(),
+        ins_cfg: db.get_building_insulation_config(),
+        any_applied,
+        insulation_applied,
+        summary: db.get_house_energy_summary(Some(tz_name), None, Some(live_sw)),
+    })
+}
+
+// =============================================================================
+/// Applies optional tariff and annual budget fields from `patch` on SQLite.
+///
+/// # Errors
+/// Returns [`AppError`] on validation bounds or SQLite errors.
+fn apply_tariff_and_budget_patch(
+    db: &crate::db::Database,
+    patch: &EnergySettingPatch,
+    ts_opt: Option<f64>,
+) -> crate::core::error::AppResult<bool> {
+    let mut applied = false;
+    if let Some(ref val) = patch.price {
+        applied |= db.set_electricity_price(val, ts_opt)?.1;
+    }
+    if let Some(ref val) = patch.base_fee {
+        applied |= db.set_electricity_base_fee(val, ts_opt)?.1;
+    }
+    if let Some(ref val) = patch.annual_budget {
+        applied |= db.set_annual_budget_kwh(val, ts_opt)?.1;
+    }
+    if let Some(ref val) = patch.billing_start {
+        applied |= db.set_billing_start_date(val, ts_opt)?.1;
+    }
+    if let Some(ref val) = patch.tolerance_pct {
+        applied |= db.set_budget_tolerance_percent(val, ts_opt)?.1;
+    }
+    Ok(applied)
 }

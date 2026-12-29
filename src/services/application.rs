@@ -98,6 +98,7 @@ impl RuntimeStack {
         self.poller
             .reconfigure(fb.poll_interval, new_cfg.rate_limit.window, days);
         self.rules_engine.reconfigure(new_cfg.automation.interval);
+        self.registry.set_energy_summary(None);
         logger.info(&format!(
             "Applied reloaded configuration (fritzbox: {}, poll: {}s, rules: {}s, tz: {})",
             fb.host, fb.poll_interval, new_cfg.automation.interval, new_cfg.weather.timezone

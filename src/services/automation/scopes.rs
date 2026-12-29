@@ -90,39 +90,54 @@ pub async fn restore_unlinked_thermostats(
     registry: &StateRegistry,
     weather_service: Option<&WeatherService>,
     aha: &FritzAhaClient,
+    house_frsi: f64,
 ) {
     let (temp_out, abs_out) = weather_service
         .and_then(WeatherService::get_current_weather)
         .map_or((None, None), |cw| cw.outdoor_psychrometrics());
-
     for dev in registry.get_all_devices() {
-        let unlinked = dev
+        if dev
             .as_thermostat()
-            .is_some_and(|t| t.reference_sensor_ain.is_none());
-        if unlinked {
+            .is_some_and(|t| t.reference_sensor_ain.is_none())
+        {
             app_rule.apply_static_calibration(&dev, registry, aha).await;
         }
         let refreshed = registry.get_device(&dev.ain).unwrap_or(dev);
         if refreshed.humidity.is_some() && refreshed.dew_point_c.is_none() {
-            let temp_in = refreshed
-                .as_thermostat()
-                .map(|t| t.temperature_current)
-                .or_else(|| refreshed.as_sensor().and_then(|s| s.temperature_current));
-            let psych = compute_device_psychrometrics(&DevicePsychrometricsInput {
-                temp_in_c: temp_in,
-                rel_humidity_in_pct: refreshed.humidity,
-                fallback_target_c: refreshed.as_thermostat().map(|t| t.temperature_target),
-                temp_base_c: None,
-                temp_out_c: temp_out,
-                abs_out_gm3: abs_out,
-                humidity_threshold: HUMIDITY_THRESHOLD,
-                hysteresis_percent: HUMIDITY_HYSTERESIS_PERCENT,
-                guard_active: refreshed.humidity_guard_active,
-                rule_active: false,
-            });
-            registry.mutate_device(&refreshed.ain, |d| d.apply_psychrometrics(psych));
+            enrich_passive_device_psychrometrics(
+                &refreshed, registry, temp_out, abs_out, house_frsi,
+            );
         }
     }
+}
+
+// =============================================================================
+/// Computes missing passive psychrometrics on a standalone device using `house_frsi`.
+fn enrich_passive_device_psychrometrics(
+    dev: &crate::models::device::DeviceState,
+    registry: &StateRegistry,
+    temp_out: Option<f64>,
+    abs_out: Option<f64>,
+    house_frsi: f64,
+) {
+    let temp_in = dev
+        .as_thermostat()
+        .map(|t| t.temperature_current)
+        .or_else(|| dev.as_sensor().and_then(|s| s.temperature_current));
+    let psych = compute_device_psychrometrics(&DevicePsychrometricsInput {
+        temp_in_c: temp_in,
+        rel_humidity_in_pct: dev.humidity,
+        fallback_target_c: dev.as_thermostat().map(|t| t.temperature_target),
+        temp_base_c: None,
+        temp_out_c: temp_out,
+        abs_out_gm3: abs_out,
+        humidity_threshold: HUMIDITY_THRESHOLD,
+        hysteresis_percent: HUMIDITY_HYSTERESIS_PERCENT,
+        guard_active: dev.humidity_guard_active,
+        rule_active: false,
+        thermal_bridge_frsi: dev.active_thermal_bridge_frsi.unwrap_or(house_frsi),
+    });
+    registry.mutate_device(&dev.ain, |d| d.apply_psychrometrics(psych));
 }
 
 // =============================================================================
@@ -299,37 +314,35 @@ pub async fn sync_scope_thermostat_presets(
 }
 
 // =============================================================================
-/// Loads `(groups, device_scope_map, global_configs)` from SQLite in one blocking hop.
+/// Loads `(groups, device_scope_map, global_configs, house_frsi)` from SQLite in one hop.
 pub(super) async fn load_db_scopes(
     db: &Database,
     logger: &Logger,
-) -> (Vec<Value>, HashMap<String, Value>, ScopeConfigMap) {
+) -> (Vec<Value>, HashMap<String, Value>, ScopeConfigMap, f64) {
     let res = db
         .run_blocking(|d| {
-            let groups = d
+            let g = d
                 .log_db_opt("get_all_software_groups", d.get_all_software_groups())
                 .unwrap_or_default();
-            let devs = d
+            let dv = d
                 .log_db_opt(
                     "get_all_device_scope_configs",
                     d.get_all_device_scope_configs(),
                 )
                 .unwrap_or_default();
-            let glob = d
+            let gl = d
                 .log_db_opt(
                     "get_all_automation_configs",
                     d.get_all_automation_configs(SCOPE_GLOBAL, SCOPE_GLOBAL),
                 )
                 .and_then(|v| v.as_object().cloned())
                 .unwrap_or_default();
-            Ok((groups, devs, glob))
+            Ok((g, dv, gl, d.get_thermal_bridge_frsi()))
         })
         .await;
-    match res {
-        Ok(tuple) => tuple,
-        Err(err) => {
-            logger.warning(&format!("RulesEngine failed loading DB scopes: {err}"));
-            (Vec::new(), HashMap::new(), ScopeConfigMap::default())
-        }
-    }
+    res.unwrap_or_else(|err| {
+        logger.warning(&format!("RulesEngine failed loading DB scopes: {err}"));
+        let d = crate::core::domain_constants::automation::psychrometrics::DIN_4108_FRSI;
+        (Vec::new(), HashMap::new(), ScopeConfigMap::default(), d)
+    })
 }
