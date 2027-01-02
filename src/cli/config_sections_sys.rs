@@ -212,7 +212,7 @@ fn render_general_header(
     printer.print_kv_line(
         "Automation",
         &format!(
-            "{}s cycle · Vacation: {vac} · Workers: {workers}",
+            "{} s cycle · Vacation: {vac} · Workers: {workers}",
             cfg.automation.interval
         ),
     );

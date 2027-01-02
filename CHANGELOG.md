@@ -5,6 +5,11 @@ All notable changes to **CowHome** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.0.8] - 2027-01-02
+
+### Changed
+- Synchronized latest `_project_template` `v0.0.17` refinements: renamed Tokio blocking-pool constants to `TOKIO_MAX_BLOCKING_THREADS` (`16`) and `TOKIO_BLOCKING_KEEP_ALIVE_SECS` (`300`), adopted `STATIC_UNIT_PLACEHOLDERS` and `"running · enabled"` labels in `ServiceUnitStatus::summary_label`, unified ` · ` separators, `--` empty placeholders, and ` s`/` d` unit spacing across `status_view.rs`, `config_toml_menu.rs`, and `config_sections_sys.rs`, and aligned the `Terminology / Glossary` table (`Do Not Use` column) in `_project-resources/docs/design_guidelines.md` (`constants.rs`, `web/daemon.rs`, `systemd.rs`, `status_view.rs`, `config_toml_menu.rs`, `config_sections_sys.rs`, `specifications.md`, `design_guidelines.md`).
+
 ## [0.0.7] - 2027-01-01
 
 ### Changed

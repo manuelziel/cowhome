@@ -44,7 +44,7 @@ pub struct ServiceUnitStatus {
 }
 
 impl ServiceUnitStatus {
-    /// Formats `"running (enabled)"`, `"stopped (disabled)"`, or `"not installed"`.
+    /// Formats `"running · enabled"`, `"stopped · disabled"`, or `"not installed"`.
     #[must_use]
     pub fn summary_label(&self) -> String {
         if !self.unit_file_installed {
@@ -54,10 +54,10 @@ impl ServiceUnitStatus {
             self.active_state == "active",
             self.enabled_state == "enabled",
         ) {
-            (true, true) => String::from("running (enabled)"),
-            (true, false) => String::from("running (disabled)"),
-            (false, true) => String::from("stopped (enabled)"),
-            (false, false) => String::from("stopped (disabled)"),
+            (true, true) => String::from("running · enabled"),
+            (true, false) => String::from("running · disabled"),
+            (false, true) => String::from("stopped · enabled"),
+            (false, false) => String::from("stopped · disabled"),
         }
     }
 
@@ -69,6 +69,32 @@ impl ServiceUnitStatus {
 }
 
 // =============================================================================
+/// Compile-time `(placeholder, value)` pairs applied to `assets/cowhome.service`.
+const STATIC_UNIT_PLACEHOLDERS: &[(&str, &str)] = &[
+    ("{{SOFTWARE_NAME}}", SOFTWARE_NAME),
+    ("{{SOFTWARE_DIR_NAME}}", NAME),
+    ("{{SERVICE_PART_OF}}", SERVICE_PART_OF),
+    ("{{SERVICE_TYPE}}", SERVICE_TYPE),
+    ("{{SERVICE_USER}}", SERVICE_USER),
+    ("{{SERVICE_GROUP}}", SERVICE_GROUP),
+    ("{{SERVICE_UMASK}}", SERVICE_UMASK),
+    (
+        "{{SERVICE_SUPPLEMENTARY_GROUPS}}",
+        SERVICE_SUPPLEMENTARY_GROUPS,
+    ),
+    ("{{SERVICE_ENVIRONMENT}}", SERVICE_ENVIRONMENT),
+    ("{{SERVICE_EXEC_STOP}}", SERVICE_EXEC_STOP),
+    ("{{SERVICE_RESTART}}", SERVICE_RESTART),
+    ("{{SERVICE_MEMORY_HIGH}}", SERVICE_MEMORY_HIGH),
+    ("{{SERVICE_MEMORY_MAX}}", SERVICE_MEMORY_MAX),
+    ("{{SERVICE_NO_NEW_PRIVILEGES}}", SERVICE_NO_NEW_PRIVILEGES),
+    ("{{SERVICE_PRIVATE_TMP}}", SERVICE_PRIVATE_TMP),
+    ("{{SERVICE_PRIVATE_DEVICES}}", SERVICE_PRIVATE_DEVICES),
+    ("{{SERVICE_PROTECT_SYSTEM}}", SERVICE_PROTECT_SYSTEM),
+    ("{{SERVICE_PROTECT_HOME}}", SERVICE_PROTECT_HOME),
+];
+
+// =============================================================================
 /// Renders `assets/cowhome.service` including optional fault-tolerant external `ReadWritePaths=-`.
 #[must_use]
 pub fn render_systemd_unit(external_data_dir: Option<&Path>) -> String {
@@ -77,14 +103,20 @@ pub fn render_systemd_unit(external_data_dir: Option<&Path>) -> String {
     } else {
         format!("{BINARY_PATH} {SERVICE_EXEC_SUBCOMMAND}")
     };
-    let restart_sec = SERVICE_RESTART_SEC.to_string();
-    let start_sec = SERVICE_TIMEOUT_START_SEC.to_string();
-    let stop_sec = SERVICE_TIMEOUT_STOP_SEC.to_string();
     let rw_paths = build_extra_read_write_paths(external_data_dir);
-    let mut rendered = SYSTEMD_UNIT_TEMPLATE.to_owned();
-    for (token, value) in
-        unit_placeholder_pairs(&exec_start, &restart_sec, &start_sec, &stop_sec, &rw_paths)
-    {
+    let mut rendered = SYSTEMD_UNIT_TEMPLATE
+        .replace("{{SERVICE_EXEC_START}}", &exec_start)
+        .replace("{{SERVICE_RESTART_SEC}}", &SERVICE_RESTART_SEC.to_string())
+        .replace(
+            "{{SERVICE_TIMEOUT_START_SEC}}",
+            &SERVICE_TIMEOUT_START_SEC.to_string(),
+        )
+        .replace(
+            "{{SERVICE_TIMEOUT_STOP_SEC}}",
+            &SERVICE_TIMEOUT_STOP_SEC.to_string(),
+        )
+        .replace("{{SERVICE_READ_WRITE_PATHS}}", &rw_paths);
+    for &(token, value) in STATIC_UNIT_PLACEHOLDERS {
         rendered = rendered.replace(token, value);
     }
     strip_empty_unit_directives(&rendered)
@@ -120,45 +152,6 @@ pub fn systemd_unit_needs_update(external_data_dir: Option<&Path>) -> bool {
     }
     let desired = render_systemd_unit(external_data_dir);
     fs::read_to_string(SYSTEMD_UNIT_PATH).map_or(true, |existing| existing != desired)
-}
-
-// =============================================================================
-/// Returns all `(placeholder, value)` pairs applied to `assets/cowhome.service`.
-fn unit_placeholder_pairs<'a>(
-    exec_start: &'a str,
-    restart_sec: &'a str,
-    start_sec: &'a str,
-    stop_sec: &'a str,
-    rw_paths: &'a str,
-) -> [(&'static str, &'a str); 23] {
-    [
-        ("{{SOFTWARE_NAME}}", SOFTWARE_NAME),
-        ("{{SOFTWARE_DIR_NAME}}", NAME),
-        ("{{SERVICE_PART_OF}}", SERVICE_PART_OF),
-        ("{{SERVICE_TYPE}}", SERVICE_TYPE),
-        ("{{SERVICE_USER}}", SERVICE_USER),
-        ("{{SERVICE_GROUP}}", SERVICE_GROUP),
-        ("{{SERVICE_UMASK}}", SERVICE_UMASK),
-        (
-            "{{SERVICE_SUPPLEMENTARY_GROUPS}}",
-            SERVICE_SUPPLEMENTARY_GROUPS,
-        ),
-        ("{{SERVICE_ENVIRONMENT}}", SERVICE_ENVIRONMENT),
-        ("{{SERVICE_EXEC_START}}", exec_start),
-        ("{{SERVICE_EXEC_STOP}}", SERVICE_EXEC_STOP),
-        ("{{SERVICE_RESTART}}", SERVICE_RESTART),
-        ("{{SERVICE_RESTART_SEC}}", restart_sec),
-        ("{{SERVICE_TIMEOUT_START_SEC}}", start_sec),
-        ("{{SERVICE_TIMEOUT_STOP_SEC}}", stop_sec),
-        ("{{SERVICE_MEMORY_HIGH}}", SERVICE_MEMORY_HIGH),
-        ("{{SERVICE_MEMORY_MAX}}", SERVICE_MEMORY_MAX),
-        ("{{SERVICE_NO_NEW_PRIVILEGES}}", SERVICE_NO_NEW_PRIVILEGES),
-        ("{{SERVICE_PRIVATE_TMP}}", SERVICE_PRIVATE_TMP),
-        ("{{SERVICE_PRIVATE_DEVICES}}", SERVICE_PRIVATE_DEVICES),
-        ("{{SERVICE_PROTECT_SYSTEM}}", SERVICE_PROTECT_SYSTEM),
-        ("{{SERVICE_PROTECT_HOME}}", SERVICE_PROTECT_HOME),
-        ("{{SERVICE_READ_WRITE_PATHS}}", rw_paths),
-    ]
 }
 
 // =============================================================================

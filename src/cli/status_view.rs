@@ -76,12 +76,8 @@ fn render_unlocked_config_rows(config: &AppConfig, config_path: &Path, printer: 
     let fb_user = Some(fb.username.as_str())
         .filter(|s| !s.trim().is_empty())
         .unwrap_or("default");
-    let vac = printer.enabled_badge(config.automation.vacation_mode, "on", "off");
-    let dmn = printer.enabled_badge(config.daemon.enabled, "enabled", "disabled");
     let listen = format_host_port(&config.server.host, config.server.port);
     let fb_pass = mask_secret(fb.password_str());
-    let db_path = resolve_database_path(config, Some(config_path));
-    let w = &config.weather;
     let key_badge = format_api_key_badge(config.api.api_key_str(), printer);
     printer.print_kv_line("Log Level", config.debug.level.as_str());
     printer.print_kv_line(
@@ -92,10 +88,20 @@ fn render_unlocked_config_rows(config: &AppConfig, config_path: &Path, printer: 
     printer.print_kv_line(
         "FritzBox",
         &format!(
-            "{} · User: {fb_user} · Pass: {fb_pass} · Poll: {}s",
+            "{} · User: {fb_user} · Pass: {fb_pass} · Poll: {} s",
             fb.host, fb.poll_interval
         ),
     );
+    render_domain_config_rows(config, config_path, printer);
+}
+
+// =============================================================================
+/// Prints `Weather`, `Storage`, and `Automation` key-value rows for `cowhome status`.
+fn render_domain_config_rows(config: &AppConfig, config_path: &Path, printer: ConsolePrinter) {
+    let vac = printer.enabled_badge(config.automation.vacation_mode, "on", "off");
+    let dmn = printer.enabled_badge(config.daemon.enabled, "enabled", "disabled");
+    let db_path = resolve_database_path(config, Some(config_path));
+    let w = &config.weather;
     printer.print_kv_line(
         "Weather",
         &format!("{:.4}, {:.4} · {}", w.latitude, w.longitude, w.timezone),
@@ -103,7 +109,7 @@ fn render_unlocked_config_rows(config: &AppConfig, config_path: &Path, printer: 
     printer.print_kv_line(
         "Storage",
         &format!(
-            "{} · Retention: {}d",
+            "{} · Retention: {} d",
             db_path.display(),
             config.storage.retention_days
         ),
@@ -111,7 +117,7 @@ fn render_unlocked_config_rows(config: &AppConfig, config_path: &Path, printer: 
     printer.print_kv_line(
         "Automation",
         &format!(
-            "{}s cycle · Vacation: {vac} · Workers: {dmn}",
+            "{} s cycle · Vacation: {vac} · Workers: {dmn}",
             config.automation.interval
         ),
     );
@@ -124,7 +130,7 @@ pub fn format_api_key_badge(api_key: &str, printer: ConsolePrinter) -> String {
     if is_api_key_secure(api_key) {
         mask_secret(api_key)
     } else if api_key.trim().is_empty() {
-        printer.colorize(&format!("{SYM_ERR} (not set)"), ANSI_YELLOW)
+        printer.colorize(&format!("{SYM_ERR} -- · not set"), ANSI_YELLOW)
     } else {
         printer.colorize(&format!("{SYM_ERR} insecure placeholder"), ANSI_YELLOW)
     }
@@ -157,7 +163,7 @@ fn render_service_and_storage_section(
         "Database",
         db_color,
         db_sym,
-        &format!("{} ({db_state})", db_path.display()),
+        &format!("{} · {db_state}", db_path.display()),
     );
     render_disk_space_line(resolve_storage_probe_dir(&db_path), printer);
 }
@@ -175,7 +181,7 @@ fn render_disk_space_line(probe_dir: &Path, printer: ConsolePrinter) {
             (ANSI_GREEN, SYM_OK, "")
         };
         let msg = format!(
-            "{free_gb:.2} GB free ({:.1}% used){suffix}",
+            "{free_gb:.2} GB free · {:.1}% used{suffix}",
             disk.used_percent
         );
         printer.print_status_line("Disk Space", color, sym, &msg);
@@ -238,7 +244,7 @@ fn render_dependencies_status_line(
             "Dependencies",
             ANSI_YELLOW,
             SYM_ERR,
-            "Check skipped (--no-deps)",
+            "Check skipped · --no-deps",
         );
     } else if report.dependencies.all_satisfied() {
         printer.print_status_line("Dependencies", ANSI_GREEN, SYM_OK, "All satisfied");
@@ -269,7 +275,7 @@ pub fn show_system_requirements(printer: ConsolePrinter) {
     let os_info = read_os_pretty_name();
     let deps_list: Vec<&str> = REQUIRED_DEPENDENCIES.iter().map(|d| d.binary).collect();
     let deps_summary = if deps_list.is_empty() {
-        String::from("none (self-contained binary)")
+        String::from("-- · self-contained binary")
     } else {
         deps_list.join(", ")
     };

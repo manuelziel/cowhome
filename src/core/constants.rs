@@ -11,7 +11,7 @@ pub mod app_meta {
     /// Semantic version (`SemVer 2.0.0`) synchronized with `CHANGELOG.md`.
     pub const VERSION: &str = env!("CARGO_PKG_VERSION");
     /// Release date (`YYYY-MM-DD`) synchronized with `CHANGELOG.md`.
-    pub const LAST_MODIFIED: &str = "2027-01-01";
+    pub const LAST_MODIFIED: &str = "2027-01-02";
     /// Package author(s) from `Cargo.toml`.
     pub const AUTHORS: &str = env!("CARGO_PKG_AUTHORS");
     /// Short package summary displayed in CLI banners.
@@ -263,10 +263,10 @@ pub mod service_defaults {
     pub const WORKER_STARTUP_DELAY_SECS: u64 = 2;
     /// Minimum sleep duration in seconds (`1 s`) between consecutive background worker cycles.
     pub const WORKER_MIN_SLEEP_SECS: u64 = 1;
-    /// Bounded `tokio::task::spawn_blocking` worker thread cap (`>= DEFAULT_POOL_SIZE + 8`).
-    pub const BLOCKING_THREAD_POOL_SIZE: usize = 16;
-    /// Long-lived blocking thread keep-alive (`1 h`) reusing thread-local `mallocng` slots.
-    pub const BLOCKING_THREAD_KEEP_ALIVE_SECS: u64 = 3_600;
+    /// Tokio blocking-pool thread cap for async `musl` daemons (`>= DEFAULT_POOL_SIZE + 8`).
+    pub const TOKIO_MAX_BLOCKING_THREADS: usize = 16;
+    /// Idle keep-alive in seconds for async Tokio blocking-pool threads (`5 min`).
+    pub const TOKIO_BLOCKING_KEEP_ALIVE_SECS: u64 = 300;
 
     /// Public IPv4 target used for Setup TUI internet connectivity probes.
     pub const NET_PROBE_IP: &str = "1.1.1.1";

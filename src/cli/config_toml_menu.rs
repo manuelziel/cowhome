@@ -257,15 +257,15 @@ pub(crate) fn print_config_summary_rows(
     let db_path = resolve_database_path(cfg, Some(config_path));
     let srv_row = format!("{listen} · {} · Key: {key_badge}", cfg.server.base_url);
     let fb_row = format!(
-        "{} · User: {fb_user} · Pass: {fb_pass} · Poll: {}s",
+        "{} · User: {fb_user} · Pass: {fb_pass} · Poll: {} s",
         cfg.fritzbox.host, cfg.fritzbox.poll_interval
     );
     let w_row = format!(
-        "{:.4}, {:.4} · {} ({}d)",
+        "{:.4}, {:.4} · {} · {} d",
         w.latitude, w.longitude, w.timezone, w.forecast_days
     );
     let st_row = format!(
-        "{} · Retention: {}d",
+        "{} · Retention: {} d",
         db_path.display(),
         cfg.storage.retention_days
     );
@@ -280,7 +280,7 @@ pub(crate) fn print_config_summary_rows(
 /// Prints `Limits` and `General` summary rows in exact Stage 2 menu order.
 fn print_lower_summary_rows(cfg: &AppConfig, printer: ConsolePrinter) {
     let rl_on = format!(
-        "{}/min · {} logins/{}s",
+        "{}/min · {} logins/{} s",
         cfg.rate_limit.max_requests_per_minute_per_ip,
         cfg.rate_limit.max_login_attempts,
         cfg.rate_limit.window
@@ -293,7 +293,7 @@ fn print_lower_summary_rows(cfg: &AppConfig, printer: ConsolePrinter) {
     printer.print_kv_line(
         "General",
         &format!(
-            "Rules: {}s · Vacation: {vac} · Workers: {workers} · Log: {} (colors: {colors})",
+            "Rules: {} s · Vacation: {vac} · Workers: {workers} · Log: {} · Colors: {colors}",
             cfg.automation.interval, cfg.debug.level
         ),
     );
