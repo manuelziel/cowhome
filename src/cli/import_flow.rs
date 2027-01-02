@@ -346,9 +346,7 @@ fn elevate_import_via_sudo(
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let timeout = Duration::from_secs(ELEVATED_CONFIG_TIMEOUT_SECS.max(SUDO_TIMEOUT_SECS));
     if !run_command_inherited("sudo", &refs, timeout)? {
-        return Err(AppError::Auth(
-            "Elevated 'import' did not complete successfully".into(),
-        ));
+        return Err(AppError::Auth("Elevated 'import' failed".into()));
     }
     Ok(())
 }

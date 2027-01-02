@@ -10,9 +10,9 @@ pub mod history_defaults {
     pub const DEFAULT_RANGE: &str = "24h";
     /// Token requesting full unbounded history (`range=all`).
     pub const RANGE_ALL: &str = "all";
-    /// Default maximum data points returned per query (`0` = unlimited).
+    /// Default maximum data points returned per query when `limit` is omitted (`5_000`).
     pub const DEFAULT_LIMIT: usize = 5_000;
-    /// Upper cap on explicit positive `limit` values.
+    /// Hard upper cap on returned history points per query (`limit = 0` resolves to `MAX_LIMIT`).
     pub const MAX_LIMIT: usize = 100_000;
     /// Default retention period in days before daily `00:00` auto-pruning removes rows.
     pub const DEFAULT_RETENTION_DAYS: u32 = 365;

@@ -46,7 +46,7 @@ pub struct EnergyGuardConfig {
     /// Daily energy limit (`kWh` since `00:00` local time; `0.0` = trend-only monitoring).
     #[serde(default = "default_max_daily_kwh")]
     pub max_daily_kwh: f64,
-    /// Warning & 7-day trend tolerance threshold in percent (`1.0..=200.0 %`).
+    /// 7-day rising trend threshold in percent for trend-only mode (`max_daily_kwh == 0.0`, `1.0..=200.0 %`).
     #[serde(default = "default_tolerance_percent")]
     pub tolerance_percent: f64,
     /// Action taken when `today_kwh >= max_daily_kwh` (`"notify_only"` or `"turn_off"`).

@@ -7,16 +7,14 @@
 use std::collections::HashMap;
 
 use rusqlite::params;
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 
 use super::Database;
 pub use super::efficiency_math::compute_weather_compensated_heating_rate;
-use super::efficiency_math::{
-    IntegratedMetrics, attach_forecast_fields, build_efficiency_payload,
-    integrate_thermostat_samples,
-};
+use super::efficiency_math::{IntegratedMetrics, attach_forecast_fields, build_efficiency_payload};
 use super::entities_sync::deduplicate_ains_by_norm;
 use super::history::resolve_efficiency_window;
+use super::streaming::{stream_outdoor_temp_avg_on, stream_thermostat_metrics_on};
 use crate::core::domain_constants::{
     analytics::efficiency_defaults::{
         FALLBACK_STEP_SECS, FORECAST_BASELINE_DAYS, FORECAST_SIGNATURE_DAYS,
@@ -125,15 +123,17 @@ impl Database {
         let start_ts = resolved.iter().map(|r| r.1).fold(f64::INFINITY, f64::min);
         let end_ts = resolved.iter().map(|r| r.2).fold(0.0_f64, f64::max);
         if let Some(w_ent) = self.log_db_opt("weather_entity", self.resolve_entity(WEATHER_AIN))
-            && let Some(samples) = self.log_db_opt(
-                "weather_ref_history",
-                self.fetch_bounded_history_rows(w_ent.entity_id, start_ts, end_ts),
-            )
-            && samples
-                .first()
-                .is_some_and(|&(ts, _)| (end_ts - ts) >= FALLBACK_STEP_SECS)
+            && let Some((avg_c, first_ts)) = self
+                .log_db_opt(
+                    "weather_ref_history",
+                    self.with_conn(|c| {
+                        stream_outdoor_temp_avg_on(c, w_ent.entity_id, start_ts, end_ts)
+                    }),
+                )
+                .flatten()
+            && (end_ts - first_ts) >= FALLBACK_STEP_SECS
         {
-            return self.average_outdoor_from_samples(end_ts, &samples);
+            return avg_c;
         }
         PREHEAT_REF_OUTDOOR_TEMP_C
     }
@@ -152,37 +152,41 @@ impl Database {
         ) {
             return None;
         }
-        let (start_ts, end_ts) = resolve_efficiency_window(ctx.since, ctx.range_str);
-        let samples = self.log_db_opt(
+        self.compute_entity_efficiency(entity.entity_id, &entity.ain, trimmed, ctx)
+    }
+
+    /// Streams thermostat metrics and assembles the `HeatingEfficiency` payload for one entity.
+    fn compute_entity_efficiency(
+        &self,
+        entity_id: i64,
+        entity_ain: &str,
+        trimmed: &str,
+        ctx: &AnalyticsContext<'_>,
+    ) -> Option<Value> {
+        let window = resolve_efficiency_window(ctx.since, ctx.range_str);
+        let presets = self.get_thermostat_presets(trimmed);
+        let (acc_opt, last_tgt) = self.log_db_opt(
             "efficiency_history",
-            self.fetch_bounded_history_rows(entity.entity_id, start_ts, end_ts),
+            self.with_conn(|c| stream_thermostat_metrics_on(c, entity_id, window, presets)),
         )?;
-        let (comfort, eco) = self.get_thermostat_presets(trimmed);
-        let acc = integrate_thermostat_samples(&samples, end_ts, comfort, eco)?;
-        let avg_out = self.resolve_average_outdoor_temp(start_ts, end_ts);
+        let acc = acc_opt?;
+        let avg_out = self.resolve_average_outdoor_temp(window.0, window.1);
         let metrics = self.resolve_scope_heating_metrics(
-            std::slice::from_ref(&entity.ain),
+            &[entity_ain.to_owned()],
             ctx.live_outdoor_temp,
             ctx.since,
             ctx.range_str,
         );
-        let forecast = self.compute_device_forecast(
-            &entity.ain,
-            entity.entity_id,
-            &samples,
-            (start_ts, end_ts),
-            (comfort, eco),
-            &acc,
-            avg_out,
-            ctx,
+        let fc = self.compute_device_forecast(
+            entity_ain, entity_id, last_tgt, window, presets, &acc, avg_out, ctx,
         );
         Some(build_efficiency_payload(
             &acc,
             avg_out,
-            comfort,
+            presets.0,
             metrics.heating_rate_min_per_c,
             metrics.effective_heating_rate_min_per_c,
-            Some(&forecast),
+            Some(&fc),
         ))
     }
 
@@ -251,48 +255,19 @@ impl Database {
     /// Computes time-weighted average outdoor temperature (`°C`) over `[start_ts, end_ts]`.
     fn resolve_average_outdoor_temp(&self, start_ts: f64, end_ts: f64) -> f64 {
         if let Some(ent) = self.log_db_opt("weather_entity", self.resolve_entity(WEATHER_AIN))
-            && let Some(samples) = self.log_db_opt(
-                "weather_avg_history",
-                self.fetch_bounded_history_rows(ent.entity_id, start_ts, end_ts),
-            )
-            && !samples.is_empty()
+            && let Some((avg_c, _)) = self
+                .log_db_opt(
+                    "weather_avg_history",
+                    self.with_conn(|c| {
+                        stream_outdoor_temp_avg_on(c, ent.entity_id, start_ts, end_ts)
+                    }),
+                )
+                .flatten()
         {
-            return self.average_outdoor_from_samples(end_ts, &samples);
+            return avg_c;
         }
         self.resolve_current_outdoor_temp(None)
             .unwrap_or(PREHEAT_REF_OUTDOOR_TEMP_C)
-    }
-
-    /// Integrates pre-fetched `WEATHER_01` samples into a time-weighted mean (`°C`).
-    fn average_outdoor_from_samples(
-        &self,
-        end_ts: f64,
-        samples: &[(f64, Map<String, Value>)],
-    ) -> f64 {
-        let mut total_dt = 0.0;
-        let mut weighted = 0.0;
-        for (idx, (ts, state)) in samples.iter().enumerate() {
-            let Some(temp) = state.get("temperature").and_then(Value::as_f64) else {
-                continue;
-            };
-            let next_ts = samples.get(idx + 1).map_or(end_ts, |(n_ts, _)| *n_ts);
-            let raw_dt = next_ts - *ts;
-            let dt = if raw_dt > 0.0 || samples.len() > 1 {
-                raw_dt
-            } else {
-                FALLBACK_STEP_SECS
-            };
-            if dt > 0.0 {
-                total_dt += dt;
-                weighted += temp * dt;
-            }
-        }
-        if total_dt > 0.0 {
-            round_decimals(weighted / total_dt, 1)
-        } else {
-            self.resolve_current_outdoor_temp(None)
-                .unwrap_or(PREHEAT_REF_OUTDOOR_TEMP_C)
-        }
     }
 
     /// Resolves 7–14d learned intensity + baseline and builds a 5-day [`HeatingForecast`].
@@ -301,7 +276,7 @@ impl Database {
         &self,
         ain: &str,
         entity_id: i64,
-        samples: &[(f64, Map<String, Value>)],
+        last_target_c: Option<f64>,
         window: (f64, f64),
         presets: (f64, f64),
         acc: &IntegratedMetrics,
@@ -312,7 +287,7 @@ impl Database {
         let norm_ain = normalize_ain(ain);
         let live_tgt = ctx.live_targets.and_then(|m| m.get(&norm_ain).copied());
         let curr_tgt = live_tgt
-            .or_else(|| samples.last()?.1.get("temperature_target")?.as_f64())
+            .or(last_target_c)
             .unwrap_or_else(|| round_decimals(acc.w_tgt / acc.dt, 1));
         let (intensity, base_min) =
             self.resolve_forecast_baseline(entity_id, window, presets, acc, avg_out);
@@ -337,39 +312,50 @@ impl Database {
     fn resolve_forecast_baseline(
         &self,
         entity_id: i64,
-        (start_ts, end_ts): (f64, f64),
-        (comfort, eco): (f64, f64),
+        window: (f64, f64),
+        presets: (f64, f64),
         acc: &IntegratedMetrics,
         avg_out: f64,
     ) -> (f64, f64) {
-        let span_7d = FORECAST_BASELINE_DAYS * SECONDS_PER_DAY;
-        let start_7d = end_ts - span_7d;
-        let is_7d = ((end_ts - start_ts) - span_7d).abs() <= FALLBACK_STEP_SECS;
-        let (acc_7d, used_fallback) = if is_7d {
-            (*acc, true)
-        } else {
-            let s7 = self
-                .log_db_opt(
-                    "forecast_7d_history",
-                    self.fetch_bounded_history_rows(entity_id, start_7d, end_ts),
-                )
-                .unwrap_or_default();
-            integrate_thermostat_samples(&s7, end_ts, comfort, eco)
-                .map_or((*acc, true), |a| (a, false))
-        };
+        let start_7d = window.1 - FORECAST_BASELINE_DAYS * SECONDS_PER_DAY;
+        let (acc_7d, used_fb) = self.load_7d_baseline_metrics(entity_id, window, presets, acc);
         let days = (acc_7d.dt / SECONDS_PER_DAY).max(MIN_DAYS_SPAN);
         let dem_daily = (acc_7d.dem / SECONDS_PER_MINUTE) / days;
-        let out_7d = if used_fallback {
+        let out_7d = if used_fb {
             avg_out
         } else {
-            self.resolve_average_outdoor_temp(start_7d, end_ts)
+            self.resolve_average_outdoor_temp(start_7d, window.1)
         };
         let intensity = if dem_daily > 0.0 {
             dem_daily / ((acc_7d.w_in / acc_7d.dt) - out_7d).max(MIN_BASELINE_HDD_KELVIN)
         } else {
-            self.resolve_14d_signature_intensity(entity_id, end_ts, (comfort, eco))
+            self.resolve_14d_signature_intensity(entity_id, window.1, presets)
         };
         (intensity, dem_daily)
+    }
+
+    /// Loads 7-day baseline [`IntegratedMetrics`], reusing `acc` when `window` already spans 7 days.
+    fn load_7d_baseline_metrics(
+        &self,
+        entity_id: i64,
+        (start_ts, end_ts): (f64, f64),
+        presets: (f64, f64),
+        acc: &IntegratedMetrics,
+    ) -> (IntegratedMetrics, bool) {
+        let span_7d = FORECAST_BASELINE_DAYS * SECONDS_PER_DAY;
+        if ((end_ts - start_ts) - span_7d).abs() <= FALLBACK_STEP_SECS {
+            return (*acc, true);
+        }
+        let start_7d = end_ts - span_7d;
+        let s7 = self
+            .log_db_opt(
+                "forecast_7d_history",
+                self.with_conn(|c| {
+                    stream_thermostat_metrics_on(c, entity_id, (start_7d, end_ts), presets)
+                }),
+            )
+            .and_then(|(a, _)| a);
+        s7.map_or((*acc, true), |a| (a, false))
     }
 
     /// Falls back to a 14-day signature window when the 7-day window had zero heating demand.
@@ -380,14 +366,15 @@ impl Database {
         (comfort, eco): (f64, f64),
     ) -> f64 {
         let start_14d = end_ts - FORECAST_SIGNATURE_DAYS * SECONDS_PER_DAY;
-        let s14 = self
+        let Some(a14) = self
             .log_db_opt(
                 "forecast_14d_history",
-                self.fetch_bounded_history_rows(entity_id, start_14d, end_ts),
+                self.with_conn(|c| {
+                    stream_thermostat_metrics_on(c, entity_id, (start_14d, end_ts), (comfort, eco))
+                }),
             )
-            .unwrap_or_default();
-        let Some(a14) =
-            integrate_thermostat_samples(&s14, end_ts, comfort, eco).filter(|a| a.dem > 0.0)
+            .and_then(|(a, _)| a)
+            .filter(|a| a.dem > 0.0)
         else {
             return 0.0;
         };
@@ -400,44 +387,53 @@ impl Database {
 // =============================================================================
 /// Averages scalar and factor fields across multiple per-device `HeatingEfficiency` payloads.
 fn build_aggregated_efficiency_json(items: &[Value]) -> Value {
-    let n = items.len() as f64;
-    let avg_field = |key: &str, dec: i32| -> f64 {
-        let sum: f64 = items
-            .iter()
-            .filter_map(|it| it.get(key).and_then(Value::as_f64))
-            .sum();
-        round_decimals(sum / n, dec)
-    };
-    let avg_factor = |key: &str| -> f64 {
-        let sum: f64 = items
-            .iter()
-            .filter_map(|it| it.get("factors")?.get(key)?.as_f64())
-            .sum();
-        round_decimals(sum / n, 2)
-    };
-    let score = avg_field("score", 2);
-    let r_base = avg_field("heating_rate_min_per_c", 1);
-    let r_eff = avg_field("effective_heating_rate_min_per_c", 1).max(0.1);
+    let score = average_json_field(items, "score", 2);
+    let r_base = average_json_field(items, "heating_rate_min_per_c", 1);
+    let r_eff = average_json_field(items, "effective_heating_rate_min_per_c", 1).max(0.1);
     json!({
         "score": score,
         "score_percent": (score * 100.0).round() as i64,
-        "heating_demand_minutes": avg_field("heating_demand_minutes", 1),
-        "daily_heating_minutes": avg_field("daily_heating_minutes", 1),
-        "observed_days": avg_field("observed_days", 2),
-        "avg_indoor_temp": avg_field("avg_indoor_temp", 1),
-        "avg_target_temp": avg_field("avg_target_temp", 1),
-        "avg_outdoor_temp": items[0].get("avg_outdoor_temp").and_then(Value::as_f64).unwrap_or(10.0),
-        "estimated_savings_percent": avg_field("estimated_savings_percent", 1),
+        "heating_demand_minutes": average_json_field(items, "heating_demand_minutes", 1),
+        "daily_heating_minutes": average_json_field(items, "daily_heating_minutes", 1),
+        "observed_days": average_json_field(items, "observed_days", 2),
+        "avg_indoor_temp": average_json_field(items, "avg_indoor_temp", 1),
+        "avg_target_temp": average_json_field(items, "avg_target_temp", 1),
+        "avg_outdoor_temp": average_json_field(items, "avg_outdoor_temp", 1),
+        "estimated_savings_percent": average_json_field(items, "estimated_savings_percent", 1),
         "heating_rate_min_per_c": r_base,
         "effective_heating_rate_min_per_c": r_eff,
         "heating_rate_c_per_hour": round_decimals(MINUTES_PER_HOUR / r_eff, 1),
-        "overshoot_minutes": avg_field("overshoot_minutes", 1),
-        "window_open_minutes": avg_field("window_open_minutes", 1),
-        "factors": {
-            "demand_score": avg_factor("demand_score"),
-            "setback_score": avg_factor("setback_score"),
-            "recovery_score": avg_factor("recovery_score"),
-            "precision_score": avg_factor("precision_score"),
-        },
+        "overshoot_minutes": average_json_field(items, "overshoot_minutes", 1),
+        "window_open_minutes": average_json_field(items, "window_open_minutes", 1),
+        "factors": build_averaged_factors_json(items),
+    })
+}
+
+// =============================================================================
+/// Averages numeric property `key` across `items`, rounded to `dec` decimal places.
+fn average_json_field(items: &[Value], key: &str, dec: i32) -> f64 {
+    let sum: f64 = items
+        .iter()
+        .filter_map(|it| it.get(key).and_then(Value::as_f64))
+        .sum();
+    round_decimals(sum / (items.len() as f64), dec)
+}
+
+// =============================================================================
+/// Averages the 4 efficiency sub-score fields under `"factors"` across `items`.
+fn build_averaged_factors_json(items: &[Value]) -> Value {
+    let n = items.len() as f64;
+    let avg_f = |k: &str| {
+        let sum: f64 = items
+            .iter()
+            .filter_map(|it| it.get("factors")?.get(k)?.as_f64())
+            .sum();
+        round_decimals(sum / n, 2)
+    };
+    json!({
+        "demand_score": avg_f("demand_score"),
+        "setback_score": avg_f("setback_score"),
+        "recovery_score": avg_f("recovery_score"),
+        "precision_score": avg_f("precision_score"),
     })
 }

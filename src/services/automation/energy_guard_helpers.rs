@@ -1,7 +1,7 @@
 //! SQLite summary/snapshot loaders & twin helpers for [`super::energy_guard::EnergyGuardRule`].
 //!
 //! Separated from [`super::energy_guard`] so stateful daily cutoff/bypass transitions and
-//! blocking SQLite pool queries each stay concise (`<= 350` lines per file, `<= 30` LOC).
+//! blocking SQLite pool queries each stay concise (`<= 500` lines per file, `<= 30` LOC).
 
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
@@ -15,7 +15,7 @@ use super::runner::RulesEngine;
 use super::scopes::{ScopeConfigMap, parse_feature_cfg};
 use super::trace::RuleSet;
 use crate::core::domain_constants::{
-    analytics::efficiency_defaults::TREND_RISING,
+    analytics::{efficiency_defaults::TREND_RISING, energy_defaults::MONTH_DAYS},
     automation::{
         automation_defaults::{
             ENERGY_GUARD_PREWARN_RATIO, ENERGY_GUARD_STATUS_EXCEEDED, ENERGY_GUARD_STATUS_OK,
@@ -25,7 +25,9 @@ use crate::core::domain_constants::{
     },
     hardware::device_types,
 };
-use crate::core::energy_analytics::EnergySummary;
+use crate::core::energy_analytics::{
+    EnergySummary, aggregate_energy_summaries, build_device_energy_summary,
+};
 use crate::core::error::AppError;
 use crate::core::logger::Logger;
 use crate::core::process::is_shutdown_requested;
@@ -52,10 +54,11 @@ pub(super) fn collect_target_switches(
 }
 
 // =============================================================================
-/// Fetches per-switch [`EnergySummary`] on the blocking SQLite pool with explicit error logging.
+/// Fetches bounded-window [`EnergySummary`] (`1.5 d` daily cap, `31 d` trend) on the SQLite pool.
 pub(super) async fn fetch_switch_energy_summary(
     db: &Database,
     ain: &str,
+    span_days: f64,
     tz_name: &str,
     live_sw: &HashMap<String, LiveSwitchTelemetry>,
     logger: &Logger,
@@ -65,8 +68,9 @@ pub(super) async fn fetch_switch_energy_summary(
     let live_clone = live_sw.clone();
     match db
         .run_blocking(move |d| {
-            Ok(d.get_energy_consumption_summary(
+            Ok(d.get_windowed_switch_energy_summary(
                 &ain_owned,
+                span_days,
                 Some(&tz_owned),
                 None,
                 Some(&live_clone),
@@ -113,27 +117,43 @@ pub(super) async fn fetch_latest_switch_snapshot(
 }
 
 // =============================================================================
-/// Loads today's [`EnergySummary`] for all `switches` in a scope and sums `scope_today_kwh`.
+/// Loads bounded [`EnergySummary`] records for `switches`, summing `scope_today_kwh` & group trend.
 pub(super) async fn fetch_scope_switch_summaries(
     switches: &[DeviceState],
+    cfg: &EnergyGuardConfig,
     tz_name: &str,
     live_sw: &HashMap<String, LiveSwitchTelemetry>,
     db: &Database,
     logger: &Logger,
-) -> (Vec<(DeviceState, EnergySummary)>, f64) {
+) -> (
+    Vec<(DeviceState, EnergySummary)>,
+    f64,
+    Option<EnergySummary>,
+) {
+    let span_days = if cfg.max_daily_kwh > 0.0 {
+        1.5
+    } else {
+        MONTH_DAYS + 1.0
+    };
     let mut items = Vec::with_capacity(switches.len());
     let mut total_kwh = 0.0_f64;
     for dev in switches {
         if is_shutdown_requested() {
             break;
         }
-        if let Some(sum) = fetch_switch_energy_summary(db, &dev.ain, tz_name, live_sw, logger).await
-        {
-            total_kwh += sum.today_kwh.max(0.0);
-            items.push((dev.clone(), sum));
-        }
+        let sum = fetch_switch_energy_summary(db, &dev.ain, span_days, tz_name, live_sw, logger)
+            .await
+            .unwrap_or_else(|| {
+                build_device_energy_summary(&dev.ain, &[], 0.0, 0.0, None, Some(tz_name))
+            });
+        total_kwh += sum.today_kwh.max(0.0);
+        items.push((dev.clone(), sum));
     }
-    (items, round_decimals(total_kwh, 3))
+    let grp_trend = (cfg.max_daily_kwh <= 0.0 && items.len() > 1).then(|| {
+        let only: Vec<EnergySummary> = items.iter().map(|(_, s)| s.clone()).collect();
+        aggregate_energy_summaries(&only, 0.0, 0.0, "group")
+    });
+    (items, round_decimals(total_kwh, 3), grp_trend.flatten())
 }
 
 // =============================================================================
@@ -250,6 +270,8 @@ pub(super) struct SwitchEvalCtx<'a> {
     pub cfg: &'a EnergyGuardConfig,
     /// Per-switch daily/rolling [`EnergySummary`].
     pub summary: &'a EnergySummary,
+    /// Scope-level trend reference (`group` aggregate in trend-only mode, else `summary`).
+    pub trend_summary: &'a EnergySummary,
     /// Summed daily kWh across all switches in the active scope.
     pub scope_today_kwh: f64,
     /// Current local calendar day (`"YYYY-MM-DD"`).
@@ -264,6 +286,7 @@ impl<'a> SwitchEvalCtx<'a> {
         norm: &'a str,
         cfg: &'a EnergyGuardConfig,
         summary: &'a EnergySummary,
+        trend_summary: &'a EnergySummary,
         scope_today_kwh: f64,
         local_day: &'a str,
     ) -> Self {
@@ -272,6 +295,7 @@ impl<'a> SwitchEvalCtx<'a> {
             norm,
             cfg,
             summary,
+            trend_summary,
             scope_today_kwh,
             local_day,
         }

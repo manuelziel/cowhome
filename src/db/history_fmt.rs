@@ -1,10 +1,11 @@
-//! Columnar point formatting helpers for `GET /api/v1/history` (`src/db/history.rs`).
+//! Zero-`Map` columnar point projection helpers for `GET /api/v1/history` (`src/db/history.rs`).
 //!
-//! Converts persisted `state_history` JSON maps into compact `columns` + `points`
-//! 2D numeric arrays matching `openapi.yaml` across thermostat, switch, sensor,
-//! weather, and router device types.
+//! Projects stack-deserialized `state_history` fields directly into compact `columns` + `points`
+//! 2D numeric arrays matching `openapi.yaml` across thermostat, switch, sensor, weather,
+//! and router device types without allocating intermediate `serde_json::Map` trees.
 
-use serde_json::{Map, Value, json};
+use serde::Deserialize;
+use serde_json::{Value, json};
 
 use crate::core::domain_constants::{
     analytics::history_defaults::{
@@ -14,6 +15,66 @@ use crate::core::domain_constants::{
     hardware::{device_types, fritz_api::DEFAULT_BATTERY_LEVEL},
 };
 use crate::models::group::format_group_id;
+
+// =============================================================================
+/// Stack-only JSON projection for columnar `GET /api/v1/history` rows (`0` heap strings).
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+pub(super) struct RawHistoryPointRow {
+    /// Reachability flag for `ROUTER_01`.
+    #[serde(default)]
+    pub present: Option<bool>,
+    /// Relay ON/OFF state for `switch`.
+    #[serde(default)]
+    pub state: Option<bool>,
+    /// Open-window state for `thermostat`.
+    #[serde(default)]
+    pub window_open: Option<bool>,
+    /// Active `HumidityGuard` flag for `thermostat`.
+    #[serde(default)]
+    pub humidity_guard_active: Option<bool>,
+    /// Active `Pre-Heat` flag for `thermostat`.
+    #[serde(default)]
+    pub preheat_active: Option<bool>,
+    /// Battery charge percentage (`0..=100`).
+    #[serde(default)]
+    pub battery_level: Option<i64>,
+    /// WMO weather interpretation code (`0..=99`).
+    #[serde(default)]
+    pub weather_code: Option<i64>,
+    /// Indoor or switch temperature (`°C`).
+    #[serde(default)]
+    pub temperature_current: Option<f64>,
+    /// Target temperature (`°C`).
+    #[serde(default)]
+    pub temperature_target: Option<f64>,
+    /// Raw valve sensor temperature (`°C`).
+    #[serde(default)]
+    pub temperature_hardware: Option<f64>,
+    /// Raw valve target temperature (`°C`).
+    #[serde(default)]
+    pub hardware_target_temperature: Option<f64>,
+    /// Relative humidity (`%`).
+    #[serde(default)]
+    pub humidity: Option<f64>,
+    /// Active power (`W`).
+    #[serde(default)]
+    pub power_current: Option<f64>,
+    /// Cumulative energy (`Wh`).
+    #[serde(default)]
+    pub energy_total: Option<f64>,
+    /// Mains voltage (`V`).
+    #[serde(default)]
+    pub voltage: Option<f64>,
+    /// Outdoor temperature (`°C`).
+    #[serde(default)]
+    pub temperature: Option<f64>,
+    /// Outdoor apparent temperature (`°C`).
+    #[serde(default)]
+    pub apparent_temperature: Option<f64>,
+    /// Outdoor wind speed (`km/h`).
+    #[serde(default)]
+    pub wind_speed: Option<f64>,
+}
 
 // =============================================================================
 /// Extracts `(group-<id>, member_ains)` from a `get_software_group` JSON object.
@@ -37,113 +98,72 @@ pub(super) fn extract_group_id_and_members(grp: &Value) -> (String, Vec<String>)
 }
 
 // =============================================================================
-/// Formats raw `state_history` rows into `(columns, 2D_points)` matching `openapi.yaml`.
-pub(super) fn format_history_points(
-    device_type: &str,
-    rows: &[(i64, String)],
-) -> (Vec<&'static str>, Vec<Value>) {
-    let cols = match device_type {
+/// Resolves the canonical `openapi.yaml` history column list for `device_type`.
+#[must_use]
+pub(super) fn columns_for_device_type(device_type: &str) -> &'static [&'static str] {
+    match device_type {
         device_types::THERMOSTAT | device_types::THERMOSTAT_GROUP => THERMOSTAT_COLUMNS,
         device_types::SWITCH => SWITCH_COLUMNS,
         device_types::SENSOR => SENSOR_COLUMNS,
         device_types::WEATHER => WEATHER_COLUMNS,
         _ => ROUTER_COLUMNS,
-    };
-    let points = rows
-        .iter()
-        .map(|(ts, raw)| {
-            let map = serde_json::from_str::<Value>(raw)
-                .ok()
-                .and_then(|v| v.as_object().cloned())
-                .unwrap_or_default();
-            format_single_point(device_type, *ts, &map)
-        })
-        .collect();
-    (cols.to_vec(), points)
-}
-
-// =============================================================================
-/// Formats a single JSON state map into its typed columnar array row.
-fn format_single_point(device_type: &str, ts: i64, s: &Map<String, Value>) -> Value {
-    let bat = s
-        .get("battery_level")
-        .and_then(Value::as_i64)
-        .unwrap_or(i64::from(DEFAULT_BATTERY_LEVEL));
-    let (t_cur, hum) = (
-        num_or_zero(s, "temperature_current"),
-        num_or_zero(s, "humidity"),
-    );
-    match device_type {
-        device_types::THERMOSTAT | device_types::THERMOSTAT_GROUP => {
-            format_thermostat_point(ts, t_cur, hum, bat, s)
-        }
-        device_types::SWITCH => json!([
-            ts,
-            bool_flag(s, "state"),
-            num_or_zero(s, "power_current"),
-            num_or_zero(s, "energy_total"),
-            t_cur,
-            num_or_zero(s, "voltage"),
-        ]),
-        device_types::SENSOR => json!([ts, t_cur, hum, bat]),
-        device_types::WEATHER => {
-            let wc = s
-                .get("weather_code")
-                .and_then(Value::as_i64)
-                .unwrap_or(i64::from(UNKNOWN_WEATHER_CODE));
-            json!([
-                ts,
-                num_or_zero(s, "temperature"),
-                num_or_zero(s, "apparent_temperature"),
-                hum,
-                num_or_zero(s, "wind_speed"),
-                wc,
-            ])
-        }
-        _ => json!([ts, bool_flag(s, "present")]),
     }
 }
 
 // =============================================================================
-/// Formats a thermostat or thermostat-group columnar point row.
-fn format_thermostat_point(
+/// Projects a stack [`RawHistoryPointRow`] into a columnar `Value::Array` matching `openapi.yaml`.
+#[must_use]
+pub(super) fn project_history_point(device_type: &str, ts: i64, r: &RawHistoryPointRow) -> Value {
+    let bat = r.battery_level.unwrap_or(i64::from(DEFAULT_BATTERY_LEVEL));
+    let (t_cur, hum) = (
+        r.temperature_current.unwrap_or(0.0),
+        r.humidity.unwrap_or(0.0),
+    );
+    match device_type {
+        device_types::THERMOSTAT | device_types::THERMOSTAT_GROUP => {
+            project_thermostat_point(ts, t_cur, hum, bat, r)
+        }
+        device_types::SWITCH => json!([
+            ts,
+            i64::from(r.state.unwrap_or(false)),
+            r.power_current.unwrap_or(0.0),
+            r.energy_total.unwrap_or(0.0),
+            t_cur,
+            r.voltage.unwrap_or(0.0),
+        ]),
+        device_types::SENSOR => json!([ts, t_cur, hum, bat]),
+        device_types::WEATHER => json!([
+            ts,
+            r.temperature.unwrap_or(0.0),
+            r.apparent_temperature.unwrap_or(0.0),
+            hum,
+            r.wind_speed.unwrap_or(0.0),
+            r.weather_code.unwrap_or(i64::from(UNKNOWN_WEATHER_CODE)),
+        ]),
+        _ => json!([ts, i64::from(r.present.unwrap_or(false))]),
+    }
+}
+
+// =============================================================================
+/// Projects one thermostat row into the 10-column `openapi.yaml` thermostat history tuple.
+fn project_thermostat_point(
     ts: i64,
     t_cur: f64,
     hum: f64,
     bat: i64,
-    s: &Map<String, Value>,
+    r: &RawHistoryPointRow,
 ) -> Value {
-    let t_tgt = num_or_zero(s, "temperature_target");
-    let t_hw = s
-        .get("temperature_hardware")
-        .and_then(Value::as_f64)
-        .unwrap_or(t_cur);
-    let hw_tgt = s
-        .get("hardware_target_temperature")
-        .and_then(Value::as_f64)
-        .unwrap_or(t_tgt);
+    let t_tgt = r.temperature_target.unwrap_or(0.0);
     json!([
         ts,
         t_cur,
         t_tgt,
         hum,
         bat,
-        bool_flag(s, "window_open"),
-        t_hw,
-        hw_tgt,
-        bool_flag(s, "humidity_guard_active"),
-        bool_flag(s, "preheat_active"),
+        i64::from(r.window_open.unwrap_or(false)),
+        r.temperature_hardware.unwrap_or(t_cur),
+        r.hardware_target_temperature.unwrap_or(t_tgt),
+        i64::from(r.humidity_guard_active.unwrap_or(false)),
+        i64::from(r.preheat_active.unwrap_or(false)),
     ])
-}
-
-// =============================================================================
-/// Extracts a floating-point field from `map`, defaulting to `0.0`.
-fn num_or_zero(map: &Map<String, Value>, key: &str) -> f64 {
-    map.get(key).and_then(Value::as_f64).unwrap_or(0.0)
-}
-
-// =============================================================================
-/// Extracts a boolean field from `map` as `1` (`true`) or `0` (`false`).
-fn bool_flag(map: &Map<String, Value>, key: &str) -> i64 {
-    i64::from(map.get(key).and_then(Value::as_bool).unwrap_or(false))
 }

@@ -97,16 +97,19 @@ pub(super) fn serialize_live_device(
 #[must_use]
 pub(super) fn load_offline_devices_from_db(db: &Database) -> Vec<Value> {
     let rows: Vec<(String, String, String)> = db
-        .with_conn(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT ain, name, device_type FROM entities
-                 WHERE ain != ? ORDER BY entity_id ASC",
-            )?;
-            let mapped = stmt
-                .query_map([WEATHER_AIN], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-                .collect::<rusqlite::Result<_>>()?;
-            Ok(mapped)
-        })
+        .log_db_opt(
+            "load_offline_entities",
+            db.with_conn(|conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT ain, name, device_type FROM entities
+                     WHERE ain != ? ORDER BY entity_id ASC",
+                )?;
+                let mapped = stmt
+                    .query_map([WEATHER_AIN], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                    .collect::<rusqlite::Result<_>>()?;
+                Ok(mapped)
+            }),
+        )
         .unwrap_or_default();
     let norm_set: HashSet<String> = rows.iter().map(|(a, _, _)| normalize_ain(a)).collect();
     rows.into_iter()

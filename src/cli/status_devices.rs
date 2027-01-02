@@ -2,7 +2,7 @@
 //!
 //! Follows `_project-resources/docs/design_guidelines.md` (`ANSI/ISA-18.2` Calm UI & § 8):
 //! renders aligned device tables via [`ConsolePrinter::print_table_aligned`], uses
-//! `20.8°C -> 21.0°C` setpoint notation, pairs anomalies with explicit symbols (`✓`/`✗`),
+//! `20.8 °C -> 21.0 °C` setpoint notation, pairs anomalies with explicit symbols (`✓`/`✗`),
 //! and hides routine background noise such as nominal battery percentages (`> 20%`).
 
 use std::collections::HashMap;
@@ -79,7 +79,7 @@ fn render_building_climate_line(bc_opt: Option<&Value>, has_prior: bool) {
         let cls = str_or_default(bc, "building_insulation_class", "standard_din");
         let label = format_insulation_class_label(cls);
         let lead = if has_prior { "" } else { "\n" };
-        eprintln!("{lead}  Thermal bridge f_Rsi: {frsi:.2} ({label})");
+        eprintln!("{lead}  Thermal bridge f_Rsi: {frsi:.2} · {label}");
     }
 }
 
@@ -99,10 +99,10 @@ fn render_heating_efficiency_line(eff_opt: Option<&Value>, printer: ConsolePrint
     let rate_sfx = eff
         .get("heating_rate_c_per_hour")
         .and_then(Value::as_f64)
-        .map_or_else(String::new, |r| format!("Rate +{r}°C/h · "));
+        .map_or_else(String::new, |r| format!("Rate +{r} °C/h · "));
     let badge = printer.colorize(&format!("{SYM_OK} {pct}%"), ANSI_GREEN);
     eprintln!(
-        "\n  Heating Efficiency: {badge} · Demand {dem}m · {rate_sfx}Outdoor Ø {out_t}°C · Savings ~{sav}%"
+        "\n  Heating Efficiency: {badge} · Demand {dem} min · {rate_sfx}Outdoor Ø {out_t} °C · Savings ~{sav}%"
     );
 }
 
@@ -113,22 +113,16 @@ fn render_energy_summary_line(en_opt: Option<&Value>, printer: ConsolePrinter) {
         return;
     };
     let pw = f64_or_zero(en, "power_current_w");
-    let (tk, te) = (
-        f64_or_zero(en, "today_kwh"),
-        f64_or_zero(en, "today_cost_eur"),
-    );
-    let (mk, me) = (
-        f64_or_zero(en, "month_kwh"),
-        f64_or_zero(en, "month_cost_eur"),
-    );
-    let (pm, pe) = (
-        f64_or_zero(en, "projected_month_kwh"),
-        f64_or_zero(en, "projected_month_cost_eur"),
-    );
+    let tk = f64_or_zero(en, "today_kwh");
+    let te = f64_or_zero(en, "today_cost_eur");
+    let mk = f64_or_zero(en, "month_kwh");
+    let me = f64_or_zero(en, "month_cost_eur");
+    let pm = f64_or_zero(en, "projected_month_kwh");
+    let pe = f64_or_zero(en, "projected_month_cost_eur");
     let badge = printer.colorize(&format!("{SYM_OK} {pw} W"), ANSI_GREEN);
     let budget_sfx = format_house_budget_suffix(en.get("budget"), printer);
     eprintln!(
-        "  Smart Energy:       {badge} · Today {tk} kWh ({te:.2} €) · 30d {mk} kWh ({me:.2} €) · Forecast {pm} kWh ({pe:.2} €){budget_sfx}"
+        "  Smart Energy:       {badge} · Today {tk} kWh · {te:.2} € · 30d {mk} kWh · {me:.2} € · Forecast {pm} kWh · {pe:.2} €{budget_sfx}"
     );
 }
 
@@ -148,7 +142,7 @@ fn format_house_budget_suffix(budget_opt: Option<&Value>, printer: ConsolePrinte
             let txt = format!("{SYM_ERR} Budget {allow} kWh/d [WARN]");
             format!(" · {}", printer.colorize(&txt, ANSI_YELLOW))
         }
-        BUDGET_STATUS_SPIKE_TOLERATED => format!(" · Budget {allow} kWh/d (spike ok)"),
+        BUDGET_STATUS_SPIKE_TOLERATED => format!(" · Budget {allow} kWh/d · spike ok"),
         _ => format!(" · Budget {allow} kWh/d"),
     }
 }
@@ -180,22 +174,31 @@ fn partition_devices_by_group(
 }
 
 // =============================================================================
-/// Renders one Software Group header, active mode/guard badges, and member table.
+/// Renders one Software Group header (`Room Group` or `Switch Group`), badges, & member table.
 fn render_device_group(gid: &str, members: &[&Value], printer: ConsolePrinter) {
     let first = members.first().copied();
     let gname = first
         .and_then(|m| m.get("managed_by").and_then(Value::as_str))
         .unwrap_or(gid);
-    let target = first.map_or(0.0, |m| f64_or_zero(m, "temperature_target"));
+    let first_thm = members
+        .iter()
+        .copied()
+        .find(|m| str_or_default(m, "device_type", "") == device_types::THERMOSTAT);
+    let target = first_thm.map_or(0.0, |m| f64_or_zero(m, "temperature_target"));
     let badge_sfx = format_group_badges(members, target);
-    let title = printer.colorize(&format!("Room Group: {gname}"), ANSI_GREEN);
-    eprintln!("  {title} · {gid} · Target {target}°C{badge_sfx}");
+    if first_thm.is_some() {
+        let title = printer.colorize(&format!("Room Group: {gname}"), ANSI_GREEN);
+        eprintln!("  {title} · {gid} · Target {target} °C{badge_sfx}");
+    } else {
+        let title = printer.colorize(&format!("Switch Group: {gname}"), ANSI_GREEN);
+        eprintln!("  {title} · {gid}{badge_sfx}");
+    }
     render_device_table(members, printer);
     eprintln!();
 }
 
 // =============================================================================
-/// Builds `Pre-Heat` / `Guard active` badge suffix for a Room Group header.
+/// Builds `Pre-Heat`, `Humidity Guard`, & `EnergyGuard` badge suffix for a Group header.
 fn format_group_badges(members: &[&Value], fallback_target: f64) -> String {
     let mut badges = Vec::new();
     if let Some(b) = resolve_group_preheat_badge(members, fallback_target) {
@@ -207,11 +210,17 @@ fn format_group_badges(members: &[&Value], fallback_target: f64) -> String {
     {
         badges.push(format!("{SYM_ERR} Guard active"));
     }
-    if members.iter().any(|m| {
-        m.get("energy_guard_status").and_then(Value::as_str)
-            == Some(ENERGY_GUARD_STATUS_CUTOFF_ACTIVE)
-    }) {
+    let has_eg = |s: &str| {
+        members
+            .iter()
+            .any(|m| m.get("energy_guard_status").and_then(Value::as_str) == Some(s))
+    };
+    if has_eg(ENERGY_GUARD_STATUS_CUTOFF_ACTIVE) {
         badges.push(format!("{SYM_ERR} Energy cutoff [CUTOFF]"));
+    } else if has_eg(ENERGY_GUARD_STATUS_MANUAL_BYPASS) {
+        badges.push(format!("{SYM_ERR} Energy bypass [BYPASS]"));
+    } else if has_eg(ENERGY_GUARD_STATUS_EXCEEDED) {
+        badges.push(format!("{SYM_ERR} Energy limit [EXCEEDED]"));
     }
     if badges.is_empty() {
         String::new()
@@ -249,8 +258,8 @@ fn format_preheat_badge(dev: &Value, fallback_target: f64) -> String {
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
     {
-        Some(time_str) => format!("Pre-Heat -> {tgt}°C at {time_str}"),
-        None => format!("Pre-Heat -> {tgt}°C"),
+        Some(time_str) => format!("Pre-Heat -> {tgt} °C at {time_str}"),
+        None => format!("Pre-Heat -> {tgt} °C"),
     }
 }
 
@@ -294,9 +303,9 @@ fn format_thermostat_metrics(dev: &Value, printer: ConsolePrinter) -> String {
     let tgt_str = if tgt <= 0.0 {
         String::from("OFF")
     } else {
-        format!("{tgt}°C")
+        format!("{tgt} °C")
     };
-    let mut parts = vec![format!("{cur}°C -> {tgt_str}")];
+    let mut parts = vec![format!("{cur} °C -> {tgt_str}")];
     if dev.get("present").and_then(Value::as_bool) == Some(false) {
         parts.push(printer.status_badge(false, "Online", "Offline"));
     }
@@ -373,29 +382,25 @@ fn append_switch_guard_badge(dev: &Value, parts: &mut Vec<String>, printer: Cons
     };
     let tk = f64_or_zero(dev, "today_kwh");
     let mk = f64_or_zero(dev, "max_daily_kwh");
-    let (label, color) = match st {
-        ENERGY_GUARD_STATUS_CUTOFF_ACTIVE => (
-            format!("{SYM_ERR} Cutoff ({tk}/{mk} kWh) [CUTOFF]"),
-            ANSI_RED,
-        ),
-        ENERGY_GUARD_STATUS_MANUAL_BYPASS => (
-            format!("{SYM_ERR} Bypass ({tk}/{mk} kWh) [BYPASS]"),
-            ANSI_YELLOW,
-        ),
-        ENERGY_GUARD_STATUS_EXCEEDED => (
-            format!("{SYM_ERR} Limit {tk}/{mk} kWh [EXCEEDED]"),
-            ANSI_YELLOW,
-        ),
-        ENERGY_GUARD_STATUS_TREND_WARNING => {
-            (format!("{SYM_ERR} Trend rising [WARN]"), ANSI_YELLOW)
-        }
-        ENERGY_GUARD_STATUS_WARNING => (
-            format!("{SYM_ERR} Near limit ({tk}/{mk} kWh) [WARN]"),
-            ANSI_YELLOW,
-        ),
-        _ => return,
+    let in_grp = !str_or_default(dev, "group_id", "").is_empty();
+    let kwh_s = if in_grp || mk <= 0.0 {
+        format!("{tk} kWh")
+    } else {
+        format!("{tk}/{mk} kWh")
     };
-    parts.push(printer.colorize(&label, color));
+    let label = if st == ENERGY_GUARD_STATUS_TREND_WARNING {
+        printer.colorize(&format!("{SYM_ERR} Trend rising [WARN]"), ANSI_YELLOW)
+    } else {
+        let (tag, sfx, col) = match st {
+            ENERGY_GUARD_STATUS_CUTOFF_ACTIVE => ("Cutoff", "[CUTOFF]", ANSI_RED),
+            ENERGY_GUARD_STATUS_MANUAL_BYPASS => ("Bypass", "[BYPASS]", ANSI_YELLOW),
+            ENERGY_GUARD_STATUS_EXCEEDED => ("Limit", "[EXCEEDED]", ANSI_YELLOW),
+            ENERGY_GUARD_STATUS_WARNING => ("Near limit", "[WARN]", ANSI_YELLOW),
+            _ => return,
+        };
+        printer.colorize(&format!("{SYM_ERR} {tag} · {kwh_s} {sfx}"), col)
+    };
+    parts.push(label);
 }
 
 // =============================================================================
@@ -423,7 +428,7 @@ fn format_sensor_or_router_metrics(dev: &Value, printer: ConsolePrinter) -> Stri
     let present = dev.get("present").and_then(Value::as_bool) == Some(true);
     let mut parts = vec![printer.status_badge(present, "Online", "Offline")];
     if let Some(tc) = dev.get("temperature_current").and_then(Value::as_f64) {
-        parts.push(format!("{tc}°C"));
+        parts.push(format!("{tc} °C"));
     }
     if has_capability(dev, device_capabilities::HUMIDITY_SENSOR)
         && let Some(h) = dev.get("humidity").and_then(Value::as_f64)
@@ -462,17 +467,10 @@ fn append_low_battery_if_needed(dev: &Value, parts: &mut Vec<String>, printer: C
     }
     let low_flag = dev.get("battery_low").and_then(Value::as_bool) == Some(true);
     let bat_opt = dev.get("battery_level").and_then(Value::as_i64);
-    match (low_flag, bat_opt) {
-        (_, Some(pct)) if pct <= i64::from(LOW_BATTERY_THRESHOLD) => {
-            parts.push(printer.colorize(&format!("{SYM_ERR} Low battery {pct}%"), ANSI_YELLOW));
-        }
-        (true, Some(pct)) => {
-            parts.push(printer.colorize(&format!("{SYM_ERR} Low battery {pct}%"), ANSI_YELLOW));
-        }
-        (true, None) => {
-            parts.push(printer.colorize(&format!("{SYM_ERR} Low battery"), ANSI_YELLOW))
-        }
-        _ => {}
+    if let Some(pct) = bat_opt.filter(|&p| low_flag || p <= i64::from(LOW_BATTERY_THRESHOLD)) {
+        parts.push(printer.colorize(&format!("{SYM_ERR} Low battery {pct}%"), ANSI_YELLOW));
+    } else if low_flag {
+        parts.push(printer.colorize(&format!("{SYM_ERR} Low battery"), ANSI_YELLOW));
     }
 }
 

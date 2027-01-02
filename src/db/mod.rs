@@ -19,11 +19,13 @@ pub mod recorder;
 mod schema;
 pub mod settings;
 pub mod storage;
+mod streaming;
 
 use std::collections::HashMap;
 use std::fs::{self, Permissions};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::Duration;
 
@@ -56,6 +58,8 @@ struct DatabaseInner {
     pool: Mutex<PoolState>,
     /// Condition variable notified whenever a connection returns to the pool.
     pool_cv: Condvar,
+    /// Monotonic generation incremented by [`Database::shrink_memory`] for active & idle conns.
+    shrink_gen: AtomicU64,
     /// Zero-write entity cache (`ain -> (entity_id, name, device_type)`).
     pub(super) entity_cache: RwLock<HashMap<String, (i64, String, String)>>,
     /// In-memory Last-Write-Wins timestamps (`lww_key -> effective_epoch_secs`).
@@ -72,8 +76,8 @@ struct DatabaseInner {
 /// Bounded connection pool state tracking open vs idle `rusqlite` connections.
 #[derive(Debug)]
 struct PoolState {
-    /// Idle ready-to-use connections.
-    idle: Vec<Connection>,
+    /// Idle ready-to-use connections paired with their last-shrunk generation.
+    idle: Vec<(Connection, u64)>,
     /// Whether `close()` has been invoked for graceful shutdown.
     closed: bool,
 }
@@ -140,9 +144,9 @@ impl Database {
     where
         F: FnOnce(&Connection) -> AppResult<T>,
     {
-        let conn = self.checkout_connection()?;
+        let (conn, c_gen) = self.checkout_connection()?;
         let result = work(&conn);
-        self.return_connection(conn);
+        self.return_connection(conn, c_gen);
         result
     }
 
@@ -154,7 +158,7 @@ impl Database {
     where
         F: FnOnce(&Transaction<'_>) -> AppResult<T>,
     {
-        let mut conn = self.checkout_connection()?;
+        let (mut conn, c_gen) = self.checkout_connection()?;
         let result = (|| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let out = work(&tx)?;
@@ -166,7 +170,7 @@ impl Database {
         {
             cache.clear();
         }
-        self.return_connection(conn);
+        self.return_connection(conn, c_gen);
         result
     }
 
@@ -229,6 +233,21 @@ impl Database {
         }
     }
 
+    /// Releases unused SQLite page-cache and scratch heap across idle & returning connections.
+    pub fn shrink_memory(&self) {
+        let target = self
+            .inner
+            .shrink_gen
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_add(1);
+        if let Ok(mut guard) = self.inner.pool.lock() {
+            for (conn, c_gen) in &mut guard.idle {
+                run_conn_shrink(conn, &self.inner.logger);
+                *c_gen = target;
+            }
+        }
+    }
+
     /// Closes all idle connections in the pool during graceful daemon shutdown.
     pub fn close(&self) {
         if let Ok(mut guard) = self.inner.pool.lock() {
@@ -239,11 +258,11 @@ impl Database {
         self.sync_ownership();
     }
 
-    /// Acquires a connection from `pool`, waiting up to [`POOL_CHECKOUT_TIMEOUT_SECS`].
+    /// Acquires a `(connection, shrink_gen)` pair from `pool`, waiting up to [`POOL_CHECKOUT_TIMEOUT_SECS`].
     ///
     /// # Errors
     /// Returns [`AppError::Database`] if the pool is closed, poisoned, or checkout times out.
-    fn checkout_connection(&self) -> AppResult<Connection> {
+    fn checkout_connection(&self) -> AppResult<(Connection, u64)> {
         let mut guard = self
             .inner
             .pool
@@ -254,8 +273,8 @@ impl Database {
             if guard.closed {
                 return Err(AppError::Database("Database pool is closed".into()));
             }
-            if let Some(conn) = guard.idle.pop() {
-                return Ok(conn);
+            if let Some(item) = guard.idle.pop() {
+                return Ok(item);
             }
             let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
                 return Err(AppError::Database(
@@ -271,12 +290,17 @@ impl Database {
         }
     }
 
-    /// Returns a checked-out connection back to `pool` unless closed.
-    fn return_connection(&self, conn: Connection) {
+    /// Returns a checked-out connection to `pool`, running deferred `PRAGMA shrink_memory` if due.
+    fn return_connection(&self, conn: Connection, mut c_gen: u64) {
+        let target = self.inner.shrink_gen.load(Ordering::Relaxed);
+        if c_gen != target {
+            run_conn_shrink(&conn, &self.inner.logger);
+            c_gen = target;
+        }
         if let Ok(mut guard) = self.inner.pool.lock()
             && !guard.closed
         {
-            guard.idle.push(conn);
+            guard.idle.push((conn, c_gen));
             self.inner.pool_cv.notify_one();
         }
     }
@@ -334,10 +358,11 @@ fn build_database_inner(
     Arc::new(DatabaseInner {
         db_path: db_path.to_path_buf(),
         pool: Mutex::new(PoolState {
-            idle: connections,
+            idle: connections.into_iter().map(|c| (c, 0)).collect(),
             closed: false,
         }),
         pool_cv: Condvar::new(),
+        shrink_gen: AtomicU64::new(0),
         entity_cache: RwLock::new(HashMap::new()),
         lww_timestamps: RwLock::new(seeded_lww),
         recorder_caches: Mutex::new(RecorderCaches::default()),
@@ -370,4 +395,12 @@ fn open_configured_connection(db_path: &Path) -> AppResult<Connection> {
     );
     conn.execute_batch(&pragma_batch)?;
     Ok(conn)
+}
+
+// =============================================================================
+/// Executes `PRAGMA shrink_memory` on `conn`, logging any non-fatal SQLite error at `DEBUG`.
+fn run_conn_shrink(conn: &Connection, logger: &Logger) {
+    if let Err(err) = conn.execute_batch("PRAGMA shrink_memory;") {
+        logger.debug(&format!("SQLite shrink_memory skipped: {err}"));
+    }
 }

@@ -5,6 +5,15 @@ All notable changes to **CowHome** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.0.7] - 2027-01-01
+
+### Changed
+- Adopted `_project_template` `v0.0.15`–`v0.0.17` standards: replaced hardcoded cgroup limits in `assets/cowhome.service` with typed `SERVICE_MEMORY_HIGH` (`"256M"`) / `SERVICE_MEMORY_MAX` (`"512M"`) unit placeholders (`constants.rs`, `systemd.rs`), aligned `show_runtime_header_status` via `print_kv_line` (`status_view.rs`) and CLI/setup prompts & messages to calm, fluff-free verb questions without exclamation marks (`setup_ops.rs`, `deps.rs`, `systemd.rs`, `runtime_menu.rs`, `import_flow.rs`, `fritz_test.rs`), added the mandatory `Terminology / Glossary` domain table to `_project-resources/docs/design_guidelines.md`, synced `README.md` `Applied Standards`, and aligned `cowhome status` & `active_alerts` with the UX/UI design guide (`Switch Group` vs. `Room Group` headers reading target from the first thermostat member, `·` separators, unit spacing before `°C`/`min`, and `Cause + Remedy` alert messages without raw status/enum tokens) (`design_guidelines.md`, `status_devices.rs`, `device_alerts.rs`, `alerts.rs`, `maintenance.rs`).
+
+### Fixed
+- Eliminated `3+ GiB` `musl` (`mallocng`) heap retention, `300 MiB` duplicate `RssFile` `mmap` VMAs, and periodic CPU/swap spikes by streaming all `state_history` queries (analytics, `/api/v1/history` skipping corrupt JSON rows, and unclamped pre-window continuity-gap checks for window-open, mold-sustained, and indoor climate samples) directly via borrowed SQLite `ValueRef::Text` slices into stack-only typed projections (`O(1)` folding, zero `serde_json::Map` trees, `limit=0` capped at `MAX_LIMIT`), deduplicating `get_house_energy_summary` into a single pass, bounding `EnergyGuard` queries to `1.5 d` (`31 d` trend-only) + `RulesEngine` cold-start efficiency seeding, sizing the long-lived `tokio` blocking pool to `16` threads (`>= DEFAULT_POOL_SIZE + 8`, `3600 s` keep-alive), tuning SQLite pool PRAGMAs (`DEFAULT_POOL_SIZE = 3`, `CACHE_SIZE_KIB = -4096`, `MMAP_SIZE_BYTES = 0`, generation-tracked `PRAGMA shrink_memory`), and unifying `Database::log_db_opt` + `<= 30` LOC SRP across analytics & diagnostics (`db/streaming.rs`, `db/{mod,energy,efficiency*,history*,ramp_analytics}.rs`, `energy_guard_helpers.rs`, `humidity_{alerts,helpers}.rs`, `runner.rs`, `maintenance.rs`, `series.rs`, `web/daemon.rs`, `constants.rs`, `cowhome.service`).
+- Harmonized year-end & exhausted `remaining_budget_kwh` / `dynamic_daily_allowance_kwh` (`0.0 kWh/d` when `period_consumed_kwh >= annual_budget_kwh`), synthesized `0.0 kWh` live baselines for newly discovered switches without SQLite history rows, and aggregated group-level `7d-vs-30d` trends in `group` trend-only `EnergyGuard` scopes (`energy_budget.rs`, `db/energy.rs`, `energy_guard*.rs`, `models/energy_guard.rs`).
+
 ## [0.0.6] - 2026-12-29
 
 ### Added

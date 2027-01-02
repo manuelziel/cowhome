@@ -1,4 +1,4 @@
-//! Async background `RulesEngine` orchestrating CowHome's 7 smart automation rules.
+//! Async background `RulesEngine` orchestrating CowHome's 8 smart automation rules.
 //!
 //! Evaluates `Global` -> `Group` -> `Standalone Device` -> `Global Fallback` scopes
 //! under the Single-Authority Pattern (`"Group overrides Room"`), delegating the 5-tier
@@ -444,20 +444,20 @@ impl RulesEngine {
         rules.vacation.locked_ains.clone()
     }
 
-    /// Refreshes cached house-wide `heating_efficiency` (+ 5-day forecast) in `StateRegistry`.
+    /// Seeds cached house-wide `heating_efficiency` on cold start if not yet populated by poller.
     async fn update_house_heating_efficiency(&self) {
-        let (daily_fc, live_out) = match &self.weather_service {
-            Some(ws) => {
-                let snap = ws.get_snapshot();
-                if snap.is_fresh(crate::core::time_util::now_epoch_f64()) {
-                    let out_t = snap.current.as_ref().and_then(|c| c.temperature);
-                    (snap.to_forecast_inputs(), out_t)
-                } else {
-                    (Vec::new(), None)
-                }
-            }
-            None => (Vec::new(), None),
-        };
+        if self.registry.get_heating_efficiency().is_some() {
+            return;
+        }
+        let (daily_fc, live_out) = self
+            .weather_service
+            .as_ref()
+            .map(|ws| ws.get_snapshot())
+            .filter(|s| s.is_fresh(crate::core::time_util::now_epoch_f64()))
+            .map_or((Vec::new(), None), |s| {
+                let out_t = s.current.as_ref().and_then(|c| c.temperature);
+                (s.to_forecast_inputs(), out_t)
+            });
         let live_targets = self.registry.get_live_thermostat_targets();
         if let Ok(eff) = self
             .db

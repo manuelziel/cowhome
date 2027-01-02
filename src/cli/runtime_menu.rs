@@ -347,9 +347,7 @@ pub fn elevate_subcommand_via_sudo(
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let timeout = Duration::from_secs(ELEVATED_CONFIG_TIMEOUT_SECS.max(SUDO_TIMEOUT_SECS));
     if !run_command_inherited("sudo", &arg_refs, timeout)? {
-        return Err(AppError::Auth(format!(
-            "Elevated '{subcommand}' did not complete successfully"
-        )));
+        return Err(AppError::Auth(format!("Elevated '{subcommand}' failed")));
     }
     Ok(())
 }

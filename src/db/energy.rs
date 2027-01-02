@@ -7,11 +7,12 @@
 use std::collections::{HashMap, HashSet};
 
 use rusqlite::params;
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 use super::Database;
 use super::entities_sync::deduplicate_ains_by_norm;
 use super::settings::NumericSettingSpec;
+use super::streaming::stream_energy_samples_on;
 use crate::core::domain_constants::{
     analytics::{
         efficiency_defaults::SECONDS_PER_DAY,
@@ -33,7 +34,7 @@ use crate::core::energy_analytics::{
     reconstruct_rate_7d,
 };
 use crate::core::energy_budget::compute_house_budget_summary;
-use crate::core::error::AppResult;
+use crate::core::error::{AppError, AppResult};
 use crate::core::time_util::{normalize_ain, now_epoch_f64};
 use crate::models::group::format_group_id;
 use crate::models::registry::LiveSwitchTelemetry;
@@ -54,8 +55,7 @@ impl Database {
     /// Validates (`0.0..=5.0 EUR/kWh`) and persists the electricity price with LWW protection.
     ///
     /// # Errors
-    /// Returns [`AppError::Validation`](crate::core::error::AppError::Validation) or
-    /// [`AppError::Database`](crate::core::error::AppError::Database).
+    /// Returns [`AppError::Validation`] or [`AppError::Database`].
     pub fn set_electricity_price(
         &self,
         raw_price: &Value,
@@ -89,8 +89,7 @@ impl Database {
     /// Validates (`0.0..=500.0 EUR/month`) and persists the monthly base fee with LWW protection.
     ///
     /// # Errors
-    /// Returns [`AppError::Validation`](crate::core::error::AppError::Validation) or
-    /// [`AppError::Database`](crate::core::error::AppError::Database).
+    /// Returns [`AppError::Validation`] or [`AppError::Database`].
     pub fn set_electricity_base_fee(
         &self,
         raw_fee: &Value,
@@ -140,16 +139,25 @@ impl Database {
         if trimmed.starts_with(GROUP_ID_PREFIX) {
             return self.get_group_energy_summary(trimmed, tz_name, now_ts, live_switches);
         }
-        let entity = self.log_db_opt("energy_entity", self.resolve_entity(trimmed))?;
-        if entity.device_type != device_types::SWITCH {
-            return None;
-        }
+        self.get_windowed_switch_energy_summary(trimmed, YEAR_DAYS, tz_name, now_ts, live_switches)
+    }
+
+    /// Computes a bounded-window [`EnergySummary`] (`1.5 d` for daily cap, `31 d` for trend-only).
+    #[must_use]
+    pub fn get_windowed_switch_energy_summary(
+        &self,
+        ain: &str,
+        span_days: f64,
+        tz_name: Option<&str>,
+        now_ts: Option<f64>,
+        live_switches: Option<&HashMap<String, LiveSwitchTelemetry>>,
+    ) -> Option<EnergySummary> {
         let eff_now = now_ts.unwrap_or_else(now_epoch_f64);
-        let samples =
-            self.load_switch_energy_samples(entity.entity_id, &entity.ain, eff_now, live_switches)?;
         let eff_tz = self.resolve_home_tz_name(tz_name);
+        let (canonical_ain, samples) =
+            self.resolve_switch_samples(ain.trim(), span_days, eff_now, live_switches)?;
         Some(build_device_energy_summary(
-            &entity.ain,
+            &canonical_ain,
             &samples,
             self.get_electricity_price(),
             self.get_electricity_base_fee(),
@@ -158,26 +166,52 @@ impl Database {
         ))
     }
 
-    /// Loads leap-year-safe (`366 d`) [`EnergySample`] rows for a single switch entity.
+    /// Resolves `(canonical_ain, samples)` for a persisted switch or live-only new switch.
+    fn resolve_switch_samples(
+        &self,
+        trimmed: &str,
+        span_days: f64,
+        eff_now: f64,
+        live_switches: Option<&HashMap<String, LiveSwitchTelemetry>>,
+    ) -> Option<(String, Vec<EnergySample>)> {
+        match self.resolve_entity(trimmed) {
+            Ok(ent) if ent.device_type == device_types::SWITCH => {
+                let s = self.load_switch_energy_samples(
+                    ent.entity_id,
+                    &ent.ain,
+                    span_days,
+                    eff_now,
+                    live_switches,
+                )?;
+                Some((ent.ain, s))
+            }
+            Ok(_) => None,
+            Err(AppError::NotFound(_)) => {
+                let mut s = Vec::new();
+                append_live_switch_sample(&mut s, trimmed, eff_now, live_switches);
+                (!s.is_empty()).then(|| (trimmed.to_owned(), s))
+            }
+            Err(err) => {
+                let _ = self.log_db_opt::<()>("energy_entity", Err(err));
+                None
+            }
+        }
+    }
+
+    /// Streams `(span_days + 1.0 d)` [`EnergySample`] rows for a single switch without `BTreeMap`s.
     fn load_switch_energy_samples(
         &self,
         entity_id: i64,
         ain: &str,
+        span_days: f64,
         eff_now: f64,
         live_switches: Option<&HashMap<String, LiveSwitchTelemetry>>,
     ) -> Option<Vec<EnergySample>> {
-        let rows = self.log_db_opt(
+        let start_ts = eff_now - (span_days.max(1.0) + 1.0) * SECONDS_PER_DAY;
+        let mut samples = self.log_db_opt(
             "energy_history",
-            self.fetch_bounded_history_rows(
-                entity_id,
-                eff_now - (YEAR_DAYS + 1.0) * SECONDS_PER_DAY,
-                eff_now,
-            ),
+            self.with_conn(|c| stream_energy_samples_on(c, entity_id, start_ts, eff_now)),
         )?;
-        let mut samples: Vec<EnergySample> = rows
-            .into_iter()
-            .map(|(ts, map)| map_to_energy_sample(ts, &map))
-            .collect();
         append_live_switch_sample(&mut samples, ain, eff_now, live_switches);
         Some(samples)
     }
@@ -239,52 +273,85 @@ impl Database {
         now_ts: Option<f64>,
         live_switches: Option<&HashMap<String, LiveSwitchTelemetry>>,
     ) -> Option<EnergySummary> {
-        let filtered = self.query_deduped_switch_ains()?;
-        let grid: Vec<String> = filtered
-            .iter()
-            .filter(|a| self.is_grid_meter_device(a, live_switches))
-            .cloned()
-            .collect();
-        let active = if grid.is_empty() { filtered } else { grid };
-        let (eff_now, eff_tz) = (
-            now_ts.unwrap_or_else(now_epoch_f64),
-            self.resolve_home_tz_name(tz_name),
+        let active = self.select_house_meter_ains(live_switches)?;
+        let eff_now = now_ts.unwrap_or_else(now_epoch_f64);
+        let eff_tz = self.resolve_home_tz_name(tz_name);
+        let (price, fee) = (
+            self.get_electricity_price(),
+            self.get_electricity_base_fee(),
         );
-        let mut summary = self.aggregate_energy_for_ains(
+        let (sums, samples) = self.load_single_pass_house_meters(
             &active,
-            IDENTIFIER_HOUSE,
-            Some(&eff_tz),
-            Some(eff_now),
+            (price, fee),
+            eff_now,
+            &eff_tz,
             live_switches,
-        )?;
-        let samples = self.load_samples_for_ains(&active, eff_now, live_switches);
+        );
+        let mut summary = aggregate_energy_summaries(&sums, price, fee, IDENTIFIER_HOUSE)?;
+        let rate_7d = reconstruct_rate_7d(&summary);
+        let bcfg = self.get_energy_budget_config();
         summary.budget = Some(compute_house_budget_summary(
-            &self.get_energy_budget_config(),
+            &bcfg,
             &samples,
             summary.today_kwh,
-            reconstruct_rate_7d(&summary),
+            rate_7d,
             eff_now,
             Some(&eff_tz),
         ));
         Some(summary)
     }
 
-    /// Loads `366 d` [`EnergySample`] series for all switch `ains` contributing to house totals.
-    fn load_samples_for_ains(
+    /// Selects dedicated optical grid meters when present, otherwise all deduplicated switches.
+    fn select_house_meter_ains(
+        &self,
+        live_switches: Option<&HashMap<String, LiveSwitchTelemetry>>,
+    ) -> Option<Vec<String>> {
+        let filtered = self.query_deduped_switch_ains()?;
+        let grid: Vec<String> = filtered
+            .iter()
+            .filter(|a| self.is_grid_meter_device(a, live_switches))
+            .cloned()
+            .collect();
+        Some(if grid.is_empty() { filtered } else { grid })
+    }
+
+    /// Streams `366 d` [`EnergySample`] series once per meter, building both summaries & raw series.
+    fn load_single_pass_house_meters(
         &self,
         ains: &[String],
+        (price, base_fee): (f64, f64),
         eff_now: f64,
+        eff_tz: &str,
         live_switches: Option<&HashMap<String, LiveSwitchTelemetry>>,
-    ) -> Vec<Vec<EnergySample>> {
-        ains.iter()
-            .filter_map(|ain| {
-                let ent = self.log_db_opt("budget_entity", self.resolve_entity(ain))?;
-                (ent.device_type == device_types::SWITCH).then_some(ent)
-            })
-            .filter_map(|ent| {
-                self.load_switch_energy_samples(ent.entity_id, &ent.ain, eff_now, live_switches)
-            })
-            .collect()
+    ) -> (Vec<EnergySummary>, Vec<Vec<EnergySample>>) {
+        let mut summaries = Vec::with_capacity(ains.len());
+        let mut all_samples = Vec::with_capacity(ains.len());
+        for ain in ains {
+            let Some(ent) = self.log_db_opt("budget_entity", self.resolve_entity(ain)) else {
+                continue;
+            };
+            if ent.device_type != device_types::SWITCH {
+                continue;
+            }
+            if let Some(s) = self.load_switch_energy_samples(
+                ent.entity_id,
+                &ent.ain,
+                YEAR_DAYS,
+                eff_now,
+                live_switches,
+            ) {
+                summaries.push(build_device_energy_summary(
+                    &ent.ain,
+                    &s,
+                    price,
+                    base_fee,
+                    Some(eff_now),
+                    Some(eff_tz),
+                ));
+                all_samples.push(s);
+            }
+        }
+        (summaries, all_samples)
     }
 
     /// Queries all `switch` entities, deduplicating parent AINs that expose `-1` sub-units.
@@ -397,15 +464,4 @@ fn is_grid_meter_meta(capabilities: &[String], product_name: Option<&str>) -> bo
         }
     }
     product_name.is_some_and(|p| p.contains(GRID_METER_PRODUCT_HINT))
-}
-
-// =============================================================================
-/// Converts a JSON `state_history` map into a typed [`EnergySample`].
-fn map_to_energy_sample(timestamp: f64, map: &Map<String, Value>) -> EnergySample {
-    EnergySample {
-        timestamp,
-        present: map.get("present") != Some(&Value::Bool(false)),
-        power_current_w: map.get("power_current").and_then(Value::as_f64),
-        energy_total_wh: map.get("energy_total").and_then(Value::as_f64),
-    }
 }

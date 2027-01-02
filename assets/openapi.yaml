@@ -2,7 +2,7 @@ openapi: 3.0.3
 info:
   title: CowHome API
   description: REST API for the CowHome Smart Home Hub. Acts as a digital twin for FritzBox connected devices.
-  version: 0.0.6
+  version: 0.0.7
   contact:
     name: Manuel Ziel
     email: ManuelZiel@gmail.com

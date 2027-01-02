@@ -119,11 +119,11 @@ pub fn run_fritz_connection_test(
     });
 
     if tr064_ok && aha_ok {
-        printer.print_success("All connection tests passed! The credentials are valid.");
+        printer.print_success("All connection tests passed. Credentials are valid");
         Ok(())
     } else {
         Err(AppError::Auth(
-            "Connection test failed. Please check your credentials in config.toml.".into(),
+            "Connection test failed. Check FritzBox host and credentials in config.toml.".into(),
         ))
     }
 }

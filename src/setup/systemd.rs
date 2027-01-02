@@ -15,11 +15,12 @@ use crate::core::constants::fhs_paths::{
 };
 use crate::core::constants::service_defaults::{
     CREATE_SERVICE, DIR_MODE, PRIVATE_DIR_MODE, PUBLIC_FILE_MODE, SERVICE_ENVIRONMENT,
-    SERVICE_EXEC_STOP, SERVICE_EXEC_SUBCOMMAND, SERVICE_GROUP, SERVICE_NO_NEW_PRIVILEGES,
-    SERVICE_PART_OF, SERVICE_PRIVATE_DEVICES, SERVICE_PRIVATE_TMP, SERVICE_PROTECT_HOME,
-    SERVICE_PROTECT_SYSTEM, SERVICE_READ_WRITE_PATHS, SERVICE_RESTART, SERVICE_RESTART_SEC,
-    SERVICE_SUPPLEMENTARY_GROUPS, SERVICE_TIMEOUT_START_SEC, SERVICE_TIMEOUT_STOP_SEC,
-    SERVICE_TYPE, SERVICE_UMASK, SERVICE_USER, SUBPROCESS_TIMEOUT_SECS, SUDO_TIMEOUT_SECS,
+    SERVICE_EXEC_STOP, SERVICE_EXEC_SUBCOMMAND, SERVICE_GROUP, SERVICE_MEMORY_HIGH,
+    SERVICE_MEMORY_MAX, SERVICE_NO_NEW_PRIVILEGES, SERVICE_PART_OF, SERVICE_PRIVATE_DEVICES,
+    SERVICE_PRIVATE_TMP, SERVICE_PROTECT_HOME, SERVICE_PROTECT_SYSTEM, SERVICE_READ_WRITE_PATHS,
+    SERVICE_RESTART, SERVICE_RESTART_SEC, SERVICE_SUPPLEMENTARY_GROUPS, SERVICE_TIMEOUT_START_SEC,
+    SERVICE_TIMEOUT_STOP_SEC, SERVICE_TYPE, SERVICE_UMASK, SERVICE_USER, SUBPROCESS_TIMEOUT_SECS,
+    SUDO_TIMEOUT_SECS,
 };
 use crate::core::error::{AppError, AppResult};
 use crate::core::logger::Logger;
@@ -129,7 +130,7 @@ fn unit_placeholder_pairs<'a>(
     start_sec: &'a str,
     stop_sec: &'a str,
     rw_paths: &'a str,
-) -> [(&'static str, &'a str); 21] {
+) -> [(&'static str, &'a str); 23] {
     [
         ("{{SOFTWARE_NAME}}", SOFTWARE_NAME),
         ("{{SOFTWARE_DIR_NAME}}", NAME),
@@ -149,6 +150,8 @@ fn unit_placeholder_pairs<'a>(
         ("{{SERVICE_RESTART_SEC}}", restart_sec),
         ("{{SERVICE_TIMEOUT_START_SEC}}", start_sec),
         ("{{SERVICE_TIMEOUT_STOP_SEC}}", stop_sec),
+        ("{{SERVICE_MEMORY_HIGH}}", SERVICE_MEMORY_HIGH),
+        ("{{SERVICE_MEMORY_MAX}}", SERVICE_MEMORY_MAX),
         ("{{SERVICE_NO_NEW_PRIVILEGES}}", SERVICE_NO_NEW_PRIVILEGES),
         ("{{SERVICE_PRIVATE_TMP}}", SERVICE_PRIVATE_TMP),
         ("{{SERVICE_PRIVATE_DEVICES}}", SERVICE_PRIVATE_DEVICES),
@@ -300,9 +303,7 @@ pub fn restart_unit_after_update(logger: &Logger, on_event: &mut dyn FnMut(Setup
     let timeout = Duration::from_secs(SUBPROCESS_TIMEOUT_SECS);
     match run_command_captured("systemctl", &["restart", SYSTEMD_UNIT_NAME], timeout) {
         Ok(out) if out.success => {
-            on_event(SetupEvent::Completed(
-                "Service restarted successfully".into(),
-            ));
+            on_event(SetupEvent::Completed("Service restarted".into()));
         }
         _ => {
             logger.warning("Failed to restart service after update");

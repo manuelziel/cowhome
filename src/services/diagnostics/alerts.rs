@@ -61,15 +61,7 @@ pub fn build_full_health_checks(
 pub fn collect_active_alerts(health: &Value, domain: &Value, has_weather: bool) -> Vec<Value> {
     let mut alerts = collect_system_health_alerts(health);
     append_weather_adapter_alert(health, has_weather, &mut alerts);
-    if let Some(budget) = domain.pointer("/digital_twin/house_energy_summary/budget")
-        && budget.get("budget_status").and_then(Value::as_str) == Some(BUDGET_STATUS_EXCEEDED)
-    {
-        alerts.push(json!({
-            "severity": "warning", "category": "system", "code": ALERT_ENERGY_BUDGET_EXCEEDED,
-            "device": "house", "name": "House Energy Budget",
-            "message": "House electricity consumption exceeds the dynamic annual budget trajectory",
-        }));
-    }
+    append_house_budget_alert(domain, &mut alerts);
     if let Some(devs) = domain
         .pointer("/digital_twin/devices")
         .and_then(Value::as_array)
@@ -78,6 +70,30 @@ pub fn collect_active_alerts(health: &Value, domain: &Value, has_weather: bool) 
         alerts.extend(build_device_alerts(devs, &ctx));
     }
     alerts
+}
+
+// =============================================================================
+/// Appends `house_energy_budget_exceeded` when the annual house energy trajectory is exceeded.
+fn append_house_budget_alert(domain: &Value, alerts: &mut Vec<Value>) {
+    let Some(budget) = domain.pointer("/digital_twin/house_energy_summary/budget") else {
+        return;
+    };
+    if budget.get("budget_status").and_then(Value::as_str) != Some(BUDGET_STATUS_EXCEEDED) {
+        return;
+    }
+    let f64_of = |k: &str| budget.get(k).and_then(Value::as_f64).unwrap_or(0.0);
+    let (allow, used, cap) = (
+        f64_of("dynamic_daily_allowance_kwh"),
+        f64_of("period_consumed_kwh"),
+        f64_of("annual_budget_kwh"),
+    );
+    alerts.push(json!({
+        "severity": "warning", "category": "system", "code": ALERT_ENERGY_BUDGET_EXCEEDED,
+        "device": "house", "name": "House Energy Budget",
+        "message": format!(
+            "House electricity consumption ({used:.1}/{cap:.1} kWh, allowance {allow:.2} kWh/d) exceeds the annual budget trajectory; check high-load appliances or adjust annual_budget_kwh"
+        ),
+    }));
 }
 
 // =============================================================================
@@ -101,7 +117,9 @@ fn append_weather_adapter_alert(health: &Value, has_weather: bool, alerts: &mut 
         alerts.push(json!({
             "severity": "warning", "category": "adapter", "code": ALERT_WEATHER_DEGRADED,
             "device": WEATHER_AIN, "name": WEATHER_NAME,
-            "message": format!("Weather service state is '{pstate}'"),
+            "message": format!(
+                "Weather service is {pstate}; check internet connection and weather settings in config.toml"
+            ),
         }));
     }
 }
@@ -110,10 +128,10 @@ fn append_weather_adapter_alert(health: &Value, has_weather: bool, alerts: &mut 
 /// Collects system-level alerts for non-`pass` `database`, `storage`, and `systemd_service`.
 fn collect_system_health_alerts(health: &Value) -> Vec<Value> {
     let mut alerts = Vec::new();
-    for (chk_key, code, label) in [
-        ("database", ALERT_DB_UNHEALTHY, "SQLite database"),
-        ("storage", ALERT_STORAGE_LOW, "Storage"),
-        ("systemd_service", ALERT_SERVICE_DEGRADED, "Systemd service"),
+    for (chk_key, code) in [
+        ("database", ALERT_DB_UNHEALTHY),
+        ("storage", ALERT_STORAGE_LOW),
+        ("systemd_service", ALERT_SERVICE_DEGRADED),
     ] {
         let Some(chk) = health.get(chk_key) else {
             continue;
@@ -121,10 +139,10 @@ fn collect_system_health_alerts(health: &Value) -> Vec<Value> {
         let st = chk.get("status").and_then(Value::as_str).unwrap_or("pass");
         if matches!(st, "warn" | "fail") {
             let sev = if st == "fail" { "error" } else { "warning" };
-            let msg = chk
-                .get("error")
-                .and_then(Value::as_str)
-                .map_or_else(|| format!("{label} status is '{st}'"), str::to_owned);
+            let msg = chk.get("error").and_then(Value::as_str).map_or_else(
+                || default_system_health_message(chk_key).to_owned(),
+                str::to_owned,
+            );
             alerts.push(json!({
                 "severity": sev, "category": "system", "code": code,
                 "device": Value::Null, "name": chk_key, "message": msg,
@@ -132,6 +150,22 @@ fn collect_system_health_alerts(health: &Value) -> Vec<Value> {
         }
     }
     alerts
+}
+
+// =============================================================================
+/// Returns an actionable `Cause + Remedy` fallback message for a degraded system health check.
+fn default_system_health_message(chk_key: &str) -> &'static str {
+    match chk_key {
+        "database" => {
+            "SQLite database health check degraded; verify storage permissions and run diagnostics"
+        }
+        "storage" => {
+            "Disk usage on the data partition exceeds threshold; free disk space or lower storage.retention_days"
+        }
+        _ => {
+            "Service cowhome.service is not active; check logs with 'sudo journalctl -u cowhome.service'"
+        }
+    }
 }
 
 // =============================================================================

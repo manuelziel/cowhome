@@ -11,7 +11,7 @@ pub mod app_meta {
     /// Semantic version (`SemVer 2.0.0`) synchronized with `CHANGELOG.md`.
     pub const VERSION: &str = env!("CARGO_PKG_VERSION");
     /// Release date (`YYYY-MM-DD`) synchronized with `CHANGELOG.md`.
-    pub const LAST_MODIFIED: &str = "2026-12-29";
+    pub const LAST_MODIFIED: &str = "2027-01-01";
     /// Package author(s) from `Cargo.toml`.
     pub const AUTHORS: &str = env!("CARGO_PKG_AUTHORS");
     /// Short package summary displayed in CLI banners.
@@ -178,6 +178,10 @@ pub mod service_defaults {
     pub const SERVICE_TIMEOUT_START_SEC: u64 = 60;
     /// `systemd` graceful stop timeout in seconds before `SIGKILL`.
     pub const SERVICE_TIMEOUT_STOP_SEC: u64 = 15;
+    /// Optional `systemd` soft cgroup memory throttle (`""` = omitted; `"256M"` in CowHome).
+    pub const SERVICE_MEMORY_HIGH: &str = "256M";
+    /// Optional `systemd` hard cgroup memory cap (`""` = omitted; `"512M"` in CowHome).
+    pub const SERVICE_MEMORY_MAX: &str = "512M";
     /// Optional `PartOf=` unit binding (empty = omitted).
     pub const SERVICE_PART_OF: &str = "";
     /// Optional `Environment=` key-value pairs (empty = omitted).
@@ -259,6 +263,10 @@ pub mod service_defaults {
     pub const WORKER_STARTUP_DELAY_SECS: u64 = 2;
     /// Minimum sleep duration in seconds (`1 s`) between consecutive background worker cycles.
     pub const WORKER_MIN_SLEEP_SECS: u64 = 1;
+    /// Bounded `tokio::task::spawn_blocking` worker thread cap (`>= DEFAULT_POOL_SIZE + 8`).
+    pub const BLOCKING_THREAD_POOL_SIZE: usize = 16;
+    /// Long-lived blocking thread keep-alive (`1 h`) reusing thread-local `mallocng` slots.
+    pub const BLOCKING_THREAD_KEEP_ALIVE_SECS: u64 = 3_600;
 
     /// Public IPv4 target used for Setup TUI internet connectivity probes.
     pub const NET_PROBE_IP: &str = "1.1.1.1";
@@ -327,16 +335,16 @@ pub mod database_defaults {
     pub const BUSY_TIMEOUT_MS: u32 = 5_000;
     /// Upper bound (`64 MiB`) on `-wal` file growth after checkpoints.
     pub const JOURNAL_SIZE_LIMIT_BYTES: i64 = 67_108_864;
-    /// Page cache target (`16 MiB` in RAM via negative kibibytes).
-    pub const CACHE_SIZE_KIB: i32 = -16_384;
-    /// Memory-mapped read window (`256 MiB`) accelerating history scans.
-    pub const MMAP_SIZE_BYTES: i64 = 268_435_456;
+    /// Page cache target (`4 MiB` per connection in RAM via negative kibibytes).
+    pub const CACHE_SIZE_KIB: i32 = -4_096;
+    /// Disabled per-connection `mmap` (`0 B`) avoiding multi-VMA bloat and flash/NFS `SIGBUS`.
+    pub const MMAP_SIZE_BYTES: i64 = 0;
     /// Keep temporary B-trees and sort tables strictly in RAM (`0 B` flash wear).
     pub const TEMP_STORE: &str = "MEMORY";
     /// Enforce relational foreign-key constraints on every connection.
     pub const FOREIGN_KEYS: bool = true;
     /// Number of pooled `WAL` connections maintained per `Database` instance.
-    pub const DEFAULT_POOL_SIZE: usize = 5;
+    pub const DEFAULT_POOL_SIZE: usize = 3;
     /// Maximum wait time in seconds (`10 s`) when checking out a pooled SQLite connection.
     pub const POOL_CHECKOUT_TIMEOUT_SECS: u64 = 10;
 }

@@ -54,7 +54,6 @@ pub(super) fn resolve_scope_climate(
         .collect();
     let fb_temp = (!actor_temps.is_empty())
         .then(|| actor_temps.iter().sum::<f64>() / (actor_temps.len() as f64));
-
     if !config.sensor_ain.trim().is_empty()
         && let Some(s) = registry.get_device(&config.sensor_ain)
         && let Some(rh) = s.humidity
@@ -67,17 +66,27 @@ pub(super) fn resolve_scope_climate(
             .or(fb_temp);
         return (s.ain, st, Some(rh));
     }
-    let cands: Vec<DeviceState> = config
+    select_highest_humidity_actor(config, registry, fb_temp)
+}
+
+// =============================================================================
+/// Selects the actor thermostat reporting the highest relative humidity when no sensor is bound.
+fn select_highest_humidity_actor(
+    config: &HumidityControlConfig,
+    registry: &StateRegistry,
+    fb_temp: Option<f64>,
+) -> (String, Option<f64>, Option<f64>) {
+    let Some(prim) = config
         .actor_ain
         .iter()
         .filter_map(|a| registry.get_device(a))
         .filter(|d| d.humidity.is_some())
-        .collect();
-    let Some(prim) = cands.into_iter().max_by(|a, b| {
-        a.humidity
-            .unwrap_or(0.0)
-            .total_cmp(&b.humidity.unwrap_or(0.0))
-    }) else {
+        .max_by(|a, b| {
+            a.humidity
+                .unwrap_or(0.0)
+                .total_cmp(&b.humidity.unwrap_or(0.0))
+        })
+    else {
         return (String::new(), fb_temp, None);
     };
     let pt = prim
@@ -362,33 +371,21 @@ pub(super) async fn load_recent_sql_samples(
         };
         let Some(rows) = d.log_db_opt(
             "load_recent_sql_samples",
-            d.fetch_bounded_history_rows(ent.entity_id, cutoff, now_ts),
+            d.stream_online_climate_samples(ent.entity_id, cutoff, now_ts),
         ) else {
             return Ok(Vec::new());
         };
-        Ok(parse_online_climate_samples(rows))
+        Ok(rows
+            .into_iter()
+            .map(|(timestamp, temp_c, rh_pct)| ClimateSample {
+                timestamp,
+                temp_c,
+                rh_pct,
+            })
+            .collect())
     })
     .await
     .unwrap_or_default()
-}
-
-// =============================================================================
-/// Filters online SQLite snapshots with valid temperature (`> 0 °C`) and humidity into samples.
-fn parse_online_climate_samples(
-    rows: Vec<(f64, serde_json::Map<String, Value>)>,
-) -> Vec<ClimateSample> {
-    rows.into_iter()
-        .filter(|(_, m)| m.get("present").and_then(Value::as_bool) != Some(false))
-        .filter_map(|(ts, m)| {
-            let tc = m.get("temperature_current")?.as_f64()?;
-            let rh = m.get("humidity")?.as_f64()?;
-            (tc > 0.0).then_some(ClimateSample {
-                timestamp: ts,
-                temp_c: tc,
-                rh_pct: rh,
-            })
-        })
-        .collect()
 }
 
 // =============================================================================

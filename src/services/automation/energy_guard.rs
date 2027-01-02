@@ -182,15 +182,16 @@ impl EnergyGuardRule {
             self.cycle_active_ains.insert(normalize_ain(&dev.ain));
         }
         let live = registry.get_live_switch_states();
-        let (items, sum_kwh) =
-            fetch_scope_switch_summaries(switches, tz_name, &live, db, &self.logger).await;
+        let (items, sum_kwh, grp_trend) =
+            fetch_scope_switch_summaries(switches, cfg, tz_name, &live, db, &self.logger).await;
         let mut blocked = HashSet::new();
         for (dev, summary) in &items {
             if is_shutdown_requested() {
                 break;
             }
             let norm = normalize_ain(&dev.ain);
-            let ctx = SwitchEvalCtx::new(dev, &norm, cfg, summary, sum_kwh, local_day);
+            let trend_ref = grp_trend.as_ref().unwrap_or(summary);
+            let ctx = SwitchEvalCtx::new(dev, &norm, cfg, summary, trend_ref, sum_kwh, local_day);
             if let Some(a) = self
                 .evaluate_single_switch(&ctx, tz_name, registry, db, aha)
                 .await
@@ -320,7 +321,7 @@ impl EnergyGuardRule {
         self.blocked_schedule_ains.remove(ctx.norm);
         self.cutoff_hold_until.remove(ctx.norm);
         self.cutoff_off_confirmed.remove(ctx.norm);
-        let status = classify_sub_limit_status(ctx.scope_today_kwh, ctx.summary, ctx.cfg);
+        let status = classify_sub_limit_status(ctx.scope_today_kwh, ctx.trend_summary, ctx.cfg);
         let cap_opt = (ctx.cfg.max_daily_kwh > 0.0).then_some(ctx.cfg.max_daily_kwh);
         update_switch_guard_twin(
             registry,

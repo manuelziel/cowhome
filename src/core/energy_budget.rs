@@ -36,6 +36,7 @@ pub struct EnergyBudgetConfig {
 }
 
 impl Default for EnergyBudgetConfig {
+    /// Returns default disabled house annual budget settings (`0.0 kWh`, `"01-01"`, `20.0 %`).
     fn default() -> Self {
         Self {
             annual_budget_kwh: DEFAULT_ANNUAL_BUDGET_KWH,
@@ -75,9 +76,9 @@ pub struct EnergyBudgetSummary {
     pub nominal_monthly_budget_kwh: f64,
     /// Cumulative observed savings (`> 0`) or deficit (`< 0`) in `kWh`.
     pub budget_balance_kwh: f64,
-    /// Remaining budget for the rest of the active billing year (`>= 0.0 kWh`).
+    /// Remaining budget for the rest of the active billing year (`>= 0.0 kWh`, `0.0` once exhausted).
     pub remaining_budget_kwh: f64,
-    /// Dynamically rebalanced daily allowance (`remaining_budget_kwh / remaining_period_days`).
+    /// Dynamically rebalanced daily allowance smoothed across `max(remaining_period_days, 30.0)`.
     pub dynamic_daily_allowance_kwh: f64,
     /// Dynamically rebalanced 30-day allowance (`dynamic_daily_allowance_kwh * 30.0`).
     pub dynamic_monthly_allowance_kwh: f64,
@@ -173,9 +174,13 @@ fn compute_prorated_budget_metrics(
         return (period_kwh, 0.0, 0.0, 0.0, 0.0);
     }
     let balance = observed_days * nominal_daily - period_kwh;
-    let remaining_budget = (actual_remaining_days * nominal_daily + balance).max(0.0);
+    if period_kwh >= annual {
+        return (period_kwh, nominal_daily, balance, 0.0, 0.0);
+    }
     let rebalance_days = actual_remaining_days.max(MONTH_DAYS);
     let dynamic_daily = (nominal_daily + balance / rebalance_days).max(0.0);
+    let remaining_budget =
+        (actual_remaining_days * dynamic_daily).min((annual - period_kwh).max(0.0));
     (
         period_kwh,
         nominal_daily,

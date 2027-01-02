@@ -5,7 +5,7 @@
 
 use std::collections::HashSet;
 
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 
 use crate::core::constants::diagnostics_defaults::{
     ALERT_BATTERY_LOW, ALERT_DEVICE_ENERGY_CUTOFF, ALERT_DEVICE_ENERGY_EXCEEDED,
@@ -14,7 +14,6 @@ use crate::core::constants::diagnostics_defaults::{
     ALERT_WINDOW_OPEN_LONG,
 };
 use crate::core::domain_constants::{
-    analytics::history_defaults::MAX_TELEMETRY_CONTINUITY_GAP_SECS,
     automation::{
         automation_defaults::{
             ENERGY_GUARD_STATUS_CUTOFF_ACTIVE, ENERGY_GUARD_STATUS_EXCEEDED,
@@ -30,7 +29,6 @@ use crate::core::domain_constants::{
     },
 };
 use crate::core::error::AppError;
-use crate::core::psychrometrics::round_decimals;
 use crate::core::time_util::{normalize_ain, now_epoch_f64};
 use crate::db::Database;
 use crate::services::automation::actuation::{RULE_TEMP_EPSILON, preheat_paused_reasons};
@@ -290,23 +288,64 @@ fn append_switch_energy_alerts(dev: &Value, ain: &str, name: &str, alerts: &mut 
     let Some(st) = dev.get("energy_guard_status").and_then(Value::as_str) else {
         return;
     };
-    let (code, msg) = match st {
-        ENERGY_GUARD_STATUS_CUTOFF_ACTIVE => (
-            ALERT_DEVICE_ENERGY_CUTOFF,
-            format!(
-                "Switch '{name}' ({ain}) turned off after reaching its daily EnergyGuard kWh limit"
-            ),
-        ),
-        ENERGY_GUARD_STATUS_EXCEEDED | ENERGY_GUARD_STATUS_MANUAL_BYPASS => (
-            ALERT_DEVICE_ENERGY_EXCEEDED,
-            format!("Switch '{name}' ({ain}) exceeded its daily EnergyGuard kWh limit ({st})"),
-        ),
-        _ => return,
+    let Some((code, msg)) = format_switch_energy_alert(dev, ain, name, st) else {
+        return;
     };
     alerts.push(json!({
         "severity": "warning", "category": "device", "code": code,
         "device": ain, "name": name, "energy_guard_status": st, "message": msg,
     }));
+}
+
+// =============================================================================
+/// Formats `(alert_code, cause_and_remedy_message)` for an `EnergyGuard` exceedance or cutoff.
+fn format_switch_energy_alert(
+    dev: &Value,
+    ain: &str,
+    name: &str,
+    st: &str,
+) -> Option<(&'static str, String)> {
+    let ctx_s = format_energy_limit_ctx(dev);
+    match st {
+        ENERGY_GUARD_STATUS_CUTOFF_ACTIVE => Some((
+            ALERT_DEVICE_ENERGY_CUTOFF,
+            format!(
+                "Switch '{name}' ({ain}) turned off after reaching the EnergyGuard daily limit ({ctx_s}); waits for 00:00 reset or manual switch-on"
+            ),
+        )),
+        ENERGY_GUARD_STATUS_MANUAL_BYPASS => Some((
+            ALERT_DEVICE_ENERGY_EXCEEDED,
+            format!(
+                "Switch '{name}' ({ain}) is running under manual bypass above the EnergyGuard daily limit ({ctx_s}); turn off switch to save electricity"
+            ),
+        )),
+        ENERGY_GUARD_STATUS_EXCEEDED => Some((
+            ALERT_DEVICE_ENERGY_EXCEEDED,
+            format!(
+                "Switch '{name}' ({ain}) exceeded the EnergyGuard daily limit ({ctx_s}); turn off appliance or raise max_daily_kwh"
+            ),
+        )),
+        _ => None,
+    }
+}
+
+// =============================================================================
+/// Formats the daily `kWh` consumption vs. configured `EnergyGuard` limit context string.
+fn format_energy_limit_ctx(dev: &Value) -> String {
+    let tk = dev.get("today_kwh").and_then(Value::as_f64).unwrap_or(0.0);
+    let mk = dev
+        .get("max_daily_kwh")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
+    let is_grp = dev
+        .get("group_id")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.is_empty());
+    if is_grp {
+        format!("switch {tk:.2} kWh, group cap {mk:.2} kWh/d")
+    } else {
+        format!("{tk:.2}/{mk:.2} kWh/d")
+    }
 }
 
 // =============================================================================
@@ -329,7 +368,7 @@ fn build_valve_error_alert(dev: &Value, ain: &str, name: &str, err_code: u64) ->
 }
 
 // =============================================================================
-/// Computes continuous `window_open == true` duration in minutes from recent SQLite snapshots.
+/// Computes continuous `window_open == true` duration in minutes via zero-`Map` SQLite streaming.
 #[must_use]
 pub(super) fn query_sqlite_window_open_minutes(db: Option<&Database>, ain: &str) -> f64 {
     let Some(database) = db else {
@@ -344,41 +383,10 @@ pub(super) fn query_sqlite_window_open_minutes(db: Option<&Database>, ain: &str)
         }
     };
     let now_ts = now_epoch_f64();
-    let Some(rows) = database.log_db_opt(
-        "query_sqlite_window_open_minutes",
-        database.fetch_bounded_history_rows(ent.entity_id, now_ts - 86_400.0, now_ts),
-    ) else {
-        return 0.0;
-    };
-    compute_continuous_window_minutes(&rows, now_ts)
-}
-
-// =============================================================================
-/// Computes continuous `window_open == true` minutes, resetting across offline/downtime gaps.
-fn compute_continuous_window_minutes(rows: &[(f64, Map<String, Value>)], now_ts: f64) -> f64 {
-    let mut open_since: Option<f64> = None;
-    let mut prev_ts: Option<f64> = None;
-    for (ts, map) in rows {
-        if prev_ts.is_some_and(|p| (*ts - p) > MAX_TELEMETRY_CONTINUITY_GAP_SECS) {
-            open_since = None;
-        }
-        prev_ts = Some(*ts);
-        if map.get("present").and_then(Value::as_bool) == Some(false) {
-            open_since = None;
-            continue;
-        }
-        match map.get("window_open").and_then(Value::as_bool) {
-            Some(true) => {
-                open_since.get_or_insert(*ts);
-            }
-            Some(false) => open_since = None,
-            None => {}
-        }
-    }
-    if prev_ts.is_none_or(|last| (now_ts - last) > MAX_TELEMETRY_CONTINUITY_GAP_SECS) {
-        return 0.0;
-    }
-    open_since.map_or(0.0, |since| {
-        round_decimals(((now_ts - since) / 60.0).max(0.0), 1)
-    })
+    database
+        .log_db_opt(
+            "query_sqlite_window_open_minutes",
+            database.stream_window_open_minutes(ent.entity_id, now_ts - 86_400.0, now_ts),
+        )
+        .unwrap_or(0.0)
 }

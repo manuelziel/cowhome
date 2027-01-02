@@ -72,30 +72,16 @@ fn render_active_config_section(
 // =============================================================================
 /// Prints non-secret and masked credential key-value rows when `config.toml` is readable.
 fn render_unlocked_config_rows(config: &AppConfig, config_path: &Path, printer: ConsolePrinter) {
-    let fb_user = Some(config.fritzbox.username.as_str())
+    let fb = &config.fritzbox;
+    let fb_user = Some(fb.username.as_str())
         .filter(|s| !s.trim().is_empty())
         .unwrap_or("default");
     let vac = printer.enabled_badge(config.automation.vacation_mode, "on", "off");
     let dmn = printer.enabled_badge(config.daemon.enabled, "enabled", "disabled");
     let listen = format_host_port(&config.server.host, config.server.port);
-    let fb_pass = mask_secret(config.fritzbox.password_str());
-    let fb = &config.fritzbox;
-    let fb_line = format!(
-        "{} · User: {fb_user} · Pass: {fb_pass} · Poll: {}s",
-        fb.host, fb.poll_interval
-    );
-    let w = &config.weather;
-    let w_line = format!("{:.4}, {:.4} · {}", w.latitude, w.longitude, w.timezone);
+    let fb_pass = mask_secret(fb.password_str());
     let db_path = resolve_database_path(config, Some(config_path));
-    let st_line = format!(
-        "{} · Retention: {}d",
-        db_path.display(),
-        config.storage.retention_days
-    );
-    let auto_line = format!(
-        "{}s cycle · Vacation: {vac} · Workers: {dmn}",
-        config.automation.interval
-    );
+    let w = &config.weather;
     let key_badge = format_api_key_badge(config.api.api_key_str(), printer);
     printer.print_kv_line("Log Level", config.debug.level.as_str());
     printer.print_kv_line(
@@ -103,10 +89,32 @@ fn render_unlocked_config_rows(config: &AppConfig, config_path: &Path, printer: 
         &format!("{listen} · {}", config.server.base_url),
     );
     printer.print_kv_line("API Key", &key_badge);
-    printer.print_kv_line("FritzBox", &fb_line);
-    printer.print_kv_line("Weather", &w_line);
-    printer.print_kv_line("Storage", &st_line);
-    printer.print_kv_line("Automation", &auto_line);
+    printer.print_kv_line(
+        "FritzBox",
+        &format!(
+            "{} · User: {fb_user} · Pass: {fb_pass} · Poll: {}s",
+            fb.host, fb.poll_interval
+        ),
+    );
+    printer.print_kv_line(
+        "Weather",
+        &format!("{:.4}, {:.4} · {}", w.latitude, w.longitude, w.timezone),
+    );
+    printer.print_kv_line(
+        "Storage",
+        &format!(
+            "{} · Retention: {}d",
+            db_path.display(),
+            config.storage.retention_days
+        ),
+    );
+    printer.print_kv_line(
+        "Automation",
+        &format!(
+            "{}s cycle · Vacation: {vac} · Workers: {dmn}",
+            config.automation.interval
+        ),
+    );
 }
 
 // =============================================================================
@@ -196,8 +204,8 @@ pub fn show_runtime_header_status(config_path: &Path, printer: ConsolePrinter) {
     render_service_status_line(&report, printer);
 
     eprintln!("\nConfiguration:");
-    eprintln!("  Install path:  {BINARY_PATH}");
-    eprintln!("  Config file:   {}", config_path.display());
+    printer.print_kv_line("Install path", BINARY_PATH);
+    printer.print_kv_line("Config file", &config_path.display().to_string());
 }
 
 // =============================================================================

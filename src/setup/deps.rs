@@ -282,9 +282,7 @@ pub fn ensure_dependencies_installed(
             install_single_package(pm, pm.package_for(dep), logger, on_event)?;
         }
     }
-    on_event(SetupEvent::Completed(
-        "Dependencies installed successfully".into(),
-    ));
+    on_event(SetupEvent::Completed("Dependencies installed".into()));
     Ok(())
 }
 

@@ -21,7 +21,9 @@ use crate::core::config::{AppConfig, load_runtime_config, resolve_config_path};
 use crate::core::constants::{
     app_meta::{SOFTWARE_NAME, VERSION},
     cli_style::{EXIT_SIGINT, EXIT_SUCCESS},
-    service_defaults::SERVICE_TIMEOUT_STOP_SEC,
+    service_defaults::{
+        BLOCKING_THREAD_KEEP_ALIVE_SECS, BLOCKING_THREAD_POOL_SIZE, SERVICE_TIMEOUT_STOP_SEC,
+    },
 };
 use crate::core::error::{AppError, AppResult};
 use crate::core::logger::{LogLevel, Logger};
@@ -56,6 +58,8 @@ pub fn run_daemon_supervisor(
     logger: Logger,
 ) -> AppResult<i32> {
     let rt = tokio::runtime::Builder::new_multi_thread()
+        .max_blocking_threads(BLOCKING_THREAD_POOL_SIZE)
+        .thread_keep_alive(Duration::from_secs(BLOCKING_THREAD_KEEP_ALIVE_SECS))
         .enable_all()
         .build()
         .map_err(|err| AppError::Service(format!("Failed initializing tokio runtime: {err}")))?;

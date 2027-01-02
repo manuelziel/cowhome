@@ -12,7 +12,7 @@ Designed around a **3-file zero-bloat delivery model**: a release bundle consist
 
 - **True Single-Binary Architecture:** Zero runtime dependency on Python, virtual environments, `glibc`, `libsystemd`, or OpenSSL (`x86_64-unknown-linux-musl` & `aarch64-unknown-linux-musl` for Raspberry Pi 5).
 - **Digital Twin & 100% Backend-Autonomous Logic:** FritzBox serves strictly as a DECT-ULE/HAN-FUN radio gateway. Software room groups, custom names, comfort/eco presets, 7-day/48-slot weekly schedules (`HeatingSchedule` / `PowerSchedule` in home IANA timezone via `chrono-tz`), room sensor sync (`ApparentTemperature`), and standalone calibration offsets (`set_offset`) run 100% autonomously in CowHome.
-- **Building Physics & Predictive Heating:** Implements `DIN 4108-2` mold/thermal-bridge protection (`HumidityControl` v2, $f_{\text{Rsi}} = 0.70$), `DIN EN 12098-1` predictive `AdaptiveStart` (`Pre-Heat`), `VDI 2067/3807` 4-factor thermal efficiency & 5-day HDD heating outlook, and `DIN EN IEC 62053-21` / `EnWG § 40` Smart Energy cost forecasting, dynamic annual house electricity budgeting, and smart-plug `EnergyGuard` daily kWh limits (`FRITZ!Smart Energy 200/210/250`).
+- **Building Physics & Predictive Heating:** Implements `DIN 4108-2` mold/thermal-bridge protection (`HumidityControl` v2, configurable $f_{\text{Rsi}} \in [0.40, 0.95]$, default `0.70`), `DIN EN 12098-1` predictive `AdaptiveStart` (`Pre-Heat`), `VDI 2067/3807` 4-factor thermal efficiency & 5-day HDD heating outlook, and `DIN EN IEC 62053-21` / `EnWG § 40` Smart Energy cost forecasting, dynamic annual house electricity budgeting, and smart-plug `EnergyGuard` daily kWh limits (`FRITZ!Smart Energy 200/210/250`).
 - **Flash-Friendly Time-Series Engine:** FHS 3.0 SQLite `WAL` persistence (`/var/lib/cowhome/cowhome.db` by default, CLI-relocatable via `[directories] path_data` with zero-data-loss live migration & `ReadWritePaths=-` `systemd` sandboxing; `./cowhome.db` in local dev mode) with deadband compression, 30-minute heartbeats, pre-edge step-before anchors, zero-write upserts, and configurable `[storage] retention_days` auto-pruning.
 - **Hardened Remote Access & Universal Diagnostics v1.0:** Header-only `RFC 6750` Bearer/`X-API-Key` auth (`subtle::ConstantTimeEq`), RAM secret protection via `secrecy::SecretString` (`zeroize`), `Defaults < Config < ENV < CLI` cascade, anti-spoofing `trusted_proxies`, 2-tier sliding-window `RateLimiter` (`120 req/min` + `5` failed logins/hour), `O_NOFOLLOW` atomic file I/O (`CWE-59`), native `/run/systemd/journal/socket` logging with secret redaction, and `GET /api/v1/system/diagnostics`.
 
@@ -23,7 +23,7 @@ Designed around a **3-file zero-bloat delivery model**: a release bundle consist
 | Domain | Standards | Scope in CowHome |
 | :--- | :--- | :--- |
 | Heating Control | `DIN EN 12098-1`, `DIN EN 15232` | Automatic `Pre-Heat` & 5-tier priority |
-| Moisture Guard | `DIN 4108-2`, `WMO-No. 8` | Magnus dew point & $f_{\text{Rsi}} = 0.70$ |
+| Moisture Guard | `DIN 4108-2`, `WMO-No. 8` | Magnus dew point & configurable $f_{\text{Rsi}} \in [0.40, 0.95]$ (default `0.70`) |
 | Thermal & HDD | `VDI 2067`, `VDI 3807`, `ISO 15927-6` | 4-factor efficiency & 5-day HDD outlook |
 | Smart Energy | `DIN EN IEC 62053-21`, `EnWG § 40` | Monotonic Wh/kWh metering & base fee |
 | Radio & Router | `ETSI TS 102 939`, `TR-064` | DECT ULE / AHA XML & SOAP CPE telemetry |

@@ -6,24 +6,29 @@
 
 use std::collections::HashMap;
 
-use rusqlite::{Connection, params};
-use serde_json::{Map, Value, json};
+use serde::Deserialize;
+use serde_json::{Value, json};
 
 use super::Database;
 use super::efficiency::AnalyticsContext;
-use super::history_fmt::{extract_group_id_and_members, format_history_points};
+use super::history_fmt::extract_group_id_and_members;
+use super::streaming::{
+    default_present, for_each_unclamped_windowed_row, stream_history_points_on,
+};
 use crate::core::domain_constants::{
     analytics::{
         efficiency_defaults::SECONDS_PER_DAY,
         history_defaults::{
-            DEFAULT_RANGE, MAX_LIMIT, RANGE_ALL, SUPPORTED_RANGES, THERMOSTAT_COLUMNS,
+            DEFAULT_RANGE, FLOAT_EPSILON, MAX_TELEMETRY_CONTINUITY_GAP_SECS, RANGE_ALL,
+            SUPPORTED_RANGES, THERMOSTAT_COLUMNS,
         },
     },
-    automation::sync_defaults::MILLISECOND_THRESHOLD,
+    automation::{psychrometrics::WALL_RH_MOLD_LIMIT_PCT, sync_defaults::MILLISECOND_THRESHOLD},
     hardware::{device_types, special_devices::GROUP_ID_PREFIX},
 };
 use crate::core::error::{AppError, AppResult};
 use crate::core::heating_forecast::ForecastDayInput;
+use crate::core::psychrometrics::round_decimals;
 use crate::core::time_util::{normalize_client_timestamp, now_epoch_f64};
 use crate::models::registry::LiveSwitchTelemetry;
 
@@ -37,7 +42,7 @@ pub struct HistoryQuery<'a> {
     pub since: Option<i64>,
     /// Optional named range (`"24h"`, `"7d"`, `"30d"`, `"90d"`, `"180d"`, `"365d"`, `"1y"`, `"all"`).
     pub range_str: Option<&'a str>,
-    /// Maximum number of points (`0` = unlimited, positive capped to [`MAX_LIMIT`]).
+    /// Maximum number of points (`0` = capped to `MAX_LIMIT`).
     pub limit: usize,
     /// Optional 5-day Open-Meteo daily forecast for inline `heating_forecast`.
     pub daily_forecast: &'a [ForecastDayInput],
@@ -65,10 +70,16 @@ impl Database {
         }
         let range_mod = resolve_sql_range_modifier(norm_since, q.range_str)?;
         let entity = self.resolve_entity(trimmed)?;
-        let rows = self.with_conn(|conn| {
-            query_raw_history_rows(conn, entity.entity_id, norm_since, range_mod, q.limit)
+        let (columns, points) = self.with_conn(|conn| {
+            stream_history_points_on(
+                conn,
+                entity.entity_id,
+                &entity.device_type,
+                norm_since,
+                range_mod,
+                q.limit,
+            )
         })?;
-        let (columns, points) = format_history_points(&entity.device_type, &rows);
         let count = points.len();
         let mut out = json!({
             "device": entity.ain,
@@ -189,10 +200,9 @@ impl Database {
                 if !matches {
                     continue;
                 }
-                let rows = self.with_conn(|conn| {
-                    query_raw_history_rows(conn, ent.entity_id, since, range_mod, limit)
+                let (cols, pts) = self.with_conn(|conn| {
+                    stream_history_points_on(conn, ent.entity_id, fmt_type, since, range_mod, limit)
                 })?;
-                let (cols, pts) = format_history_points(fmt_type, &rows);
                 columns = cols;
                 if !pts.is_empty() {
                     return Ok((columns, pts));
@@ -202,35 +212,108 @@ impl Database {
         Ok((columns, Vec::new()))
     }
 
-    /// Loads chronological `(timestamp_secs, state_map)` rows with a clamped pre-window baseline.
+    /// Streams continuous `window_open == true` minutes for `entity_id` in `O(1)` RAM.
     ///
     /// # Errors
     /// Returns [`AppError::Database`] if querying `state_history` fails.
-    pub fn fetch_bounded_history_rows(
+    pub fn stream_window_open_minutes(
         &self,
         entity_id: i64,
         start_ts: f64,
-        end_ts: f64,
-    ) -> AppResult<Vec<(f64, Map<String, Value>)>> {
+        now_ts: f64,
+    ) -> AppResult<f64> {
+        self.with_conn(|conn| {
+            let (mut open_since, mut prev_ts): (Option<f64>, Option<f64>) = (None, None);
+            for_each_unclamped_windowed_row::<RawWindowRow, _>(
+                conn,
+                entity_id,
+                start_ts,
+                now_ts,
+                |ts, r| {
+                    if prev_ts.is_some_and(|p| (ts - p) > MAX_TELEMETRY_CONTINUITY_GAP_SECS) {
+                        open_since = None;
+                    }
+                    prev_ts = Some(ts);
+                    if !r.present || r.window_open == Some(false) {
+                        open_since = None;
+                    } else if r.window_open == Some(true) {
+                        open_since.get_or_insert(ts);
+                    }
+                },
+            )?;
+            if prev_ts.is_none_or(|last| (now_ts - last) > MAX_TELEMETRY_CONTINUITY_GAP_SECS) {
+                return Ok(0.0);
+            }
+            Ok(open_since.map_or(0.0, |s| round_decimals(((now_ts - s) / 60.0).max(0.0), 1)))
+        })
+    }
+
+    /// Streams continuous `wall_surface_humidity_pct >= 80 %` duration check in `O(1)` RAM.
+    ///
+    /// # Errors
+    /// Returns [`AppError::Database`] if querying `state_history` fails.
+    pub fn stream_mold_sustained(
+        &self,
+        entity_id: i64,
+        start_ts: f64,
+        now_ts: f64,
+        sustain_secs: f64,
+    ) -> AppResult<bool> {
+        self.with_conn(|conn| {
+            let (mut earliest, mut prev_ts): (Option<f64>, Option<f64>) = (None, None);
+            for_each_unclamped_windowed_row::<RawWallHumidityRow, _>(
+                conn,
+                entity_id,
+                start_ts,
+                now_ts,
+                |ts, r| {
+                    if prev_ts.is_some_and(|p| (ts - p) > MAX_TELEMETRY_CONTINUITY_GAP_SECS) {
+                        earliest = None;
+                    }
+                    prev_ts = Some(ts);
+                    if !r.present {
+                        earliest = None;
+                    } else if let Some(w) = r.wall_surface_humidity_pct {
+                        if w >= WALL_RH_MOLD_LIMIT_PCT - FLOAT_EPSILON {
+                            earliest.get_or_insert(ts);
+                        } else {
+                            earliest = None;
+                        }
+                    }
+                },
+            )?;
+            if prev_ts.is_none_or(|last| (now_ts - last) > MAX_TELEMETRY_CONTINUITY_GAP_SECS) {
+                return Ok(false);
+            }
+            Ok(earliest.is_some_and(|first| (now_ts - first) >= sustain_secs))
+        })
+    }
+
+    /// Streams online `(timestamp, temp_c, rh_pct)` climate samples without `serde_json::Map` trees.
+    ///
+    /// # Errors
+    /// Returns [`AppError::Database`] if querying `state_history` fails.
+    pub fn stream_online_climate_samples(
+        &self,
+        entity_id: i64,
+        start_ts: f64,
+        now_ts: f64,
+    ) -> AppResult<Vec<(f64, f64, f64)>> {
         self.with_conn(|conn| {
             let mut out = Vec::new();
-            let mut b = conn.prepare(
-                "SELECT CAST(strftime('%s', timestamp) AS REAL), state_json FROM state_history
-                 WHERE entity_id = ? AND timestamp < datetime(?, 'unixepoch')
-                 ORDER BY timestamp DESC, state_id DESC LIMIT 1",
-            )?;
-            append_clamped_rows(&mut b, params![entity_id, start_ts], start_ts, &mut out)?;
-            let mut w = conn.prepare(
-                "SELECT CAST(strftime('%s', timestamp) AS REAL), state_json FROM state_history
-                 WHERE entity_id = ? AND timestamp >= datetime(?, 'unixepoch')
-                   AND timestamp <= datetime(?, 'unixepoch')
-                 ORDER BY timestamp ASC, state_id ASC",
-            )?;
-            append_clamped_rows(
-                &mut w,
-                params![entity_id, start_ts, end_ts],
+            for_each_unclamped_windowed_row::<RawClimateRow, _>(
+                conn,
+                entity_id,
                 start_ts,
-                &mut out,
+                now_ts,
+                |ts, r| {
+                    if r.present
+                        && let (Some(tc), Some(rh)) = (r.temperature_current, r.humidity)
+                        && tc > 0.0
+                    {
+                        out.push((ts, tc, rh));
+                    }
+                },
             )?;
             Ok(out)
         })
@@ -238,26 +321,42 @@ impl Database {
 }
 
 // =============================================================================
-/// Appends parsed `(clamped_ts, state_map)` rows from `stmt` into `out`.
-///
-/// # Errors
-/// Returns [`AppError::Database`] if executing or reading `stmt` fails.
-fn append_clamped_rows<P: rusqlite::Params>(
-    stmt: &mut rusqlite::Statement<'_>,
-    params: P,
-    start_ts: f64,
-    out: &mut Vec<(f64, Map<String, Value>)>,
-) -> AppResult<()> {
-    let iter = stmt.query_map(params, |r| {
-        Ok((r.get::<_, Option<f64>>(0)?, r.get::<_, String>(1)?))
-    })?;
-    for item in iter {
-        let (opt_ts, raw) = item?;
-        if let (Some(ts), Ok(Value::Object(map))) = (opt_ts, serde_json::from_str(&raw)) {
-            out.push((ts.max(start_ts), map));
-        }
-    }
-    Ok(())
+/// Stack-only JSON projection for continuous `window_open` duration checks (`0` heap strings).
+#[derive(Debug, Clone, Copy, Deserialize)]
+struct RawWindowRow {
+    /// Device reachability flag (`true` unless explicitly `false`).
+    #[serde(default = "default_present")]
+    present: bool,
+    /// Open-window state flag.
+    #[serde(default)]
+    window_open: Option<bool>,
+}
+
+// =============================================================================
+/// Stack-only JSON projection for sustained `DIN 4108-2` wall-humidity mold checks.
+#[derive(Debug, Clone, Copy, Deserialize)]
+struct RawWallHumidityRow {
+    /// Device reachability flag (`true` unless explicitly `false`).
+    #[serde(default = "default_present")]
+    present: bool,
+    /// Computed thermal-bridge wall surface relative humidity (`%`).
+    #[serde(default)]
+    wall_surface_humidity_pct: Option<f64>,
+}
+
+// =============================================================================
+/// Stack-only JSON projection for online indoor temperature & humidity samples.
+#[derive(Debug, Clone, Copy, Deserialize)]
+struct RawClimateRow {
+    /// Device reachability flag (`true` unless explicitly `false`).
+    #[serde(default = "default_present")]
+    present: bool,
+    /// Indoor temperature (`°C`).
+    #[serde(default)]
+    temperature_current: Option<f64>,
+    /// Relative indoor humidity (`%`).
+    #[serde(default)]
+    humidity: Option<f64>,
 }
 
 // =============================================================================
@@ -331,68 +430,4 @@ fn resolve_sql_range_modifier(
             SUPPORTED_RANGES.join(", ")
         ))),
     }
-}
-
-// =============================================================================
-/// Queries chronological `(unix_ts_i64, state_json)` rows for `entity_id`.
-///
-/// # Errors
-/// Returns [`AppError::Database`] if preparing or executing the history query fails.
-fn query_raw_history_rows(
-    conn: &Connection,
-    entity_id: i64,
-    since: Option<i64>,
-    range_mod: Option<&'static str>,
-    limit: usize,
-) -> AppResult<Vec<(i64, String)>> {
-    let eff_limit = if limit == 0 {
-        i64::MAX
-    } else {
-        i64::try_from(limit.min(MAX_LIMIT)).unwrap_or(MAX_LIMIT as i64)
-    };
-    let map_row = |r: &rusqlite::Row<'_>| Ok((r.get(0)?, r.get(1)?));
-    if let Some(since_ts) = since {
-        let mut s = conn.prepare(
-            "SELECT CAST(strftime('%s', timestamp) AS INTEGER), state_json FROM state_history
-             WHERE entity_id = ? AND timestamp > datetime(?, 'unixepoch')
-             ORDER BY timestamp ASC, state_id ASC LIMIT ?",
-        )?;
-        return collect_ts_json_rows(
-            s.query_map(params![entity_id, since_ts, eff_limit], map_row)?,
-        );
-    }
-    if let Some(modifier) = range_mod {
-        let mut s = conn.prepare(
-            "SELECT CAST(strftime('%s', timestamp) AS INTEGER), state_json FROM state_history
-             WHERE entity_id = ? AND timestamp >= datetime('now', ?)
-             ORDER BY timestamp ASC, state_id ASC LIMIT ?",
-        )?;
-        return collect_ts_json_rows(
-            s.query_map(params![entity_id, modifier, eff_limit], map_row)?,
-        );
-    }
-    let mut s = conn.prepare(
-        "SELECT CAST(strftime('%s', timestamp) AS INTEGER), state_json FROM state_history
-         WHERE entity_id = ? ORDER BY timestamp ASC, state_id ASC LIMIT ?",
-    )?;
-    collect_ts_json_rows(s.query_map(params![entity_id, eff_limit], map_row)?)
-}
-
-// =============================================================================
-/// Drains a `rusqlite::MappedRows` iterator of `(Option<i64>, String)` into `Vec<(i64, String)>`.
-///
-/// # Errors
-/// Returns [`AppError::Database`] if reading any row fails.
-fn collect_ts_json_rows<I>(iter: I) -> AppResult<Vec<(i64, String)>>
-where
-    I: Iterator<Item = rusqlite::Result<(Option<i64>, String)>>,
-{
-    let mut out = Vec::new();
-    for item in iter {
-        let (ts_opt, raw) = item?;
-        if let Some(ts) = ts_opt {
-            out.push((ts, raw));
-        }
-    }
-    Ok(out)
 }

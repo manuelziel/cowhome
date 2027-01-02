@@ -57,7 +57,7 @@ pub fn run_install(
 // =============================================================================
 /// Prints post-install guidance (`sudo cowhome config`, `test`, and `CREATE_SERVICE` logs).
 fn print_install_next_steps(printer: ConsolePrinter) {
-    printer.print_success(&format!("{SOFTWARE_NAME} installed successfully!"));
+    printer.print_success(&format!("{SOFTWARE_NAME} installed"));
     eprintln!();
     printer.print_info("Next steps:");
     eprintln!("  1. Configure: sudo {NAME} config");
@@ -96,7 +96,7 @@ pub fn run_update(
     };
     installer::update(skip_deps, logger, &mut observer)?;
     if !quiet {
-        printer.print_success("Update completed successfully!");
+        printer.print_success("Update completed");
     }
     Ok(())
 }
@@ -126,7 +126,7 @@ pub fn run_reinstall(
     };
     installer::reinstall(skip_deps, logger, &mut observer)?;
     if !quiet {
-        printer.print_success("Reinstallation completed successfully!");
+        printer.print_success("Reinstallation completed");
     }
     Ok(())
 }
@@ -156,7 +156,9 @@ pub fn run_uninstall(
     if !quiet {
         printer.print_header(&format!("Uninstalling {SOFTWARE_NAME}"));
     }
-    let question = format!("Are you sure you want to uninstall {SOFTWARE_NAME}?");
+    let question = format!(
+        "Uninstall {SOFTWARE_NAME}? Binary and service will be removed; config and data remain."
+    );
     if !confirm_destructive(
         &question,
         "Uninstall cancelled",
@@ -195,11 +197,10 @@ fn print_uninstall_preserved_note(quiet: bool, printer: ConsolePrinter) {
         return;
     }
     let data_desc = describe_installed_data_dirs();
-    printer.print_success(&format!("{SOFTWARE_NAME} uninstalled completely!"));
+    printer.print_success(&format!("{SOFTWARE_NAME} uninstalled"));
     printer.print_info(&format!(
-        "Note: Config ({CONFIG_DIR}) and data ({data_desc}) were preserved"
+        "Config ({CONFIG_DIR}) and data ({data_desc}) remain; run 'purge' to remove all"
     ));
-    printer.print_info("Use 'purge' or 'uninstall --purge' to remove all configuration and data");
 }
 
 // =============================================================================
@@ -227,8 +228,10 @@ pub fn run_purge(
         return Ok(!has_residual_install_state());
     }
     print_purge_banner(quiet, printer);
+    let question =
+        format!("Purge {SOFTWARE_NAME}? All configuration and data will be permanently deleted.");
     if !confirm_destructive(
-        "Are you ABSOLUTELY sure? This cannot be undone!",
+        &question,
         "Purge cancelled",
         (force, quiet),
         logger.colors_enabled(),
@@ -238,9 +241,7 @@ pub fn run_purge(
     }
     run_with_setup_observer(quiet, printer, |obs| installer::purge(logger, obs))?;
     if !quiet {
-        printer.print_success(&format!(
-            "{SOFTWARE_NAME} purged completely! All data removed."
-        ));
+        printer.print_success(&format!("{SOFTWARE_NAME} purged"));
     }
     Ok(true)
 }
@@ -251,8 +252,9 @@ fn print_purge_banner(quiet: bool, printer: ConsolePrinter) {
     if !quiet {
         let data_desc = describe_installed_data_dirs();
         printer.print_header(&format!("Purging {SOFTWARE_NAME}"));
-        printer.print_warning("This will remove ALL configuration and data!");
-        printer.print_warning(&format!("Data directory: {data_desc}"));
+        printer.print_warning(&format!(
+            "All configuration ({CONFIG_DIR}) and data ({data_desc}) will be permanently deleted"
+        ));
     }
 }
 
@@ -329,7 +331,7 @@ fn delegate_or_reject_root(
     let timeout = Duration::from_secs(ELEVATED_SETUP_TIMEOUT_SECS.max(SUDO_TIMEOUT_SECS));
     if !run_command_inherited("sudo", &arg_refs, timeout)? {
         return Err(AppError::Setup(format!(
-            "Elevated 'setup {subcommand}' did not complete successfully"
+            "Elevated 'setup {subcommand}' failed"
         )));
     }
     Ok(())

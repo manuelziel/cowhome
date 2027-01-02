@@ -8,14 +8,12 @@
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-use serde_json::{Map, Value};
-
 use super::humidity_helpers::{ScopeClimate, is_window_or_draft_active};
 use crate::core::constants::diagnostics_defaults::{
     ALERT_HIGH_HUMIDITY_WARNING, ALERT_MOLD_RISK_WARNING,
 };
 use crate::core::domain_constants::{
-    analytics::history_defaults::{FLOAT_EPSILON, MAX_TELEMETRY_CONTINUITY_GAP_SECS},
+    analytics::history_defaults::FLOAT_EPSILON,
     automation::{
         automation_defaults::{HUMIDITY_HYSTERESIS_PERCENT, HUMIDITY_SUSTAIN_MINUTES},
         psychrometrics::{WALL_RH_MOLD_LIMIT_PCT, WALL_RH_TARGET_MAX_PCT},
@@ -309,45 +307,12 @@ async fn query_sql_mold_sustained(
                 return Ok(false);
             }
         };
-        let Some(rows) = d.log_db_opt(
+        Ok(d.log_db_opt(
             "query_sql_mold_sustained",
-            d.fetch_bounded_history_rows(ent.entity_id, cutoff, now_ts),
-        ) else {
-            return Ok(false);
-        };
-        Ok(is_mold_sustained_in_rows(&rows, now_ts, sustain_secs))
+            d.stream_mold_sustained(ent.entity_id, cutoff, now_ts, sustain_secs),
+        )
+        .unwrap_or(false))
     })
     .await
     .unwrap_or(false)
-}
-
-// =============================================================================
-/// Evaluates continuous `wall_surface_humidity_pct >= 80 %` duration, resetting on offline/gap breaks.
-fn is_mold_sustained_in_rows(
-    rows: &[(f64, Map<String, Value>)],
-    now_ts: f64,
-    sustain_secs: f64,
-) -> bool {
-    let mut earliest_high: Option<f64> = None;
-    let mut prev_ts: Option<f64> = None;
-    for (ts, map) in rows {
-        if prev_ts.is_some_and(|p| (*ts - p) > MAX_TELEMETRY_CONTINUITY_GAP_SECS) {
-            earliest_high = None;
-        }
-        prev_ts = Some(*ts);
-        if map.get("present").and_then(Value::as_bool) == Some(false) {
-            earliest_high = None;
-            continue;
-        }
-        let wall = map.get("wall_surface_humidity_pct").and_then(Value::as_f64);
-        if wall.is_some_and(|w| w >= WALL_RH_MOLD_LIMIT_PCT - FLOAT_EPSILON) {
-            earliest_high.get_or_insert(*ts);
-        } else if wall.is_some() {
-            earliest_high = None;
-        }
-    }
-    if prev_ts.is_none_or(|last| (now_ts - last) > MAX_TELEMETRY_CONTINUITY_GAP_SECS) {
-        return false;
-    }
-    earliest_high.is_some_and(|first| (now_ts - first) >= sustain_secs)
 }

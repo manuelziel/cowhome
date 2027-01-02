@@ -60,11 +60,14 @@ impl FritzPollingWorker {
 
     /// Polls active TR-064 Wi-Fi/LAN hosts if any `PresenceProfiling` rule has tracked MACs.
     pub(super) async fn poll_configured_presence_macs(&self) -> Vec<(String, bool)> {
-        let tracked_macs = self
-            .db
-            .run_blocking(collect_tracked_presence_macs)
-            .await
-            .unwrap_or_default();
+        let tracked_macs = match self.db.run_blocking(collect_tracked_presence_macs).await {
+            Ok(macs) => macs,
+            Err(err) => {
+                self.logger
+                    .warning(&format!("Failed loading PresenceProfiling MACs: {err}"));
+                return Vec::new();
+            }
+        };
         if tracked_macs.is_empty() {
             return Vec::new();
         }
@@ -102,10 +105,12 @@ impl FritzPollingWorker {
                     live_targets: Some(&live_t),
                     live_outdoor_temp: live_out,
                 };
-                Ok((
+                let out = (
                     db.get_house_heating_efficiency(&ctx),
                     db.get_house_energy_summary(Some(&tz_name), None, Some(&live_sw)),
-                ))
+                );
+                db.shrink_memory();
+                Ok(out)
             })
             .await
         {
@@ -144,8 +149,8 @@ impl FritzPollingWorker {
         if t.fritz_temperature_offset.abs() >= TEMP_CHANGE_THRESHOLD {
             if guard.warned_fritz_offsets.insert(norm) {
                 self.logger.warning(&format!(
-                    "Thermostat '{}' ({}) reports active internal FritzBox offset ({:+.1}°C); \
-                     reset FritzBox offset to 0.0°C so CowHome remains Single Source of Calibration.",
+                    "Thermostat '{}' ({}) reports active internal FritzBox offset ({:+.1} °C); \
+                     reset FritzBox offset to 0.0 °C so CowHome remains Single Source of Calibration.",
                     state.name, state.ain, t.fritz_temperature_offset
                 ));
             }
@@ -189,6 +194,7 @@ impl FritzPollingWorker {
             .run_blocking(move |db| {
                 let removed = db.prune_history(keep_days)?;
                 db.wal_checkpoint();
+                db.shrink_memory();
                 Ok(removed)
             })
             .await;
@@ -318,47 +324,50 @@ fn read_device_baselines(
 /// Returns [`crate::core::error::AppError`] if SQLite scope queries fail.
 fn collect_tracked_presence_macs(db: Database) -> AppResult<Vec<String>> {
     let mut macs = HashSet::new();
-    let mut extract = |val: &Value| {
-        let Some(feat) = val.get(PRESENCE_PROFILING) else {
-            return;
-        };
-        if !feat
-            .get("is_active")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-        {
-            return;
-        }
-        let cfg_obj = feat.get("config");
-        let arr_opt = cfg_obj
-            .and_then(|c| c.get("tracked_mac_addresses"))
-            .or_else(|| cfg_obj.and_then(|c| c.get("mac_addresses")))
-            .and_then(Value::as_array);
-        if let Some(arr) = arr_opt {
-            for mac in arr.iter().filter_map(Value::as_str) {
-                let clean = mac.trim().to_ascii_lowercase();
-                if !clean.is_empty() {
-                    macs.insert(clean);
-                }
-            }
-        }
-    };
-    if let Ok(glob) = db.get_all_automation_configs(SCOPE_GLOBAL, SCOPE_GLOBAL) {
-        extract(&glob);
+    if let Some(glob) = db.log_db_opt(
+        "presence_global_configs",
+        db.get_all_automation_configs(SCOPE_GLOBAL, SCOPE_GLOBAL),
+    ) {
+        extract_scope_presence_macs(&glob, &mut macs);
     }
-    if let Ok(groups) = db.get_all_software_groups() {
+    if let Some(groups) = db.log_db_opt("presence_group_configs", db.get_all_software_groups()) {
         for g in &groups {
             if let Some(auto) = g.get("automation") {
-                extract(auto);
+                extract_scope_presence_macs(auto, &mut macs);
             }
         }
     }
-    if let Ok(devs) = db.get_all_device_scope_configs() {
+    if let Some(devs) = db.log_db_opt("presence_device_configs", db.get_all_device_scope_configs())
+    {
         for auto in devs.values() {
-            extract(auto);
+            extract_scope_presence_macs(auto, &mut macs);
         }
     }
     Ok(macs.into_iter().collect())
+}
+
+// =============================================================================
+/// Extracts normalized MAC addresses from an active `PresenceProfiling` scope JSON object.
+fn extract_scope_presence_macs(val: &Value, macs: &mut HashSet<String>) {
+    let Some(feat) = val.get(PRESENCE_PROFILING) else {
+        return;
+    };
+    if feat.get("is_active").and_then(Value::as_bool) != Some(true) {
+        return;
+    }
+    let cfg = feat.get("config");
+    let arr_opt = cfg
+        .and_then(|c| c.get("tracked_mac_addresses"))
+        .or_else(|| cfg.and_then(|c| c.get("mac_addresses")))
+        .and_then(Value::as_array);
+    if let Some(arr) = arr_opt {
+        for mac in arr.iter().filter_map(Value::as_str) {
+            let clean = mac.trim().to_ascii_lowercase();
+            if !clean.is_empty() {
+                macs.insert(clean);
+            }
+        }
+    }
 }
 
 // =============================================================================
